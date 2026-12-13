@@ -484,8 +484,14 @@ export function Details({
             Architecture: h.site?.arch,
             Trust: h.site?.trust,
             Transport: h.transport,
+            ...(!h.error &&
+              h.hardware && {
+                "Host hardware": `${h.hardware.online_cpus} online CPUs · ${(h.hardware.memory_mib / 1024).toFixed(1)} GiB usable RAM`,
+                "Host storage": `${(h.hardware.nvme_bytes / 1e12).toFixed(2)} TB NVMe`,
+              }),
           }}
         />
+        <Head title="Cells allocation" />
         <Capacity hosts={[h]} />
         <Head title="Assigned Cells" />
         <Cells cells={data.cells?.filter((x) => x.host === id) ?? null} />

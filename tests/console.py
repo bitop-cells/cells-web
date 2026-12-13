@@ -144,6 +144,26 @@ with sync_playwright() as playwright:
     expect(page.get_by_label("Name", exact=True)).to_have_value("edited")
     page.keyboard.press("Escape")
     page.goto(ORIGIN + "#hosts/" + HOST)
+    expect(page.get_by_role("heading", name="Cells allocation")).to_be_visible()
+    expect(page.get_by_text("Host hardware", exact=True)).to_have_count(0)
+    wide = dict(vcpu=8, memory_mib=24576, scratch_gib=48)
+    host.update(hardware=dict(online_cpus=20, memory_mib=124607, nvme_bytes=4096805658624),
+                pool=wide, available=dict(wide, scratch_gib=45), site=dict(site, arch="arm64"))
+    button("Refresh inventory").click()
+    expect(page.get_by_text("20 online CPUs · 121.7 GiB usable RAM")).to_be_visible()
+    expect(page.get_by_text("4.10 TB NVMe")).to_be_visible()
+    for text in ("8 / 8 vCPU", "24 / 24 GiB", "45 / 48 GiB"):
+        expect(page.locator(".capacity")).to_contain_text(text)
+    for width in [1440, 390, 320]:
+        page.set_viewport_size({"width": width, "height": 740})
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        if os.environ.get("CELLS_HOST_CAPTURES"):
+            page.screenshot(path=Path(os.environ["CELLS_HOST_CAPTURES"]) / f"host-{width}.png",full_page=True)
+    page.set_viewport_size({"width": 1440, "height": 740})
+    host.update(hardware={"online_cpus": -1}, pool=pool, available=pool, site=site)
+    button("Refresh inventory").click()
+    expect(page.get_by_text("Host hardware", exact=True)).to_have_count(0)
+    host.pop("hardware")
     button("Drain host").click()
     button("Cancel").click()
     host.update(draining=True, accepting=False)

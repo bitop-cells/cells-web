@@ -2,7 +2,14 @@ import { api } from "./session";
 import { z } from "zod";
 const num = z.number().nonnegative();
 const capacity = z.object({ vcpu: num, memory_mib: num, scratch_gib: num });
+const hardware = z.object({
+  online_cpus: z.number().int().positive(),
+  memory_mib: z.number().int().positive(),
+  nvme_bytes: z.number().int().positive(),
+});
 const host = z.object({
+  // A missing or malformed optional reading must not obscure admission.
+  hardware: hardware.optional().catch(undefined),
   host: z.string(),
   accepting: z.boolean(),
   hostname: z.string().optional(),

@@ -216,3 +216,9 @@ runner. It requires Linux amd64 execution support in Docker. Only this
 application test enables execution on the isolated worker's work volume.
 The fixture checks the pinned plan, verified upload chunks, the placement
 report and cleanup. Do not point it at a live project or journal.
+
+Host details show the Cells allocation on every worker. An optional hardware
+reading shows online CPU count, usable memory in GiB and the primary NVMe
+size in decimal TB. These numbers include capacity outside the Cells pool.
+Older workers omit this reading. A missing or invalid reading leaves the
+allocation and admission status visible.
