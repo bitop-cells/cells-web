@@ -1,10 +1,12 @@
 import { useState } from "react";
 import {
   Activity,
-  ArrowRight,
+  ArrowUpRight,
   Box,
   Check,
-  ChevronRight,
+  ChevronDown,
+  ChevronUp,
+  ListChecks,
   Cpu,
   HardDrive,
   MemoryStick,
@@ -17,6 +19,7 @@ import {
   Copy,
   Clock,
   Layers3,
+  Globe,
 } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -40,49 +43,42 @@ const format = (n: number, k: Resource) =>
   k === "memory_mib" ? +(n / 1024).toFixed(3) : n;
 function Capacity({ hosts }: { hosts: Host[] }) {
   return (
-    <section className="capacity">
-      <div className="art" aria-hidden="true" />
-      <h2>
-        <Layers3 />
-        Available capacity
-      </h2>
-      <div className="resources">
-        {resources.map(([k, label, Icon]) => {
-          const t = total(hosts, k);
-          return (
-            <div key={k}>
-              <div className="label">
-                <Icon />
-                {label}
-              </div>
-              <div className="numbers">
-                {t ? (
-                  <>
-                    {format(t.free, k)}
-                    <span>
-                      {" "}
-                      / {format(t.pool, k)} {k === "vcpu" ? "vCPU" : "GiB"}
-                    </span>
-                  </>
-                ) : (
-                  "—"
-                )}
-              </div>
-              <div className="bar" aria-hidden="true">
-                {Array.from({ length: 24 }, (_, i) => (
-                  <i
-                    key={i}
-                    className={
-                      t && i < Math.round((24 * t.free) / t.pool) ? "lit" : ""
-                    }
-                  />
-                ))}
-              </div>
-            </div>
-          );
-        })}
+    <div className="capacity">
+      <div>
+        <span>
+          <Server />
+          Accepting hosts
+        </span>
+        <strong>
+          {hosts.filter((h) => h.accepting).length}
+          <small> / {hosts.length}</small>
+        </strong>
       </div>
-    </section>
+      {resources.map(([key, name, Icon]) => {
+        const t = total(hosts, key);
+        return (
+          <div key={key}>
+            <span>
+              <Icon />
+              {name} available
+            </span>
+            <strong>
+              {t ? (
+                <>
+                  {format(t.free, key)}
+                  <small>
+                    {" "}
+                    / {format(t.pool, key)} {key === "vcpu" ? "vCPU" : "GiB"}
+                  </small>
+                </>
+              ) : (
+                "—"
+              )}
+            </strong>
+          </div>
+        );
+      })}
+    </div>
   );
 }
 export function Status({ good, label }: { good: boolean; label: string }) {
@@ -111,40 +107,118 @@ function HostStatus({ host: h }: { host: Host }) {
 }
 function Hosts({ hosts }: { hosts: Host[] }) {
   return (
-    <div className="hosts">
-      {hosts.map((h) => (
-        <a key={h.host} className="card host" href={"#hosts/" + h.host}>
-          <div className="row">
-            <span className="glyph">
-              <Server />
-            </span>
-            <div className="grow">
-              <strong>{h.hostname || h.host}</strong>
-              <small>
-                {h.site
-                  ? [h.site.region, h.site.zone, h.site.arch].join(" · ")
-                  : "No site data"}
-              </small>
-            </div>
-            <ChevronRight className="arrow" />
-          </div>
-          <div className="parts">
-            {resources.map(([k, label, Icon]) => (
-              <span key={k} title={label + " free"}>
-                <Icon />
-                {h.available ? format(h.available[k], k) : "—"}{" "}
-                {k === "vcpu" ? "vCPU" : "GiB"}
-              </span>
-            ))}
-          </div>
-          <div className="row foot">
-            <HostStatus host={h} />
-            <span>
-              {h.cells ?? "—"} {h.cells === 1 ? "Cell" : "Cells"}
-            </span>
-          </div>
-        </a>
-      ))}
+    <div className="scroll">
+      <table aria-label="Compute hosts">
+        <thead>
+          <tr>
+            <th>Host</th>
+            <th>Admission</th>
+            <th>Pool</th>
+            <th>Cells</th>
+            <th>vCPU free</th>
+            <th>Memory free</th>
+            <th>Disk free</th>
+          </tr>
+        </thead>
+        <tbody>
+          {hosts.map((h) => (
+            <tr key={h.host}>
+              <td>
+                <a href={"#hosts/" + h.host}>
+                  <Server />
+                  {h.hostname || h.host}
+                </a>
+              </td>
+              <td>
+                <HostStatus host={h} />
+              </td>
+              <td>{h.site ? <a href={poolLink(h)}>{h.site.pool}</a> : "—"}</td>
+              <td>{h.cells ?? "—"}</td>
+              {resources.map(([key]) => (
+                <td key={key}>
+                  {h.available && h.pool ? (
+                    <>
+                      {format(h.available[key], key)}
+                      <small>
+                        {" "}
+                        / {format(h.pool[key], key)}
+                        {key === "vcpu" ? "" : " GiB"}
+                      </small>
+                    </>
+                  ) : (
+                    "—"
+                  )}
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+export const poolLink = (h: Host) =>
+  "#pools/" +
+  [h.site?.region, h.site?.zone, h.site?.pool]
+    .map((v) => encodeURIComponent(v ?? ""))
+    .join(":");
+export function groupBy<T>(items: T[], key: (v: T) => string) {
+  const groups = new Map<string, T[]>();
+  for (const item of items) {
+    const id = key(item);
+    const list = groups.get(id) ?? [];
+    list.push(item);
+    groups.set(id, list);
+  }
+  return [...groups.entries()];
+}
+function Pools({ hosts }: { hosts: Host[] }) {
+  const groups = groupBy(
+    hosts.filter((h) => h.site),
+    poolLink,
+  );
+  if (!groups.length)
+    return <p className="empty">No matching pools reported.</p>;
+  return (
+    <div className="scroll">
+      <table aria-label="Compute pools">
+        <thead>
+          <tr>
+            <th>Pool</th>
+            <th>Region</th>
+            <th>Zone</th>
+            <th>Hosts</th>
+            <th>vCPU available</th>
+            <th>Memory available</th>
+            <th>Disk available</th>
+          </tr>
+        </thead>
+        <tbody>
+          {groups.map(([link, items]) => (
+            <tr key={link}>
+              <td>
+                <a href={link}>
+                  <Layers3 />
+                  {items[0].site?.pool}
+                </a>
+              </td>
+              <td>{items[0].site?.region}</td>
+              <td>{items[0].site?.zone}</td>
+              <td>{items.length}</td>
+              {resources.map(([key]) => {
+                const t = total(items, key);
+                return (
+                  <td key={key}>
+                    {t
+                      ? format(t.free, key) + (key === "vcpu" ? "" : " GiB")
+                      : "—"}
+                  </td>
+                );
+              })}
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   );
 }
@@ -173,99 +247,181 @@ export function Events({ events }: { events: Operation[] }) {
   if (!events.length)
     return <p className="empty">No matching operations in recent history.</p>;
   return (
-    <div className="card list">
-      {events.map((e) => {
-        const [name, Icon] = verbs[e.verb] || [e.verb, Activity];
-        return (
-          <a
-            className="event"
-            key={e.request_id}
-            href={"#activity/" + e.request_id}
-          >
-            <strong>
-              <Icon />
-              {name}
-            </strong>
-            <span className="target mono">{e.id?.slice(0, 10) ?? "—"}</span>
-            <span className="by">{e.actor}</span>
-            <span className={"result " + (e.state === "ok" ? "good" : "warn")}>
-              {e.state === "ok" ? <Check /> : <Clock />}
-              {e.state === "ok" ? "Success" : e.state}
-            </span>
-            <time
-              dateTime={new Date(e.started_at * 1000).toISOString()}
-              title={new Date(e.started_at * 1000).toLocaleString()}
-            >
-              {relative(e.started_at)}
-            </time>
-            <ChevronRight className="arrow" />
-          </a>
-        );
-      })}
+    <div className="scroll">
+      <table aria-label="Operations">
+        <thead>
+          <tr>
+            <th>Task</th>
+            <th>Status</th>
+            <th>Cell</th>
+            <th>Host</th>
+            <th>Requested by</th>
+            <th>Duration</th>
+            <th>Started</th>
+          </tr>
+        </thead>
+        <tbody>
+          {events.map((e) => {
+            const [name, Icon] = verbs[e.verb] || [e.verb, Activity];
+            return (
+              <tr key={e.request_id}>
+                <td>
+                  <a href={"#activity/" + e.request_id}>
+                    <Icon />
+                    {name}
+                  </a>
+                </td>
+                <td>
+                  {e.state === "ok" ? (
+                    <span className="good">
+                      <Check />
+                      Completed
+                    </span>
+                  ) : (
+                    <span className="warn">
+                      <Clock />
+                      {e.state}
+                    </span>
+                  )}
+                </td>
+                <td className="mono" title={e.id ?? undefined}>
+                  {e.id?.slice(0, 10) ?? "—"}
+                </td>
+                <td>
+                  {e.host ? <a href={"#hosts/" + e.host}>{e.host}</a> : "—"}
+                </td>
+                <td>{e.actor}</td>
+                <td>
+                  {e.finished_at == null
+                    ? "—"
+                    : e.finished_at === e.started_at
+                      ? "<1s"
+                      : e.finished_at - e.started_at + "s"}
+                </td>
+                <td>
+                  <time title={new Date(e.started_at * 1000).toLocaleString()}>
+                    {relative(e.started_at)}
+                  </time>
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
     </div>
+  );
+}
+export function Tasks({ events }: { events: Operation[] }) {
+  const [expanded, setExpanded] = useState(
+    () =>
+      localStorage.getItem("tasks") === "open" ||
+      (localStorage.getItem("tasks") !== "closed" &&
+        window.innerHeight >= 680 &&
+        window.innerWidth > 620),
+  );
+  function toggle() {
+    localStorage.setItem("tasks", expanded ? "closed" : "open");
+    setExpanded(!expanded);
+  }
+  return (
+    <section className="tasks" aria-label="Recent tasks">
+      <div className="row">
+        <button onClick={toggle} aria-expanded={expanded}>
+          <ListChecks />
+          Recent tasks <small>{events.length}</small>
+          {expanded ? <ChevronDown /> : <ChevronUp />}
+        </button>
+        <a href="#activity">
+          Activity <ArrowUpRight />
+        </a>
+      </div>
+      {expanded && <Events events={events} />}
+    </section>
   );
 }
 export function Cells({ cells }: { cells: Cell[] | null }) {
   if (!cells)
     return <p className="empty">Inventory incomplete. Cell count unknown.</p>;
-  if (!cells.length) return <p className="empty">No Cells to show.</p>;
   return (
-    <div className="card list">
-      {cells.map((c) => (
-        <a key={c.id} href={"#cells/" + c.id} className="cellrow">
-          <strong>
-            <Box />
-            {c.name || c.id.slice(0, 10)}
-          </strong>
-          <Status good={c.state === "running"} label={c.state} />
-          <span>{c.image}</span>
-          <span>{c.host}</span>
-          <span>
-            <Clock /> {lease(c.expires_at, Date.now())}
-          </span>
-          <ChevronRight className="arrow" />
-        </a>
-      ))}
+    <div className="scroll">
+      <table aria-label="Cells">
+        <thead>
+          <tr>
+            <th>Name</th>
+            <th>State</th>
+            <th>Host</th>
+            <th>Image</th>
+            <th>vCPU</th>
+            <th>Memory</th>
+            <th>Lease left</th>
+          </tr>
+        </thead>
+        <tbody>
+          {cells.map((c) => (
+            <tr key={c.id}>
+              <td>
+                <a href={"#cells/" + c.id}>
+                  <Box />
+                  {c.name || c.id.slice(0, 10)}
+                </a>
+              </td>
+              <td>
+                <Status good={c.state === "running"} label={c.state} />
+              </td>
+              <td>
+                <a href={"#hosts/" + c.host}>{c.host}</a>
+              </td>
+              <td>{c.image}</td>
+              <td>{c.vcpu}</td>
+              <td>{c.memory_mib} MiB</td>
+              <td>{lease(c.expires_at, Date.now())}</td>
+            </tr>
+          ))}
+          {!cells.length && (
+            <tr>
+              <td colSpan={7} className="empty">
+                No Cells to show.
+              </td>
+            </tr>
+          )}
+        </tbody>
+      </table>
     </div>
   );
 }
-function Head({
-  title,
-  count,
-  to,
+function Head({ title }: { title: string }) {
+  return <h2 className="section">{title}</h2>;
+}
+export function Home({
+  data,
+  children,
 }: {
-  title: string;
-  count?: number;
-  to?: string;
+  data: Fleet;
+  children: React.ReactNode;
 }) {
-  return (
-    <div className="row section">
-      <h2>
-        {title}
-        {count !== undefined && <span className="count">{count}</span>}
-      </h2>
-      {to && (
-        <a href={"#" + to}>
-          View all <ArrowRight />
-        </a>
-      )}
-    </div>
-  );
-}
-export function Home({ data }: { data: Fleet }) {
+  const [view, setView] = useState(data.cells?.length ? "cells" : "hosts");
   return (
     <>
       <Capacity hosts={data.hosts} />
-      <Head title="Hosts" count={data.hosts.length} to="hosts" />
-      <Hosts hosts={data.hosts.slice(0, 3)} />
-      {data.cells?.length ? (
-        <>
-          <Head title="Cells" count={data.cells.length} to="cells" />
-          <Cells cells={data.cells.slice(0, 4)} />
-        </>
-      ) : null}
-      <Head title="Recent activity" to="activity" />
-      <Events events={data.events.slice(0, 5)} />
+      {children}
+      <div className="switcher">
+        {["cells", "hosts"].map((k) => (
+          <button key={k} aria-pressed={view === k} onClick={() => setView(k)}>
+            {k === "hosts" ? "Hosts" : "Cells"}{" "}
+            <small>
+              {k === "hosts" ? data.hosts.length : (data.cells?.length ?? "—")}
+            </small>
+          </button>
+        ))}
+        <a href={"#" + view}>
+          View all <ArrowUpRight />
+        </a>
+      </div>
+      {view === "hosts" ? (
+        <Hosts hosts={data.hosts} />
+      ) : (
+        <Cells cells={data.cells} />
+      )}
     </>
   );
 }
@@ -320,7 +476,7 @@ export function Inventory({ page, data }: { page: string; data: Fleet }) {
           aria-label="Filter"
           placeholder={"Filter " + page + "…"}
         />
-        {page !== "hosts" && (
+        {(page === "activity" || page === "cells") && (
           <select
             value={status}
             onChange={(e) => setStatus(e.target.value)}
@@ -344,7 +500,9 @@ export function Inventory({ page, data }: { page: string; data: Fleet }) {
               : "Name ↑"}
         </button>
       </div>
-      {page === "hosts" ? (
+      {page === "pools" ? (
+        <Pools hosts={hosts} />
+      ) : page === "hosts" ? (
         hosts.length ? (
           <Hosts hosts={hosts} />
         ) : (
@@ -416,6 +574,31 @@ export function Details({
     e = data.events.find((x) => x.request_id === id);
   const hostLink = (host: string | null) =>
     host && <a href={"#hosts/" + host}>{host}</a>;
+  if (page === "pools") {
+    const items = data.hosts.filter(
+      (v) => v.site && poolLink(v) === "#pools/" + id,
+    );
+    if (!items.length)
+      return <p className="empty">No reporting hosts in this pool.</p>;
+    return (
+      <>
+        <div className="label">
+          <Globe />
+          {items[0].site?.region} / {items[0].site?.zone}
+        </div>
+        <Capacity hosts={items} />
+        <Head title="Hosts" />
+        <Hosts hosts={items} />
+        <Head title="Assigned Cells" />
+        <Cells
+          cells={
+            data.cells?.filter((v) => items.some((h) => h.host === v.host)) ??
+            null
+          }
+        />
+      </>
+    );
+  }
   if (page === "hosts" && h)
     return (
       <>

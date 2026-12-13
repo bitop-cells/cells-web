@@ -6,21 +6,16 @@ import {
   useQuery,
 } from "@tanstack/react-query";
 import {
-  Activity,
-  ArrowLeft,
-  Box,
+  PanelLeft,
   Check,
   Copy,
-  LayoutDashboard,
   Moon,
   Plus,
   RefreshCw,
   Search,
-  Server,
   Sun,
   X,
   Terminal,
-  ShieldCheck,
   Command,
 } from "lucide-react";
 import {
@@ -37,12 +32,9 @@ import "@fontsource-variable/geist";
 import "@fontsource-variable/geist-mono";
 import "./style.css";
 
-const pages = [
-  ["overview", "Overview", LayoutDashboard],
-  ["hosts", "Hosts", Server],
-  ["cells", "Cells", Box],
-  ["activity", "Activity", Activity],
-] as const;
+import { pages, Sidebar, Tabs } from "./navigation";
+import { Tasks } from "./fleet";
+import { Charts, useHistory } from "./history";
 type Panel = "search" | "plan" | "account";
 function Planner({ fleet }: { fleet: Fleet }) {
   const [name, setName] = useState("dev-01");
@@ -247,6 +239,7 @@ function Modal({
 }
 function App() {
   const [path, setPath] = useState(location.hash.slice(1));
+  const [nav, setNav] = useState(false);
   const [panel, open] = useState<Panel | null>(null);
   const [light, setLight] = useState(localStorage.getItem("theme") === "light");
   const close = () => open(null);
@@ -254,9 +247,11 @@ function App() {
     const route = () => {
       setPath(location.hash.slice(1));
       close();
-      window.scrollTo(0, 0);
+      if (matchMedia("(max-width: 820px)").matches) setNav(false);
+      document.querySelector("main")?.scrollTo(0, 0);
     };
     const key = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setNav(false);
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         open("search");
@@ -285,14 +280,17 @@ function App() {
     staleTime: Infinity,
   });
   const data = info.data;
+  const history = useHistory(data?.hosts, info.dataUpdatedAt);
   const [key, id] = path.split("/");
   const [page, title] = pages.find((p) => p[0] === key) ?? pages[0];
   const heading = id
-    ? page === "hosts"
-      ? id
-      : page === "cells"
-        ? data?.cells?.find((c) => c.id === id)?.name || id
-        : "Operation details"
+    ? page === "pools"
+      ? id.split(":").at(-1)
+      : page === "hosts"
+        ? (data?.hosts.find((h) => h.host === id)?.hostname ?? id)
+        : page === "cells"
+          ? data?.cells?.find((c) => c.id === id)?.name || id
+          : "Operation details"
     : page === "overview"
       ? "Fleet overview"
       : title;
@@ -309,39 +307,42 @@ function App() {
     data && (data.cells === null || data.hosts.some((h) => h.error));
   return (
     <>
-      <header>
-        <div className="wrap top">
-          <a href="#overview" className="brand">
-            <img src="/cells.svg" alt="" />
-            Bitop Cells
-          </a>
-          <nav>
-            {pages.map(([path, label, Icon]) => (
-              <a
-                key={path}
-                href={"#" + path}
-                aria-current={path === page ? "page" : undefined}
-              >
-                <Icon />
-                {label}
-                {path === "cells" && data?.cells && (
-                  <span className="count">{data.cells.length}</span>
-                )}
-              </a>
-            ))}
-          </nav>
+      <div className={"workspace " + (nav ? "toggled" : "")}>
+        <header>
+          <div className="brandline">
+            <button
+              className="icon"
+              aria-label="Toggle inventory"
+              aria-controls="inventory"
+              onClick={() => setNav(!nav)}
+            >
+              <PanelLeft />
+            </button>
+            <a href="#overview" className="brand">
+              <img src="/cells.svg" alt="" />
+              Bitop Cells
+            </a>
+          </div>
+          <button
+            className="lookup"
+            aria-label="Search fleet"
+            disabled={!data}
+            onClick={() => open("search")}
+          >
+            <Search />
+            <span>Search infrastructure…</span>
+            <kbd>
+              <Command /> K
+            </kbd>
+          </button>
           <div className="tools">
             <button
-              className="lookup"
-              aria-label="Search fleet"
-              disabled={!data}
-              onClick={() => open("search")}
+              className="primary"
+              disabled={!data || info.isError}
+              onClick={() => open("plan")}
             >
-              <Search />
-              <span>Search</span>
-              <kbd>
-                <Command /> K
-              </kbd>
+              <Plus />
+              Plan Cell
             </button>
             <button
               className="icon"
@@ -358,91 +359,97 @@ function App() {
               {initials || "…"}
             </button>
           </div>
+        </header>
+        {nav && (
+          <button
+            className="shade"
+            aria-label="Close inventory"
+            onClick={() => setNav(false)}
+          />
+        )}
+        <Sidebar
+          path={path || "overview"}
+          data={data}
+          close={() => {
+            if (matchMedia("(max-width: 820px)").matches) setNav(false);
+          }}
+          account={() => open("account")}
+        />
+        <div className="work">
+          <Tabs path={path || "overview"} data={data} />
+          <main>
+            <div className="row intro">
+              <div className="inline">
+                <h1>{heading}</h1>
+                <Status
+                  good={!!data && !info.isError && !incomplete}
+                  label={
+                    info.isError
+                      ? "Offline"
+                      : !data
+                        ? "Connecting"
+                        : incomplete
+                          ? "Partial"
+                          : "Live"
+                  }
+                />
+              </div>
+              <div className="inline">
+                <small>
+                  {data
+                    ? "Updated " +
+                      new Date(info.dataUpdatedAt).toLocaleTimeString()
+                    : "No snapshot"}
+                </small>
+                <button
+                  className="icon"
+                  title="Refresh inventory"
+                  aria-label="Refresh inventory"
+                  disabled={info.isFetching}
+                  onClick={() => info.refetch()}
+                >
+                  <RefreshCw className={info.isFetching ? "spin" : ""} />
+                </button>
+              </div>
+            </div>
+            {info.isError && (
+              <div role="alert">
+                Could not refresh the fleet.{" "}
+                {data
+                  ? "Showing the last snapshot from " +
+                    new Date(info.dataUpdatedAt).toLocaleTimeString() +
+                    "."
+                  : "Check the local viewer and private API connection."}{" "}
+                <button onClick={() => info.refetch()}>Retry</button>
+              </div>
+            )}
+            {incomplete && (
+              <div role="alert">
+                Some inventory is unavailable. Missing data does not mean
+                resources are free.
+              </div>
+            )}
+            {info.isPending && (
+              <p className="empty">Reading fleet inventory…</p>
+            )}
+            {data &&
+              (id ? (
+                <Details page={page} id={id} data={data} />
+              ) : page === "overview" ? (
+                <Home data={data}>
+                  <Charts
+                    hosts={data.hosts}
+                    history={history}
+                    end={info.dataUpdatedAt}
+                  />
+                </Home>
+              ) : (
+                <Inventory page={page} key={page} data={data} />
+              ))}
+          </main>
+          {data && <Tasks events={data.events} />}
         </div>
-      </header>
-      <main className="wrap">
-        {id && (
-          <a className="back" href={"#" + page}>
-            <ArrowLeft />
-            {title}
-          </a>
-        )}
-        <div className="row intro">
-          <div className="row">
-            <h1>{heading}</h1>
-            <Status
-              good={!!data && !info.isError && !incomplete}
-              label={
-                info.isError
-                  ? "Offline"
-                  : !data
-                    ? "Connecting"
-                    : incomplete
-                      ? "Partial"
-                      : "Live"
-              }
-            />
-          </div>
-          <div className="row">
-            <button
-              className="refresh"
-              aria-label="Refresh inventory"
-              title="Refresh inventory"
-              disabled={info.isFetching}
-              onClick={() => info.refetch()}
-            >
-              <RefreshCw className={info.isFetching ? "spin" : ""} />
-            </button>
-            <button
-              className="primary"
-              disabled={!data || info.isError}
-              onClick={() => open("plan")}
-            >
-              <Plus />
-              Plan Cell
-            </button>
-          </div>
-        </div>
-        {info.isError && (
-          <div role="alert">
-            Could not refresh the fleet.{" "}
-            {data
-              ? "Showing the last snapshot from " +
-                new Date(info.dataUpdatedAt).toLocaleTimeString() +
-                "."
-              : "Check the local viewer and private API connection."}{" "}
-            <button onClick={() => info.refetch()}>Retry</button>
-          </div>
-        )}
-        {incomplete && (
-          <div role="alert">
-            Some inventory is unavailable. Missing data does not mean resources
-            are free.
-          </div>
-        )}
-        {info.isPending && <p className="empty">Reading fleet inventory…</p>}
-        {data &&
-          (id ? (
-            <Details page={page} id={id} data={data} />
-          ) : page === "overview" ? (
-            <Home data={data} />
-          ) : (
-            <Inventory page={page} key={page} data={data} />
-          ))}
-        <footer className="row">
-          <span>
-            <ShieldCheck />
-            Read-only viewer
-          </span>
-          <span>
-            {data
-              ? "Updated " +
-                new Date(info.dataUpdatedAt).toLocaleTimeString() +
-                " · Every 10s"
-              : "No snapshot"}
-          </span>
-        </footer>
-      </main>
+      </div>
       {panel && (
         <Modal key={panel} kind={panel} close={close}>
           {panel === "plan" && data && <Planner fleet={data} />}

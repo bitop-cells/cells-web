@@ -38,9 +38,13 @@ and authorization first.
 - Available capacity across accepting hosts vs. the configured pool, not
   CPU utilization. Individual cards show unreserved resources and admission
   state separately. Incomplete inventory is not an empty result.
-- Overview, host and Cell inventories, details and the last 20 operation
-  summaries. Inventory refreshes every ten seconds in a foreground tab;
-  running Cell metrics refresh every five seconds. CPU time is cumulative.
+- The sidebar groups reporting hosts by region, zone and pool. Select a
+  resource to open a tab. The bottom task drawer shows the most recent
+  20 operation summaries; its expanded state is saved locally.
+- Inventory refreshes every ten seconds in a foreground tab. The overview
+  plots up to 15 minutes of CPU and memory reservations sampled in this
+  tab, including host overhead. There is no invented history on reload.
+  Running Cell metrics refresh every five seconds. CPU time is cumulative.
 - Press Cmd/Ctrl+K to jump to a resource. Use Plan Cell to check a size
   against the latest snapshot and copy a CLI command. Nothing is provisioned
   until an operator actually runs it. No background writes or automatic
