@@ -169,6 +169,13 @@ def verify_tasks(tmp, root, env, plan, api, open_mcp, sql, cleanup, stop):
     else:
         raise AssertionError("worker never claimed the task")
     worker.terminate()
+    send, proc = open_mcp(submitter="agent-one")
+    call("cell_task_status", dict(task_id=task, wait_seconds=16), error=True)
+    call("cancel_cell_task", dict(task_id=task, wait_seconds=1), error=True)
+    observed = call("cell_task_status", dict(task_id=task, wait_seconds=7, metadata_only=True))
+    assert observed["state"] == "running" and observed["step"] in (None, "prepare.sh")
+    assert observed["report"] is None and observed["report_omitted"] is False
+    close()
     assert worker.wait(timeout=35) == 0, "SIGTERM interrupted a running task"
     assert not pending.exists() and not ready()
     assert (journal / ("task-" + task) / "cleanup.json").exists()
@@ -184,7 +191,13 @@ def verify_tasks(tmp, root, env, plan, api, open_mcp, sql, cleanup, stop):
     assert restarted.returncode == 0 and not ready()
     print("PASS: supervised executor drained its claim, preserved cleanup and restarted without replay.")
     send, proc = open_mcp(submitter="agent-one")
+    meta = call("cell_task_status", dict(task_id=task, wait_seconds=15, metadata_only=True))
+    assert meta["state"] == "succeeded" and meta["cleanup"] == "verified"
+    assert meta["report"] is None and meta["report_omitted"] is True
+    assert "All checks passed" not in json.dumps(meta)
     detail = call("cell_task_status", {"task_id": task})
+    assert "report_omitted" not in detail
+    print("PASS: bounded MCP status wait, metadata-only report omission and reconnect.")
     assert detail["state"] == "succeeded" and detail["cleanup"] == "verified", detail
     assert detail["report"]["artifacts"][0]["text"] == "All checks passed\n"
     assert detail["report"]["steps"][0]["log"].strip().endswith("finished")
