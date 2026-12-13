@@ -107,12 +107,14 @@ export function Sidebar({
   data,
   close,
   manager,
+  fleetRole,
   account,
 }: {
   path: string;
   data?: Fleet;
   close: () => void;
   manager: boolean;
+  fleetRole?: "operator" | "admin";
   account: () => void;
 }) {
   const [treeOpen, setTreeOpen] = useState(false);
@@ -169,7 +171,13 @@ export function Sidebar({
       </nav>
       <button className="account" onClick={account}>
         <ShieldCheck />
-        {manager ? "Fleet manager" : "Read-only viewer"}
+        {fleetRole === "operator"
+          ? "Fleet operator"
+          : fleetRole === "admin"
+            ? "Fleet administrator"
+            : manager
+              ? "Fleet manager"
+              : "Read-only viewer"}
         <ChevronRight />
       </button>
     </aside>

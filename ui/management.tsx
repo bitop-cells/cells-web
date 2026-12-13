@@ -8,7 +8,7 @@ import {
   Pause,
   Check,
 } from "lucide-react";
-import { connect, minutesLeft } from "./session";
+import { connect, minutesLeft, remoteFleet } from "./session";
 import { type Fleet, sizes, fits, type Cell } from "./model";
 
 export function Pair({ done }: { done: () => void }) {
@@ -88,8 +88,10 @@ export function SessionWarning() {
   }, []);
   return minutes <= 2 ? (
     <div role="alert">
-      Session expires in {minutes} min. Finish your review or pair again from
-      the management terminal.
+      Session expires in {minutes} min.{" "}
+      {remoteFleet
+        ? "Finish your review or sign in again."
+        : "Finish your review or pair again from the management terminal."}
     </div>
   ) : null;
 }

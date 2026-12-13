@@ -138,6 +138,7 @@ pub(super) struct Flow {
 }
 pub(super) struct Identity {
     pub subject: String,
+    pub groups: Vec<String>,
     pub lifetime: Duration,
 }
 #[derive(Debug)]
@@ -279,6 +280,7 @@ impl Provider {
             return Err(Failure::Invalid);
         }
         Ok(Identity {
+            groups: claims.additional_claims().groups.clone(),
             subject: claims.subject().as_str().to_owned(),
             lifetime: Duration::from_secs(seconds as u64),
         })

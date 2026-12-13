@@ -5,6 +5,7 @@ export const session = z.object({
   name: z.string().min(1),
   csrf: z.string().min(1),
   admin: z.boolean(),
+  fleet_role: z.enum(["operator", "admin"]).nullish(),
 });
 export type Session = z.infer<typeof session>;
 

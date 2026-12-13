@@ -1,9 +1,8 @@
 //! Browser input is data only. Build the private API request here.
-use super::{Reply, Shared, cell_id, hex_id};
+use crate::{cell_id, controller::Controller, hex_id};
 use axum::{
     Json,
-    extract::State,
-    http::{HeaderMap, Method, StatusCode},
+    http::{Method, StatusCode},
 };
 use cells_core::compute::{Launch, label};
 use serde::Deserialize;
@@ -164,7 +163,7 @@ impl Intent {
         }
     }
 
-    async fn preflight(&self, controller: &dyn super::Controller) -> Result<(), StatusCode> {
+    async fn preflight(&self, controller: &dyn Controller) -> Result<(), StatusCode> {
         use Action::*;
         let path = match &self.action {
             Drain { .. } | Resume { .. } => "hosts".into(),
@@ -240,44 +239,52 @@ fn persist(dir: &Path, key: &str, principal: &str, command: &Dispatch) -> std::i
     File::open(dir)?.sync_all()
 }
 
-pub async fn submit(
-    State(state): State<Shared>,
-    headers: HeaderMap,
-    Json(intent): Json<Intent>,
-) -> Reply {
-    let manager = state.manager.as_ref().ok_or(StatusCode::FORBIDDEN)?;
-    let command = intent.validate()?;
-    let _exclusive = manager
-        .dispatch
-        .try_lock()
-        .map_err(|_| StatusCode::LOCKED)?;
-    intent.preflight(state.controller.as_ref()).await?;
-    let key = &intent.request_id;
-    let journal = manager.journal.clone();
-    let actor = manager.principal.clone();
-    let request_id = key.clone();
-    let command = tokio::task::spawn_blocking(move || {
-        persist(&journal, &request_id, &actor, &command).map(|()| command)
-    })
-    .await
-    .map_err(|_| StatusCode::INSUFFICIENT_STORAGE)?
-    .map_err(|e| {
-        if e.kind() == std::io::ErrorKind::AlreadyExists {
-            StatusCode::CONFLICT
-        } else {
-            StatusCode::INSUFFICIENT_STORAGE
-        }
-    })?;
-    if !manager.sessions.lock().unwrap().authorized(&headers) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    let result = state.controller.mutate(&command, key).await?;
-    if !intent.acknowledged(&result) {
-        return Err(StatusCode::BAD_GATEWAY);
-    }
-    Ok(Json(json!({"request_id":key,"state":"ok"})))
+pub struct Management {
+    pub principal: String,
+    pub journal: std::path::PathBuf,
+    pub dispatch: tokio::sync::Mutex<()>,
 }
-
+impl Management {
+    pub async fn submit(
+        &self,
+        controller: &dyn Controller,
+        intent: Intent,
+        host_admission: bool,
+        authorized: impl Fn() -> bool,
+    ) -> Result<Json<Value>, StatusCode> {
+        if !host_admission && matches!(intent.action, Action::Drain { .. } | Action::Resume { .. })
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let command = intent.validate()?;
+        let _exclusive = self.dispatch.try_lock().map_err(|_| StatusCode::LOCKED)?;
+        intent.preflight(controller).await?;
+        let key = &intent.request_id;
+        let journal = self.journal.clone();
+        let actor = self.principal.clone();
+        let request_id = key.clone();
+        let command = tokio::task::spawn_blocking(move || {
+            persist(&journal, &request_id, &actor, &command).map(|()| command)
+        })
+        .await
+        .map_err(|_| StatusCode::INSUFFICIENT_STORAGE)?
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INSUFFICIENT_STORAGE
+            }
+        })?;
+        if !authorized() {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        let result = controller.mutate(&command, key).await?;
+        if !intent.acknowledged(&result) {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+        Ok(Json(json!({"request_id":key,"state":"ok"})))
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

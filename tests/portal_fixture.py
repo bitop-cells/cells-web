@@ -182,7 +182,7 @@ def verify_portal(tmp, root, env, api, task_id, cleanup, stop, port):
                 nonce=nonce,
                 iat=now,
                 exp=now + 300,
-                groups=[] if sub == "denied" else ["cells-users"],
+                groups=groups,
             )
             message = (
                 token(dict(alg="RS256", kid="test", typ="JWT")) + "." + token(claims)
@@ -231,7 +231,17 @@ def verify_portal(tmp, root, env, api, task_id, cleanup, stop, port):
         dist=str(dist),
         listen=backend,
         members=[
-            dict(sub=s, principal="member-" + s, dir=str(tmp / ("member-" + s)))
+            dict(
+                sub=s,
+                principal="member-" + s,
+                dir=str(tmp / ("member-" + s)),
+                fleet=dict(
+                    role="admin" if s == "one" else "operator",
+                    principal="fleet-" + s,
+                    dir=str(tmp / ("fleet-" + s)),
+                    journal=str(tmp / ("fleet-" + s + "-journal")),
+                ),
+            )
             for s in ["one", "two"]
         ],
     )
@@ -256,7 +266,12 @@ def verify_portal(tmp, root, env, api, task_id, cleanup, stop, port):
         browser = pw.chromium.launch(
             args=["--ignore-certificate-errors-spki-list=" + pin]
         )
-        for subject in ["denied", "one", "two"]:
+        for subject, groups in [
+            ("denied", []),
+            ("one", ["cells-users"]),
+            ("one", ["cells-users", "cells-admins"]),
+            ("two", ["cells-users", "cells-operators"]),
+        ]:
             page = browser.new_page()
             page.set_default_timeout(7500)
             page.goto(origin + "/work")
@@ -296,6 +311,84 @@ def verify_portal(tmp, root, env, api, task_id, cleanup, stop, port):
                     task_id,
                 )
                 assert code == 404, code
+            switch = page.get_by_role("button", name="Switch workspace")
+            status = page.evaluate("""async () => {
+              const me=await (await fetch('/api/session')).json();
+              const headers={'X-Cells-CSRF':me.csrf,'X-Authentik-Groups':'cells-admins'};
+              const get=(path,h)=>fetch('/api/admin/'+path,{headers:h}).then(r=>r.status);
+              return [me.fleet_role,await get('me',headers),await get('me',{}),await get('me',{'X-Cells-CSRF':'stale'}),await get('overview?owner=other',headers)];
+            }""")
+            if len(groups) == 1:
+                assert status == [None, 403, 403, 403, 403], status
+                expect(switch).to_have_count(0)
+                page.goto(origin + "/admin")
+                expect(page).to_have_url(origin + "/work")
+            else:
+                admin = subject == "one"
+                assert status == [
+                    "admin" if admin else "operator",
+                    200,
+                    403,
+                    403,
+                    403,
+                ], status
+                switch.click()
+                page.get_by_role("link", name="Administration").click()
+                expect(
+                    page.get_by_role("heading", name="Fleet overview")
+                ).to_be_visible()
+
+                def button(text):
+                    return page.get_by_role("button", name=text, exact=True)
+
+                for width in [320, 768, 1440]:
+                    page.set_viewport_size(dict(width=width, height=850))
+                    switch.click()
+                    expect(page.get_by_role("link", name="My work")).to_be_visible()
+                    assert page.evaluate(
+                        "document.documentElement.scrollWidth <= innerWidth"
+                    )
+                    page.keyboard.press("Escape")
+                page.goto(origin + "/admin#hosts/worker")
+                expect(page.get_by_role("heading", name="fixture")).to_be_visible()
+                if admin:
+                    for label in ["Drain host", "Resume host"]:
+                        button(label).click()
+                        page.locator("dialog").get_by_role("button", name=label).click()
+                        expect(page.locator(".receipt.success")).to_be_visible()
+                        button("Dismiss").click()
+                else:
+                    expect(button("Drain host")).to_have_count(0)
+                    denied = page.evaluate("""async () => {
+                        const me=await (await fetch('/api/session')).json();
+                        const headers={'X-Cells-CSRF':me.csrf,'Content-Type':'application/json'};
+                        const body=JSON.stringify({action:{verb:'drain',host:'worker'},confirm:'worker',request_id:'a'.repeat(32)});
+                        return (await fetch('/api/admin/actions',{method:'POST',headers,body})).status;
+                    }""")
+                    assert denied == 403
+                    button("Create Cell").click()
+                    page.get_by_label("Name", exact=True).fill("portal-test")
+                    page.get_by_label("Initial state").select_option("stop")
+                    button("Review creation").click()
+                    page.locator("dialog").get_by_role(
+                        "button", name="Create Cell"
+                    ).click()
+                    expect(page.locator(".receipt.success")).to_be_visible()
+                    button("Dismiss").click()
+                    page.get_by_role(
+                        "link", name="portal-test", exact=True
+                    ).first.click()
+                    cell_id = page.url.split("#cells/")[1]
+                    button("Delete Cell").click()
+                    page.get_by_label("Type the full Cell ID").fill(cell_id)
+                    page.locator("dialog").get_by_role(
+                        "button", name="Delete Cell"
+                    ).click()
+                    expect(page.locator(".receipt.success")).to_be_visible()
+                    button("Dismiss").click()
+                switch.click()
+                page.get_by_role("link", name="My work").click()
+                expect(page.get_by_role("heading", name="My work")).to_be_visible()
             page.get_by_role("button", name="Sign out").click()
             expect(login).to_be_visible()
             assert (
@@ -304,5 +397,5 @@ def verify_portal(tmp, root, env, api, task_id, cleanup, stop, port):
             page.close()
         browser.close()
     print(
-        "PASS: HTTPS + signed OIDC, PKCE, wrong group, real personal report, cross-owner direct read denial and logout."
+        "PASS: HTTPS + signed OIDC, PKCE, wrong group, real personal report, cross-owner denial, workspace switching, fleet role enforcement, audited lifecycle and logout."
     )

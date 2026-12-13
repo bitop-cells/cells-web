@@ -1,6 +1,33 @@
 import { z } from "zod";
 
+export const remoteFleet =
+  typeof location !== "undefined" && location.pathname === "/admin";
+let csrf = "";
 let token = "";
+let notifications: BroadcastChannel | undefined;
+const fleetSession = z.object({
+  csrf: z.string().regex(/^[a-f0-9]{64}$/),
+  fleet_role: z.enum(["operator", "admin"]),
+  expires_in: z.number().int().min(1).max(1800),
+});
+export async function beginFleet(signal: AbortSignal) {
+  const r = await portalRequest("session", signal);
+  if (!r.ok && ![401, 403].includes(r.status))
+    throw new Error("Cannot check session");
+  const s = r.ok ? fleetSession.safeParse(await r.json()) : null;
+  if (!s?.success) {
+    lock();
+    throw new Error("Sign in required");
+  }
+  csrf = s.data.csrf;
+  expires = Date.now() + s.data.expires_in * 1000;
+  window.setTimeout(lock, s.data.expires_in * 1000);
+  notifications = new BroadcastChannel("cells-session");
+  notifications.onmessage = lock;
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) lock();
+  });
+}
 let expires = 0;
 export const minutesLeft = () =>
   Math.max(0, Math.ceil((expires - Date.now()) / 60000));
@@ -11,6 +38,19 @@ const pairing = z.object({
 
 export async function api(path: string, options: RequestInit = {}) {
   const headers = new Headers(options.headers);
+  if (remoteFleet) {
+    if (!csrf) throw new Error("Missing session");
+    headers.set("X-Cells-CSRF", csrf);
+    const r = await fetch("/api/admin/" + path, {
+      ...options,
+      headers,
+      redirect: "error",
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+    if ((r.status === 401 || r.status === 403) && path !== "actions") lock();
+    return r;
+  }
   headers.set("X-Cells-Console", "1");
   if (token) headers.set("Authorization", "Bearer " + token);
   const response = await fetch("/api/" + path, {
@@ -25,6 +65,12 @@ export async function api(path: string, options: RequestInit = {}) {
 }
 export function lock() {
   token = "";
+  if (remoteFleet) {
+    csrf = "";
+    document.getElementById("root")?.replaceChildren();
+    location.replace("/work");
+    return;
+  }
   location.reload();
 }
 export async function connect(code: string) {
@@ -39,6 +85,19 @@ export async function connect(code: string) {
   window.setTimeout(lock, session.expires_in * 1000);
 }
 export async function signOut() {
+  if (remoteFleet) {
+    try {
+      const r = await portalRequest({ logout: csrf });
+      if (!r.ok && r.status !== 401) throw new Error();
+      notifications?.postMessage("signed-out");
+      lock();
+    } catch {
+      window.alert(
+        "Sign-out wasn’t confirmed. Your session may still be active. Try signing out again.",
+      );
+    }
+    return;
+  }
   try {
     await api("session", { method: "DELETE" });
   } finally {

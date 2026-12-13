@@ -1,12 +1,13 @@
-# Personal Cells portal
+# Cells portal
 
 `cells-portal` serves a separate, read-only **My work** application for a
 small group of named users. The existing workstation viewer and manager
 remain loopback applications. Never forward either one to a public host.
 
 The portal exposes a sign-in shell at `/` and `/work`. Only authenticated
-sessions can read tasks. The application has no admin, shell, raw file,
-fleet inventory or write routes. A browser cannot choose an owner or supply
+sessions can read tasks. By default the portal registers no administration
+routes. An explicit fleet mapping enables the separate Administration
+workspace. Neither workspace accepts guest commands or raw file requests. A browser cannot choose an owner or supply
 an upstream identity. Files in the web distribution must be public assets.
 
 ## Identity contract
@@ -81,6 +82,64 @@ controller must bind `task_owner` to that principal on both identity and
 task responses. The portal verifies this value before removing it from the
 task response and sending the result to the browser.
 
+## Optional Administration workspace
+
+Leave `fleet` absent on personal accounts. If every member omits it, both
+`/admin` and `/api/admin/*` return 404. To enable access for one approved
+person, add a `fleet` object inside that person's existing member mapping.
+This example uses illustrative values.
+
+```json
+{
+  "sub": "immutable-subject",
+  "principal": "example-work",
+  "dir": "/run/members/example-work",
+  "fleet": {
+    "role": "operator",
+    "principal": "example-fleet",
+    "dir": "/run/managers/example-fleet",
+    "journal": "/var/lib/cells/journals/example-fleet"
+  }
+}
+```
+
+The portal checks the signed ID token and the exact subject mapping on
+login. All users need `cells-users`. Additional groups must match the
+configured role exactly. A missing or mismatched group leaves only My work.
+
+| Additional group | Configured role | Fleet permissions |
+|---|---|---|
+| `cells-operators` | `operator` | Inventory, metrics, activity, create, start, stop and delete across the fleet |
+| `cells-admins` | `admin` | The same permissions plus host drain and resume |
+
+Use a unique controller `user` with role `manager`, a quota of 1–8 and
+a dedicated read-only credential mount for each person. Both groups use
+these bounded manager credentials. Never mount an unrestricted controller
+operator key. The controller must authorize the distinct fleet principal
+and records that principal on mutations. The member identity continues to
+scope all task history. Store each manager's write-once request journal on
+a separate persistent directory accessible to the portal UID, mode 0700,
+outside the distribution and credential mounts. Keep it across restarts.
+Reconcile uncertain requests against the journal, controller and owning
+host before clearing the reminder. Never replay journal entries.
+
+Authorized users can open the Bitop Cells menu to switch between My work
+and Administration. Direct navigation without a fleet session redirects
+to `/work` when the feature is enabled. Each fleet API call requires the
+session cookie and matching `X-Cells-CSRF`. The server verifies the manager
+with the controller and restricts operation lookups to the same actor.
+The only routes under `/api/admin` are GET for `me`, `overview`,
+`cells/{id}`, `cells/{id}/metrics` and `operations/{key}`, plus
+same-origin POST to `actions` with a 4096-byte limit. The server checks
+the target and session again before dispatch. Host admission requires
+the admin role even on direct API calls.
+
+Before enabling remote ingress, verify an isolated role matrix, a
+dedicated writable journal, a signed portal image and role-specific
+Authentik mappings. Keep the local listeners private. Allow only the
+exact admin routes through a reviewed HTTPS gateway. Remove the mapping
+and restart to revoke active access, then revoke the associated credential.
+
 ## Build and verify
 
 Run from this checkout with its sibling cells-core and UI prerequisites.
@@ -127,7 +186,8 @@ target/release/cells-portal
   displace the oldest pending attempt. Active sessions stay intact. Apply ingress request
   limits, especially to login. A restart invalidates all sessions.
 - `GET /api/session` returns a principal, session CSRF token and
-  `admin: false`. Personal reads use `GET /api/tasks`, `GET /api/tasks/before/{cursor}`
+  `expires_in` in seconds, `fleet_role` (null, operator or admin), and an
+  `admin` flag true only for an administrator. Personal reads use `GET /api/tasks`, `GET /api/tasks/before/{cursor}`
   and `GET /api/tasks/{task_id}`. Search and counts apply to the current
   page. A direct link uses `/work#task/{task_id}`. Task IDs are 32 lowercase hex characters.
   The UI sends `X-Cells-CSRF` on reads to detect an account change in a
@@ -154,7 +214,7 @@ python3 -B deploy/test_portal_release.py
 ```
 
 The runtime image contains only the portal, libraries, CA bundle and
-personal assets under `/usr/share/cells-web/dist`. Run as UID/GID 10001,
+portal assets under `/usr/share/cells-web/dist`. Run as UID/GID 10001,
 read-only, with no Linux capabilities. The package test uses temporary
 signing keys and Python cryptography 50.0.1.
 

@@ -1,3 +1,4 @@
+import { Spaces } from "../space";
 import { useState, useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -167,7 +168,7 @@ export function Work({ me, signOut }: { me: Session; signOut: () => void }) {
     <>
       <header>
         <div className="wrap bar">
-          <Brand />
+          {me.fleet_role ? <Spaces /> : <Brand />}
           <div className="identity">
             <span className="avatar" aria-hidden="true">
               {initials}

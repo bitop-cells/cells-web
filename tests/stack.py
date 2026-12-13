@@ -82,7 +82,7 @@ def agent(sock):
                         json.dumps({"error": "insufficient host capacity"}).encode()
                     )
                     continue
-                cid = "c-" + "a" * 32
+                cid = "c-" + (secrets.token_hex(16) if project_worker else "a" * 32)
                 cells[cid] = value = {
                     "name": args[1],
                     "id": cid,
@@ -300,6 +300,11 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
 
         assert with_mcp
         plan = prepare(tmp, root, env, accounts, provision)
+        if os.environ.get("CELLS_TEST_PORTAL") == "1":
+            for name in ["fleet-one", "fleet-two"]:
+                provision(name)
+                accounts[name] = dict(kind="user", role="manager", quota=1)
+                (tmp / (name + "-journal")).mkdir(mode=0o700)
     (ctrl / "accounts.json").write_text(json.dumps(accounts))
     (tmp / "sites").write_text(
         json.dumps(
@@ -575,3 +580,14 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             from portal_fixture import verify_portal
 
             verify_portal(tmp, root, env, api, task_id, cleanup, stop, port)
+            for name in ["fleet-one", "fleet-two"]:
+                assert (
+                    sql(
+                        f"select count(*) from operations where actor='{name}' and state='ok'"
+                    )
+                    == "2"
+                )
+                assert len(list((tmp / (name + "-journal")).iterdir())) == 2
+            assert (
+                sql("select count(*) from ownership where released_at is null") == "0"
+            )

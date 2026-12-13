@@ -22,7 +22,7 @@ export const rejection: Record<number, string> = {
   423: "Another action is being submitted. Wait for its result.",
   424: "Could not verify inventory. Nothing was sent.",
   429: "Allocation limit reached. Check your running and stopped Cells.",
-  507: "Could not record the request. Check the local journal before trying again.",
+  507: "Could not record the request. Check the request journal before trying again.",
 };
 // A suspended tab can still run JavaScript after its session is revoked.
 // Each intent owns a separate entry, so a late 401 can only discard that intent.

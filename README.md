@@ -1,7 +1,9 @@
 # Bitop Cells console
 
 For personal task history see the [My work portal](PORTAL.md), a separate
-server with OIDC login and member-only reads. A local build creates no route.
+server with OIDC login and owner-scoped reads. Explicit fleet grants
+enable [Administration](PORTAL.md#optional-administration-workspace) on
+that server. Building locally leaves all live routes unchanged.
 
 The single-user administration console is **loopback-only**.
 Run the viewer or explicitly enable a separate named manager process. React,
@@ -194,5 +196,7 @@ Submission exits before the executor starts. The fixture checks queued
 cancellation, replay, scope, event history, paging and verified deletion.
 Chromium follows a signed code flow via an isolated HTTPS issuer and
 private test ingress. It checks wrong-group refusal, the saved report,
-direct cross-owner denial and sign-out. The guest is simulated. This
+direct cross-owner denial and sign-out. It also tests the workspace
+switcher, actor-specific journals, operator Cell creation and deletion,
+rejected operator drain, and admin drain and resume. The guest is simulated. This
 does not provision or verify real Authentik, routing or a microVM.

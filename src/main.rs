@@ -1,6 +1,8 @@
 //! Separate loopback-only viewer and single-user management modes.
-mod actions;
-mod controller;
+use cells_web::{
+    actions::{Intent, Management},
+    cell_id, controller, hex_id, manager_identity,
+};
 mod session;
 use axum::{
     Json, Router,
@@ -24,10 +26,8 @@ const VIEWER: &str = "127.0.0.1:7840";
 const MANAGER: &str = "127.0.0.1:7841";
 
 struct Manager {
-    principal: String,
     sessions: Arc<Mutex<Sessions>>,
-    journal: PathBuf,
-    dispatch: tokio::sync::Mutex<()>,
+    management: Management,
 }
 struct Console {
     controller: Box<dyn Controller>,
@@ -108,13 +108,13 @@ async fn logout(State(s): State<Shared>, h: HeaderMap) -> StatusCode {
         StatusCode::UNAUTHORIZED
     }
 }
-fn hex_id(s: &str) -> bool {
-    s.len() == 32
-        && s.bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-}
-fn cell_id(id: &str) -> bool {
-    id.strip_prefix("c-").is_some_and(hex_id)
+async fn submit(State(s): State<Shared>, h: HeaderMap, Json(intent): Json<Intent>) -> Reply {
+    let m = s.manager.as_ref().ok_or(StatusCode::FORBIDDEN)?;
+    m.management
+        .submit(s.controller.as_ref(), intent, true, || {
+            m.sessions.lock().unwrap().authorized(&h)
+        })
+        .await
 }
 async fn metrics(State(s): State<Shared>, Path(id): Path<String>) -> Reply {
     if !cell_id(&id) {
@@ -158,7 +158,7 @@ fn app(s: Shared) -> Router {
     if s.manager.is_some() {
         app = app
             .route("/api/session", post(pair).delete(logout))
-            .route("/api/actions", post(actions::submit))
+            .route("/api/actions", post(submit))
             .route("/api/cells/{id}", get(cell_status))
             .route("/api/operations/{key}", get(operation));
     }
@@ -170,14 +170,7 @@ fn app(s: Shared) -> Router {
 fn matches_identity(me: &Value, manager: Option<&str>) -> bool {
     match manager {
         None => me["role"] == "viewer",
-        Some(name) => {
-            cells_core::compute::label(name)
-                && name != "operator"
-                && me["principal"] == name
-                && me["role"] == "manager"
-                && me["kind"] == "user"
-                && matches!(me["max_cells"].as_u64(), Some(1..=8))
-        }
+        Some(name) => manager_identity(me, name),
     }
 }
 
@@ -223,9 +216,11 @@ async fn main() {
             "use an absolute private journal directory"
         );
         Manager {
-            principal,
-            journal,
-            dispatch: Default::default(),
+            management: Management {
+                principal,
+                journal,
+                dispatch: Default::default(),
+            },
             sessions: Sessions::terminal(),
         }
     });

@@ -1,4 +1,4 @@
-//! Dedicated personal portal. No local console routes, manager state or operator keys.
+//! Personal portal with optional subject-bound fleet administration.
 mod portal;
 
 #[tokio::main]

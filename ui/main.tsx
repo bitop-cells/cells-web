@@ -1,3 +1,4 @@
+import { Spaces } from "./space";
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -24,7 +25,7 @@ import "./style.css";
 import { pages, Sidebar, Tabs } from "./navigation";
 import { Tasks } from "./activity";
 import { Charts, useHistory } from "./history";
-import { api, signOut, minutesLeft } from "./session";
+import { api, signOut, minutesLeft, remoteFleet, beginFleet } from "./session";
 import {
   Pair,
   current,
@@ -40,8 +41,9 @@ function Session() {
   const identity = useQuery({
     queryKey: ["me"],
     queryFn: async ({ signal }) => {
+      if (remoteFleet) await beginFleet(signal);
       const r = await api("me", { signal });
-      if (r.status === 401) return null;
+      if (r.status === 401 && !remoteFleet) return null;
       if (!r.ok) throw new Error();
       return account.parse(await r.json());
     },
@@ -61,6 +63,7 @@ function Session() {
 }
 function App({ me }: { me: Account }) {
   const manager = me.role === "manager";
+  const operator = me.role === "manager" && me.fleet_role === "operator";
   const [action, choose] = useState<Action | null>(null);
   const review = (a: Action) => {
     choose(a);
@@ -150,7 +153,10 @@ function App({ me }: { me: Account }) {
     .slice(0, 2);
   const incomplete =
     data && (data.cells === null || data.hosts.some((h) => h.error));
-  const actions = manager && detail ? actionsFor(detail, page, id) : [];
+  const actions =
+    manager && detail && !(operator && page === "hosts")
+      ? actionsFor(detail, page, id)
+      : [];
   const locked = !data || info.isError || blocked;
   const snapshot = action?.verb === "create" ? data : detail;
   const stale = !!(action && snapshot && !current(action, snapshot));
@@ -168,10 +174,14 @@ function App({ me }: { me: Account }) {
             >
               <PanelLeft />
             </button>
-            <a href="#overview" className="brand">
-              <img src="/cells.svg" alt="" />
-              Bitop Cells
-            </a>
+            {remoteFleet ? (
+              <Spaces fleet />
+            ) : (
+              <a href="#overview" className="brand">
+                <img src="/cells.svg" alt="" />
+                Bitop Cells
+              </a>
+            )}
           </div>
           <button
             className="lookup"
@@ -229,6 +239,7 @@ function App({ me }: { me: Account }) {
             if (matchMedia("(max-width: 820px)").matches) setNav(false);
           }}
           manager={manager}
+          fleetRole={me.role === "manager" ? me.fleet_role : undefined}
           account={() => open("account")}
         />
         <div className="work">
@@ -280,7 +291,7 @@ function App({ me }: { me: Account }) {
                   ? "Showing the last snapshot from " +
                     new Date(info.dataUpdatedAt).toLocaleTimeString() +
                     "."
-                  : "Check the local viewer and private API connection."}{" "}
+                  : "Check the console and private API connection."}{" "}
                 <button onClick={refresh}>Retry</button>
               </div>
             )}
@@ -360,9 +371,14 @@ function App({ me }: { me: Account }) {
               {manager ? (
                 <>
                   <p>
-                    Fleet manager · {me.max_cells} Cell allocation limit. You
-                    can manage all Cells and host admission. Guest commands are
-                    disabled.
+                    {operator
+                      ? "Fleet operator"
+                      : remoteFleet
+                        ? "Fleet administrator"
+                        : "Fleet manager"}{" "}
+                    · {me.max_cells} Cell allocation limit. You can manage all
+                    Cells{operator ? "" : " and host admission"}. Guest commands
+                    are disabled.
                   </p>
                   <p>Session expires in {minutesLeft()} min.</p>
                   <button onClick={() => void signOut()}>Sign out</button>

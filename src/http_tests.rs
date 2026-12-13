@@ -104,10 +104,12 @@ async fn unpaired_origin_replay_duplicate_and_revoked_writes_cannot_dispatch() {
             journal: tmp.path().into(),
         }),
         manager: Some(Manager {
-            principal: "alice".into(),
             sessions,
-            journal: tmp.path().into(),
-            dispatch: Default::default(),
+            management: Management {
+                principal: "alice".into(),
+                journal: tmp.path().into(),
+                dispatch: Default::default(),
+            },
         }),
         me: json!({"principal":"alice","role":"manager"}),
     });
@@ -155,7 +157,14 @@ async fn unpaired_origin_replay_duplicate_and_revoked_writes_cannot_dispatch() {
         .headers_mut()
         .append("authorization", auth.parse().unwrap());
     assert_eq!(call(duplicate).await.status(), 401);
-    let lock = state.manager.as_ref().unwrap().dispatch.lock().await;
+    let lock = state
+        .manager
+        .as_ref()
+        .unwrap()
+        .management
+        .dispatch
+        .lock()
+        .await;
     assert_eq!(call(submit(&auth)).await.status(), 423);
     drop(lock);
     assert!(writes.lock().unwrap().is_empty());

@@ -74,7 +74,11 @@ impl Issuer {
             Utc::now(),
             StandardClaims::<CoreGenderClaim>::new(SubjectIdentifier::new(sub.into())),
             identity::Membership {
-                groups: vec![group.to_owned()],
+                groups: match code {
+                    "admin" | "bob" => vec![group.to_owned(), "cells-admins".into()],
+                    "ops" => vec![group.to_owned(), "cells-operators".into()],
+                    _ => vec![group.to_owned()],
+                },
             },
         )
         .set_nonce(Some(Nonce::new(nonce)));
@@ -158,6 +162,9 @@ struct App {
 }
 impl App {
     async fn new() -> Self {
+        Self::with_grant(None).await
+    }
+    async fn with_grant(grant: Option<Arc<fleet::Fleet>>) -> Self {
         let issuer = Arc::new(Issuer::default());
         let provider = Provider::discover(
             ISSUER,
@@ -174,6 +181,7 @@ impl App {
                 (
                     s.to_owned(),
                     Arc::new(Member {
+                        fleet: if p == "alice" { grant.clone() } else { None },
                         principal: p.into(),
                         tasks: Box::new(Controller(p)),
                     }),
@@ -269,6 +277,8 @@ async fn body(resp: Response) -> Value {
 async fn signed_code_flow_is_one_use_scoped_and_revocable() {
     let app = App::new().await;
     assert_eq!(app.call("/work", "", &[]).await.status(), 200);
+    assert_eq!(app.call("/admin", "", &[]).await.status(), 404);
+    assert_eq!(app.call("/api/admin/me", "", &[]).await.status(), 404);
     assert_eq!(
         app.call("/api/tasks", "", &[("x-authentik-username", "alice")])
             .await
@@ -429,11 +439,14 @@ fn rejects_untrusted_files_and_insecure_issuer() {
 fn expired_sessions_fail_closed() {
     let mut sessions = Sessions::default();
     let member = Arc::new(Member {
+        fleet: None,
         principal: "alice".into(),
         tasks: Box::new(Controller("alice")),
     });
     let mut headers = HeaderMap::new();
-    let cookie = sessions.open(&headers, member, Duration::ZERO).unwrap();
+    let cookie = sessions
+        .open(&headers, member, Duration::ZERO, None)
+        .unwrap();
     headers.insert("cookie", cookie);
     assert!(sessions.current(&headers).is_none());
 }
@@ -458,4 +471,99 @@ async fn abandoned_logins_cannot_lock_out_new_sessions() {
         .await;
     assert_eq!(replay.headers()["location"], "/work?error=login");
     assert_eq!(app.exchange("alice").await.headers()["location"], "/work");
+}
+
+struct ManagerClient;
+#[async_trait::async_trait]
+impl cells_web::controller::Controller for ManagerClient {
+    async fn send(&self, req: hyper::Request<Full<Bytes>>, _: u64) -> Result<Value, StatusCode> {
+        assert_eq!(req.method(), Method::GET);
+        assert!(!req.headers().contains_key("cookie"));
+        assert!(!req.headers().contains_key("x-cells-csrf"));
+        match req.uri().path() {
+            "/v1/me" => {
+                Ok(json!({"principal":"alice-fleet","kind":"user","role":"manager","max_cells":1}))
+            }
+            "/v1/overview" => Ok(json!({"hosts":[]})),
+            _ if req.uri().path() == format!("/v1/operations/{TASK}") => {
+                Ok(json!({"actor":"other","request_id":TASK}))
+            }
+            _ => panic!("request outside expected fleet reads"),
+        }
+    }
+}
+#[tokio::test]
+async fn fleet_requires_both_a_signed_group_and_an_explicit_grant() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = App::with_grant(Some(Arc::new(fleet::Fleet {
+        role: fleet::Role::Admin,
+        client: Box::new(ManagerClient),
+        management: cells_web::actions::Management {
+            principal: "alice-fleet".into(),
+            journal: tmp.path().to_owned(),
+            dispatch: Default::default(),
+        },
+    })))
+    .await;
+    for code in ["alice", "bob", "ops", "admin"] {
+        let cookie = get_cookie(app.exchange(code).await, SESSION);
+        let info = body(app.call("/api/session", &cookie, &[]).await).await;
+        let permitted = code == "admin";
+        assert_eq!(info["admin"], permitted);
+        let csrf = ("x-cells-csrf", info["csrf"].as_str().unwrap());
+        assert_eq!(
+            app.call("/admin", &cookie, &[]).await.status(),
+            if permitted { 200 } else { 303 }
+        );
+        assert_eq!(
+            app.call(
+                "/api/admin/overview",
+                &cookie,
+                &[csrf, ("x-authentik-groups", "cells-admins")]
+            )
+            .await
+            .status(),
+            if permitted { 200 } else { 403 }
+        );
+        if permitted {
+            assert_eq!(
+                body(app.call("/api/admin/me", &cookie, &[csrf]).await).await["principal"],
+                "alice-fleet"
+            );
+            assert_eq!(
+                body(app.call("/api/tasks", &cookie, &[csrf]).await).await["tasks"],
+                json!(["alice"])
+            );
+            for headers in [
+                vec![],
+                vec![csrf, csrf],
+                vec![("x-cells-csrf", "wrong")],
+                vec![csrf, ("sec-fetch-site", "cross-site")],
+            ] {
+                assert_eq!(
+                    app.call("/api/admin/overview", &cookie, &headers)
+                        .await
+                        .status(),
+                    403
+                );
+            }
+            for path in [
+                format!("/api/admin/operations/{TASK}"),
+                "/api/admin/cells/invalid".into(),
+                "/api/admin/exec".into(),
+            ] {
+                assert_eq!(app.call(&path, &cookie, &[csrf]).await.status(), 404);
+            }
+            assert_eq!(
+                app.call("/auth/logout", &cookie, &[csrf, ("origin", ORIGIN)])
+                    .await
+                    .status(),
+                204
+            );
+            assert_eq!(
+                app.call("/api/admin/me", &cookie, &[csrf]).await.status(),
+                401
+            );
+        }
+    }
 }

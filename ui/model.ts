@@ -65,6 +65,7 @@ export const account = z.discriminatedUnion("role", [
   z.object({
     principal: z.string(),
     role: z.literal("manager"),
+    fleet_role: z.enum(["operator", "admin"]).optional(),
     kind: z.literal("user"),
     max_cells: z.number().int().min(1).max(8),
   }),

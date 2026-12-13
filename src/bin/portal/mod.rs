@@ -1,3 +1,4 @@
+mod fleet;
 mod identity;
 mod session;
 
@@ -46,6 +47,7 @@ struct Config {
 #[serde(deny_unknown_fields)]
 struct Mapping {
     sub: String,
+    fleet: Option<fleet::Grant>,
     principal: String,
     dir: PathBuf,
 }
@@ -74,6 +76,7 @@ impl Tasks for Remote {
 struct Member {
     principal: String,
     tasks: Box<dyn Tasks>,
+    fleet: Option<Arc<fleet::Fleet>>,
 }
 impl Member {
     async fn verify(&self) -> Result<(), StatusCode> {
@@ -210,10 +213,15 @@ async fn exchange(
         .await?;
     let member = app.members.get(&identity.subject).ok_or(Failure::Denied)?;
     member.verify().await.map_err(|_| Failure::Unavailable)?;
+    let fleet = member
+        .fleet
+        .as_ref()
+        .filter(|f| f.permits(&identity.groups))
+        .cloned();
     app.sessions
         .lock()
         .unwrap()
-        .open(h, member.clone(), identity.lifetime)
+        .open(h, member.clone(), identity.lifetime, fleet)
         .map_err(|_| Failure::Unavailable)
 }
 async fn callback(
@@ -242,8 +250,10 @@ async fn callback(
 async fn session_info(State(app): State<Shared>, h: HeaderMap) -> Reply {
     let sessions = app.sessions.lock().unwrap();
     let s = sessions.current(&h).ok_or(StatusCode::UNAUTHORIZED)?;
+    let role = s.fleet.as_ref().map(|f| f.role);
     Ok(Json(
-        json!({"name":s.member.principal,"csrf":s.csrf,"admin":false}),
+        json!({"name":s.member.principal,"csrf":s.csrf,"admin":role==Some(fleet::Role::Admin),
+        "fleet_role":role,"expires_in":s.remaining()}),
     ))
 }
 async fn logout(State(app): State<Shared>, h: HeaderMap) -> Result<Response, StatusCode> {
@@ -297,7 +307,11 @@ async fn detail(State(app): State<Shared>, h: HeaderMap, Path(id): Path<String>)
 }
 fn router(app: Shared, dist: PathBuf) -> Router {
     let shell = ServeFile::new(dist.join("work.html"));
-    Router::new()
+    let mut routes = Router::new();
+    if app.members.values().any(|m| m.fleet.is_some()) {
+        routes = routes.merge(fleet::routes(app.clone(), shell.clone()));
+    }
+    routes
         .route_service("/", shell.clone())
         .route_service("/work", shell)
         .nest_service(
@@ -374,7 +388,12 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         {
             return Err("Invalid or duplicate member mapping".into());
         }
+        let fleet = match mapping.fleet {
+            Some(grant) => Some(Arc::new(grant.load(&dist, &mut names, &mut dirs).await?)),
+            None => None,
+        };
         let member = Member {
+            fleet,
             principal: mapping.principal,
             tasks: Box::new(Remote::load(mapping.dir)?),
         };

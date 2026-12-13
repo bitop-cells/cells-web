@@ -21,8 +21,17 @@ pub struct Sessions {
 #[derive(Clone)]
 pub struct Session {
     pub member: Arc<Member>,
+    pub fleet: Option<Arc<super::fleet::Fleet>>,
     pub csrf: String,
     deadline: Instant,
+}
+
+impl Session {
+    pub fn remaining(&self) -> u64 {
+        self.deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs()
+    }
 }
 
 fn token() -> Result<String, StatusCode> {
@@ -95,6 +104,7 @@ impl Sessions {
         h: &HeaderMap,
         member: Arc<Member>,
         ttl: Duration,
+        fleet: Option<Arc<super::fleet::Fleet>>,
     ) -> Result<HeaderValue, StatusCode> {
         let now = Instant::now();
         self.active.retain(|_, s| s.deadline > now);
@@ -110,6 +120,7 @@ impl Sessions {
             id,
             Session {
                 member,
+                fleet,
                 csrf: token()?,
                 deadline: now + ttl,
             },
@@ -132,11 +143,15 @@ impl Sessions {
         }
         Ok(session.member.clone())
     }
-    pub fn logout(&mut self, h: &HeaderMap) -> Result<(), StatusCode> {
+    pub fn bound(&self, h: &HeaderMap) -> Result<&Session, StatusCode> {
         let session = self.current(h).ok_or(StatusCode::UNAUTHORIZED)?;
         if !single(h, "x-cells-csrf").is_some_and(|token| same(token, &session.csrf)) {
             return Err(StatusCode::FORBIDDEN);
         }
+        Ok(session)
+    }
+    pub fn logout(&mut self, h: &HeaderMap) -> Result<(), StatusCode> {
+        self.bound(h)?;
         self.active.remove(cookie(h, SESSION).unwrap());
         if let Some(prior) = cookie(h, LOGIN) {
             self.pending.remove(prior);

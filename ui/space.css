@@ -1,0 +1,76 @@
+.spaces {
+  position: relative;
+  flex: none;
+  color: var(--ink, var(--text));
+}
+.spaces > button {
+  border: 0;
+  padding: 0 4px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: inherit;
+  background: transparent;
+  letter-spacing: -0.035em;
+  font-size: 16px;
+  font-weight: 620;
+  min-height: 40px;
+}
+.spaces.from-work > button {
+  font-size: 19px;
+  padding-left: 0;
+}
+.spaces > button svg:first-child {
+  width: 26px;
+  height: 26px;
+}
+.spaces > button svg:last-child {
+  color: var(--soft, var(--dim));
+}
+#workspace-links {
+  position: absolute;
+  z-index: 100;
+  top: calc(100% + 6px);
+  left: 0;
+  padding: 5px;
+  width: 213px;
+  border: 1px solid var(--line, var(--rule));
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: 0 12px 38px #0712282b;
+}
+#workspace-links a {
+  min-height: 42px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 11px;
+  font-weight: 500;
+  font-size: 14px;
+  color: inherit;
+  text-decoration: none;
+  border-radius: 6px;
+}
+#workspace-links a[aria-current] {
+  color: var(--accent, var(--blue));
+}
+#workspace-links a:hover,
+#workspace-links a:focus-visible {
+  background: var(--hover, var(--bg));
+}
+#workspace-links a svg:nth-child(2) {
+  margin-left: auto;
+}
+@media (max-width: 580px) {
+  .spaces.from-admin span {
+    display: none;
+  }
+  .spaces.from-admin > button {
+    gap: 1px;
+    padding: 0;
+  }
+  .spaces.from-work > button {
+    font-size: 17px;
+    gap: 5px;
+  }
+}
