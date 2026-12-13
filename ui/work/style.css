@@ -468,6 +468,35 @@ pre {
   margin-top: 5px;
   unicode-bidi: plaintext;
 }
+.outputHeading,
+.outputHeading h2 {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0 7px;
+}
+.outputHeading {
+  justify-content: space-between;
+}
+.outputHeading h2,
+.outputHeading .actions {
+  margin: 0;
+}
+.outputHeading h2 svg,
+.runningOutput > code {
+  color: var(--blue);
+}
+.logNote {
+  font-size: 12px;
+  color: var(--soft);
+  margin: 4px 0 8px;
+}
+.runningOutput pre {
+  margin-top: 10px;
+  max-height: 13rem;
+  overscroll-behavior: contain;
+  border: 1px solid var(--line);
+}
 .hash {
   font-size: 12px;
 }

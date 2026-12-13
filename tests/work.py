@@ -49,6 +49,20 @@ EVENTS = [
     dict(state="running", step="test.sh", cleanup="pending", at=NOW - 130),
     dict(state="failed", step="test.sh", cleanup="verified", at=NOW - 125),
 ]
+LIVE = {
+    **TASKS[1],
+    "report": None,
+    "live_log": "Checking source files…\n"
+    "  ✓ 84 files checked\n"
+    "Building linux/amd64\n"
+    "  [1/3] Compiling workspace\n"
+    "  [2/3] Running unit tests",
+    "events": [
+        dict(state="queued", step=None, cleanup="pending", at=NOW - 490),
+        dict(state="running", step="build.sh", cleanup="pending", at=NOW - 480),
+    ],
+}
+live_status = 200
 OLD = {
     **TASKS[0],
     "task_id": "a" * 32,
@@ -100,6 +114,10 @@ def intercept(route):
         return route.fulfill(json={"tasks": [OLD]})
     if path == "/api/tasks/" + OLD["task_id"]:
         return route.fulfill(json=OLD)
+    if path == "/api/tasks/" + LIVE["task_id"]:
+        if live_status != 200:
+            return route.fulfill(status=live_status)
+        return route.fulfill(json=LIVE)
     if path == "/api/tasks/" + TASKS[0]["task_id"]:
         if details != 200:
             return route.fulfill(status=details)
@@ -229,6 +247,71 @@ with sync_playwright() as pw:
     expect(page.get_by_role("alert")).to_contain_text("session expired")
     expect(rows).to_have_count(0)
     response = 200
+    page.clock.install()
+    page.goto(ORIGIN + "/work")
+    build = page.get_by_role("button", name="Linux build", exact=False)
+    build.click()
+    output = page.get_by_role("region", name="Latest output from build.sh")
+    expect(output).to_have_text(LIVE["live_log"])
+    widths("running")
+    page.get_by_role("link", name="Task link").click()
+    expect(page.get_by_role("heading", name="Linux build")).to_be_visible()
+    page.emulate_media(color_scheme="dark")
+    widths("running-link")
+    page.emulate_media(color_scheme="light")
+    # Force a real detail refresh via the browser clock. Astral characters
+    # count as one scalar. Never execute markup or retain an earlier tail.
+    attack = "<img src=x onerror=alert(1)>\n"
+    LIVE["live_log"] = attack + "🧪" * (1024 - len(attack))
+    page.clock.fast_forward(5100)
+    expect(output).to_have_text(LIVE["live_log"])
+    expect(page.locator("img")).to_have_count(0)
+    page.set_viewport_size({"width": 320, "height": 850})
+    assert output.evaluate(
+        "el => el.scrollWidth <= el.clientWidth && el.scrollHeight > el.clientHeight"
+    )
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    output.focus()
+    expect(output).to_be_focused()
+    page.get_by_role("button", name="Copy log").click()
+    expect(page.get_by_text("Copied", exact=True)).to_be_visible()
+    assert page.evaluate("navigator.clipboard.readText()") == LIVE["live_log"]
+    live_status = 503
+    page.clock.fast_forward(5100)
+    expect(page.get_by_role("alert")).to_contain_text("last available task details")
+    expect(output).to_be_visible()
+    live_status = 404
+    page.clock.fast_forward(5100)
+    expect(page.get_by_text("This task is no longer available.")).to_be_visible()
+    expect(output).to_have_count(0)
+    live_status = 200
+    LIVE["live_log"] = "X" * 1025
+    page.reload()
+    expect(page.get_by_text("We couldn’t load this task.")).to_be_visible()
+    expect(output).to_have_count(0)
+    LIVE["live_log"] = "Checks finished"
+    page.get_by_role("button", name="Try again").click()
+    expect(output).to_have_text("Checks finished")
+    LIVE.update(state="succeeded", cleanup="verified")
+    # Even a response carrying a leftover tail cannot render it after finish.
+    page.clock.fast_forward(5100)
+    expect(page.get_by_text("Cell released", exact=True)).to_be_visible()
+    expect(page.get_by_text("Checks finished")).to_have_count(0)
+    expect(page.get_by_role("button", name="Copy log")).to_have_count(0)
+    page.get_by_role("link", name="Back to My work").click()
+    expect(rows).to_have_count(4)
+    # The list can see completion first, even without an updated_at change.
+    LIVE.update(state="running", cleanup="pending")
+    build.click()
+    expect(output).to_be_visible()
+    TASKS[1].update(state="succeeded", cleanup="verified")
+    page.get_by_role("button", name="Refresh tasks").click()
+    expect(page.get_by_text("Updating task…")).to_be_visible()
+    expect(output).to_have_count(0)
+    LIVE.update(state="succeeded", cleanup="verified")
+    page.clock.fast_forward(5100)
+    expect(page.get_by_text("Cell released", exact=True)).to_be_visible()
+    expect(output).to_have_count(0)
     TASKS.clear()
     page.reload()
     expect(page.get_by_text("No tasks yet")).to_be_visible()
@@ -238,5 +321,5 @@ with sync_playwright() as pw:
     assert not errors, errors
     browser.close()
     print(
-        "PASS: personal portal login, filters, history, deep links, safe logs and downloads, mobile layout, expiry and sign-out"
+        "PASS: personal portal login, filters, history, deep links, live output, safe logs and downloads, mobile layout, expiry and sign-out"
     )

@@ -175,6 +175,15 @@ def verify_tasks(tmp, root, env, plan, api, open_mcp, sql, cleanup, stop):
     observed = call("cell_task_status", dict(task_id=task, wait_seconds=7, metadata_only=True))
     assert observed["state"] == "running" and observed["step"] in (None, "prepare.sh")
     assert observed["report"] is None and observed["report_omitted"] is False
+    assert "live_log" not in observed
+    live = call("cell_task_status", {"task_id": task})
+    assert live["state"] == "running" and live["step"] == "prepare.sh", live["state"]
+    assert live["live_log"].strip() == "started"
+    assert all("live_log" not in item for item in call("list_cell_tasks")["tasks"])
+    assert all("live_log" not in event for event in live["events"])
+    close()
+    send, proc = open_mcp(submitter="agent-two")
+    call("cell_task_status", {"task_id": task}, error=True)
     close()
     assert worker.wait(timeout=35) == 0, "SIGTERM interrupted a running task"
     assert not pending.exists() and not ready()
@@ -196,6 +205,9 @@ def verify_tasks(tmp, root, env, plan, api, open_mcp, sql, cleanup, stop):
     assert meta["report"] is None and meta["report_omitted"] is True
     assert "All checks passed" not in json.dumps(meta)
     detail = call("cell_task_status", {"task_id": task})
+    assert "live_log" not in detail
+    assert sql("SELECT count(*) FROM tasks WHERE live_log IS NOT NULL") == "0"
+    print("PASS: scoped live script output, no list, history or metadata leak, cleared on finish.")
     assert "report_omitted" not in detail
     print("PASS: bounded MCP status wait, metadata-only report omission and reconnect.")
     assert detail["state"] == "succeeded" and detail["cleanup"] == "verified", detail

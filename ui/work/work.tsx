@@ -114,9 +114,7 @@ function Row({
         </time>
         <ChevronDown className="chevron" size={18} />
       </button>
-      {open && (
-        <TaskDetails id={t.task_id} updated={t.updated_at} csrf={csrf} />
-      )}
+      {open && <TaskDetails id={t.task_id} summary={t} csrf={csrf} />}
     </li>
   );
 }

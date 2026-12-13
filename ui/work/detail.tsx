@@ -1,11 +1,13 @@
-import { useQuery } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { FileText, Terminal, Copy, Download, Link2 } from "lucide-react";
 import {
   states,
   duration,
+  elapsed,
   type Report,
   type Detail,
+  type Task,
   dateLabel,
   loadDetail,
   Unavailable,
@@ -18,17 +20,18 @@ const cleanup = {
   not_needed: "No cleanup needed",
 };
 function CopyText({ text, link = false }: { text: string; link?: boolean }) {
-  const [message, setMessage] = useState("");
+  const [receipt, setReceipt] = useState<{ text: string; message: string }>();
   async function copy() {
     try {
       await navigator.clipboard.writeText(text);
-      setMessage("Copied");
+      setReceipt({ text, message: "Copied" });
     } catch {
-      setMessage(
-        link
+      setReceipt({
+        text,
+        message: link
           ? "Copy the address from your browser."
           : "Select the log to copy it manually.",
-      );
+      });
     }
   }
   return (
@@ -37,8 +40,61 @@ function CopyText({ text, link = false }: { text: string; link?: boolean }) {
         <Copy size={14} />
         {link ? "Copy task link" : "Copy log"}
       </button>
-      <span role="status">{message}</span>
+      <span role="status">{receipt?.text === text && receipt.message}</span>
     </div>
+  );
+}
+
+function RunningOutput({
+  step,
+  log,
+  updated,
+  standalone,
+}: {
+  step: string;
+  log?: string;
+  updated: number;
+  standalone: boolean;
+}) {
+  const area = useRef<HTMLPreElement>(null);
+  const follow = useRef(true);
+  useLayoutEffect(() => {
+    const box = area.current;
+    if (box && follow.current) box.scrollTop = box.scrollHeight;
+  }, [log]);
+  return (
+    <section className="runningOutput">
+      <div className="outputHeading">
+        <h2>
+          <Terminal size={16} aria-hidden="true" />
+          Latest output
+        </h2>
+        {log && <CopyText text={log} />}
+      </div>
+      {standalone && <code>{step}</code>}
+      {log && (
+        <div className="logNote">
+          Last 1,024 characters · {elapsed(updated)}
+        </div>
+      )}
+      {log ? (
+        <pre
+          ref={area}
+          role="region"
+          aria-label={"Latest output from " + step}
+          dir="ltr"
+          tabIndex={0}
+          onScroll={({ currentTarget: box }) => {
+            follow.current =
+              box.scrollHeight - box.clientHeight - box.scrollTop < 4;
+          }}
+        >
+          {log}
+        </pre>
+      ) : (
+        <p>Waiting for output.</p>
+      )}
+    </section>
   );
 }
 
@@ -181,9 +237,13 @@ function Body({ task: t, standalone }: { task: Detail; standalone: boolean }) {
         </span>
       </div>
       {t.state === "running" && t.step && (
-        <p className="runningStep">
-          Running <code>{t.step}</code>
-        </p>
+        <RunningOutput
+          key={t.step}
+          step={t.step}
+          log={t.live_log}
+          standalone={standalone}
+          updated={t.updated_at}
+        />
       )}
       {!t.report_expired && t.report?.cleanup_error && (
         <p className="warning">{t.report.cleanup_error}</p>
@@ -192,7 +252,7 @@ function Body({ task: t, standalone }: { task: Detail; standalone: boolean }) {
         <p>The report has expired. Task history is still available.</p>
       ) : t.report ? (
         <Results report={t.report} />
-      ) : (
+      ) : t.state === "running" && t.step ? null : (
         <p>
           {t.state === "running" || t.state === "queued"
             ? "Waiting for a report."
@@ -236,56 +296,90 @@ function Body({ task: t, standalone }: { task: Detail; standalone: boolean }) {
 }
 export function TaskDetails({
   id,
-  updated,
+  summary,
   csrf,
 }: {
   id: string;
-  updated?: number;
+  summary?: Task;
   csrf: string;
 }) {
-  const detail = useQuery<Detail>({
+  const client = useQueryClient();
+  const detail = useQuery<Detail | null>({
     queryKey: ["task", id],
-    refetchInterval: ({ state }) =>
-      !state.data ||
-      ["running", "queued", "unconfirmed"].includes(state.data.state)
-        ? 15000
-        : 60000,
+    refetchInterval: ({ state }) => {
+      if (state.data === null) return false;
+      const status = state.data?.state;
+      if (status === "running") return 5000;
+      if (!status || status === "queued" || status === "unconfirmed")
+        return 15000;
+      return 60000;
+    },
     queryFn: ({ signal }) => loadDetail(id, csrf, signal),
   });
-  const latest = detail.data?.updated_at;
+  const latest = detail.data;
+  // List and detail poll independently. A completed list row must never
+  // display an old running snapshot, even within the same timestamp second.
+  const behind =
+    summary &&
+    latest &&
+    (summary.updated_at > latest.updated_at ||
+      (latest.state === "running" &&
+        summary.state !== "queued" &&
+        summary.state !== "running"));
+  const sameScript =
+    latest?.state === "running" &&
+    summary?.state === "running" &&
+    latest.step === summary.step;
+  const hideSnapshot = behind && !sameScript;
   const refresh = detail.refetch;
   useEffect(() => {
-    if (updated !== undefined && latest !== undefined && updated > latest)
-      void refresh();
-  }, [updated, latest, refresh]);
+    if (behind) void refresh();
+  }, [behind, refresh, summary?.updated_at]);
+  useEffect(() => {
+    if (
+      summary?.state === "running" &&
+      latest &&
+      latest.state !== "running" &&
+      latest.state !== "queued"
+    )
+      void client.invalidateQueries({ queryKey: ["tasks"] });
+  }, [client, summary?.state, latest?.state]);
+  const stale =
+    !hideSnapshot &&
+    detail.isError &&
+    latest?.state === "running" &&
+    detail.error instanceof Unavailable &&
+    detail.error.status >= 500;
   return (
     <div className="detail">
       {detail.isPending ? (
         <p role="status">Loading task…</p>
-      ) : detail.isError ? (
+      ) : latest === null ? (
+        <div role="alert">This task is no longer available.</div>
+      ) : detail.isError && !stale ? (
         <div role="alert">
-          {detail.error instanceof Unavailable &&
-          detail.error.status === 404 ? (
-            "This task is no longer available."
-          ) : (
-            <>
-              We couldn’t load this task.{" "}
-              <button onClick={() => detail.refetch()}>Try again</button>
-            </>
-          )}
+          We couldn’t load this task.{" "}
+          <button onClick={() => detail.refetch()}>Try again</button>
         </div>
+      ) : hideSnapshot || !latest ? (
+        <p role="status">Updating task…</p>
       ) : (
         <>
-          {updated === undefined && (
+          {stale && (
+            <p role="alert" className="warning">
+              Update failed. Showing the last available task details.
+            </p>
+          )}
+          {!summary && (
             <div className="linkedHeading">
-              <h1>{detail.data.project}</h1>
+              <h1>{latest.project}</h1>
               <p>
-                {states[detail.data.state]} · {detail.data.agent} ·{" "}
-                <code>{detail.data.revision.slice(0, 8)}</code>
+                {states[latest.state]} · {latest.agent} ·{" "}
+                <code>{latest.revision.slice(0, 8)}</code>
               </p>
             </div>
           )}
-          <Body task={detail.data} standalone={updated === undefined} />
+          <Body task={latest} standalone={!summary} />
         </>
       )}
     </div>

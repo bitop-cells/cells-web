@@ -62,6 +62,11 @@ const event = task
   .extend({ at: timestamp });
 const detail = task.extend({
   report: report.nullable(),
+  live_log: z
+    .string()
+    .max(2048)
+    .refine((s) => Array.from(s).length <= 1024)
+    .optional(),
   events: z.array(event).optional(),
   report_expired: z.boolean().optional(),
 });
@@ -89,9 +94,12 @@ export async function loadDetail(
   signal: AbortSignal,
 ) {
   const response = await portalRequest({ task: id, csrf }, signal);
+  // Replace any cached output on a definitive loss of access to this ID.
+  if (response.status === 404) return null;
   if (!response.ok) throw new Unavailable(response.status);
   const result = detail.parse(await response.json());
   if (result.task_id !== id) throw new Error("Task identity mismatch");
+  if (result.state !== "running" || !result.step) delete result.live_log;
   return result;
 }
 
