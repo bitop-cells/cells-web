@@ -591,3 +591,6 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             assert (
                 sql("select count(*) from ownership where released_at is null") == "0"
             )
+        from executor_faults import verify_faults
+
+        verify_faults(tmp, root, env, api, open_mcp, sql, stop)

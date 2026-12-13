@@ -1,0 +1,96 @@
+"""Fault injection against disposable identities, SQL and worker processes only."""
+import json
+import secrets
+import select
+import shutil
+import socket
+import subprocess as sp
+
+
+def relay(listener, api, interrupt=lambda: None):
+    # Gate one opaque mTLS connection at a time. No certificates, pins or
+    # controller responses are changed. Hold the claim until the fault is set.
+    client, _ = listener.accept()
+    with client:
+        interrupt()
+        host, port = api.split(":")
+        with socket.create_connection((host, int(port)), timeout=5) as server:
+            while True:
+                readable = select.select([client, server], [], [], 6)[0]
+                assert readable, "fixture connection stalled"
+                for stream in readable:
+                    data = stream.recv(65536)
+                    if not data:
+                        return
+                    (server if stream is client else client).sendall(data)
+
+
+def verify_faults(tmp, root, env, api, open_mcp, sql, stop):
+    binary = root / "cells-mcp/target/debug/cells-mcp"
+    source = tmp / "plan-one"
+    wrong = tmp / "mismatched-plan"
+    shutil.copytree(source, wrong)
+    path = wrong / "project.json"
+    path.write_text(json.dumps(dict(json.loads(path.read_text()), revision="f" * 40)))
+    for fault in ("startup", "denied", "storage", "claim"):
+        journal = tmp / ("state-" + fault)
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(8)
+            conf = dict(
+                env,
+                CELLS_API_ADDRESS="127.0.0.1:" + str(listener.getsockname()[1]),
+                CELLS_RUNNER_DIR=str(tmp / "builder"),
+                CELLS_RUNNER_PRINCIPAL="builder",
+                CELLS_PROJECT_DIR=str(wrong if fault == "denied" else source),
+                CELLS_TASK_STATE_DIR=str(journal),
+            )
+            worker = sp.Popen([binary, "task-worker"], env=conf, cwd=tmp, stderr=sp.PIPE)
+            try:
+                if fault == "startup":
+                    relay(listener, api, worker.terminate)
+                    assert worker.wait(timeout=5) == 0
+                    assert not select.select([listener], [], [], 0)[0]
+                    continue
+                relay(listener, api)  # /me
+                relay(listener, api)  # denied or empty queue
+                if fault == "storage":
+                    journal.chmod(0o755)  # lose required privacy between polls
+                if fault == "claim":
+                    send, proc = open_mcp(submitter="agent-one")
+                    info = send("tools/call", {"name": "cell_task_info", "arguments": {}}, 3)
+                    task = secrets.token_hex(16)
+                    args = dict(
+                        task_id=task,
+                        resources={"image": "ubuntu", "ttl": 300, "class": "micro"},
+                        plan_sha256=info["result"]["structuredContent"]["plan_sha256"],
+                    )
+                    reply = send("tools/call", {"name": "submit_cell_task", "arguments": args}, 4)
+                    assert reply["result"]["structuredContent"]["state"] == "queued"
+                    proc.stdin.close()
+                    assert proc.wait(timeout=5) == 0
+                    # Force O_EXCL collision after startup recovery, before claim receipt.
+                    marker = journal / ".task-worker.json"
+                    relay(listener, api, lambda: marker.write_bytes(b"preserve"))
+                    assert sql(f"SELECT state FROM tasks WHERE task_id='{task}'") == "running"
+                    assert marker.read_bytes() == b"preserve"
+                    assert not (journal / ("task-" + task)).exists()
+                assert not select.select([listener], [], [], 3)[0], "unexpected subsequent claim"
+                assert worker.poll() is None
+                if fault == "storage":
+                    journal.chmod(0o700)
+                assert sp.run([binary, "task-ready"], env=conf, cwd=tmp,
+                              stderr=sp.DEVNULL, timeout=4).returncode != 0
+            finally:
+                stop(worker)
+            assert worker.returncode == 0
+            errors = worker.stderr.read()
+            if fault == "denied":
+                assert b"Task grant denied or expired" in errors
+            if fault == "claim":
+                assert b"No launch attempted" in errors
+            if fault == "storage":
+                assert b"Claims paused" in errors
+    assert sql("SELECT count(*) FROM tasks WHERE run_key IS NOT NULL") == "1"
+    print("PASS: TERM during identity, denied grant, storage pause and post-claim park with no launch.")
