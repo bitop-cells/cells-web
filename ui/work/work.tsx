@@ -91,7 +91,9 @@ function Row({
           </span>
           {t.state === "running" && (
             <span className="runningStep">
-              {t.step ? (
+              {t.cancel_requested ? (
+                "Stop requested"
+              ) : t.step ? (
                 <>
                   Running <code>{t.step}</code>
                 </>

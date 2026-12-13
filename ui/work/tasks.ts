@@ -11,6 +11,7 @@ export type Session = z.infer<typeof session>;
 
 const timestamp = z.int().nonnegative().max(8640000000000);
 const task = z.object({
+  cancel_requested: z.boolean().optional(),
   task_id: z.string().regex(/^[a-f0-9]{32}$/),
   project: z.string().min(1),
   revision: z.string(),
@@ -31,6 +32,7 @@ const task = z.object({
 
 export type Task = z.infer<typeof task>;
 const report = z.object({
+  cancelled: z.boolean().optional(),
   steps: z.array(
     z.object({
       script: z.string(),
@@ -59,7 +61,7 @@ const list = z.object({
 });
 const event = task
   .pick({ state: true, step: true, cleanup: true })
-  .extend({ at: timestamp });
+  .extend({ at: timestamp, cancel_request: z.boolean().optional() });
 const detail = task.extend({
   report: report.nullable(),
   live_log: z

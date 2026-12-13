@@ -134,3 +134,41 @@ def verify_faults(tmp, root, env, api, open_mcp, sql, stop):
         proc.wait(timeout=5)
     print("PASS: 12-second script completed once, separate 11-second limit kept the tail and verified cleanup.")
     print("PASS: TERM during identity, denied grant, storage pause and post-claim park with no launch.")
+
+    # Start a fresh task. Stop the running script, never launch the second
+    # script and require real controller operation receipts for cleanup.
+    send, proc = open_mcp(submitter="agent-two")
+    task = secrets.token_hex(16)
+    cancel = dict(task_id=task, allow_running=True)
+    args["task_id"] = task
+    reply = send("tools/call", {"name": "submit_cell_task", "arguments": args}, 3)
+    assert reply["result"]["structuredContent"]["state"] == "queued"
+    worker = sp.Popen([binary, "task-worker"], env=conf, cwd=tmp)
+    try:
+        for n in range(4, 45):
+            time.sleep(0.25)
+            assert worker.poll() is None
+            reply = send("tools/call", {"name": "cell_task_status", "arguments": {"task_id": task}}, n)
+            if reply["result"]["structuredContent"].get("live_log", "").strip() == "started":
+                break
+        else:
+            raise AssertionError("no cancellable script")
+        legacy = send("tools/call", {"name": "cancel_cell_task", "arguments": {"task_id": task}}, 45)
+        assert "error" in legacy or legacy["result"].get("isError")
+        for n in [46, 47]:
+            ack = send("tools/call", {"name": "cancel_cell_task", "arguments": cancel}, n)["result"]["structuredContent"]
+            assert "live_log" not in ack and ack["report"] is None
+            assert ack["cancel_requested"] and ack["state"] in ("running", "cancelled")
+        final = send("tools/call", {"name": "cell_task_status",
+            "arguments": {"task_id": task, "wait_seconds": 15}}, 48)["result"]["structuredContent"]
+        assert final["state"] == "cancelled" and final["cleanup"] == "verified", final
+        assert "live_log" not in final and final["report"]["cancelled"]
+        assert [s["script"] for s in final["report"]["steps"]] == ["prepare.sh"]
+        assert not final["report"]["artifacts"]
+        assert sum(bool(e.get("cancel_request")) for e in final["events"]) == 1
+        assert sql("SELECT count(*) FROM ownership WHERE released_at IS NULL") == "0"
+    finally:
+        stop(worker)
+        proc.stdin.close()
+        proc.wait(timeout=5)
+    print("PASS: explicit running stop, one request event, no later script, verified deletion.")

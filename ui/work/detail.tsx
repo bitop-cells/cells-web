@@ -60,7 +60,7 @@ function RunningOutput({
 }: {
   step: string;
   log?: string;
-  updated: number;
+  updated?: number;
   standalone: boolean;
 }) {
   const area = useRef<HTMLPreElement>(null);
@@ -81,7 +81,7 @@ function RunningOutput({
       {standalone && <code>{step}</code>}
       {log && (
         <div className="logNote">
-          Up to 1,024 characters · {elapsed(updated)}
+          Up to 1,024 characters{updated && <> · {elapsed(updated)}</>}
         </div>
       )}
       {log ? (
@@ -137,7 +137,7 @@ function Timeline({ events }: { events: NonNullable<Detail["events"]> }) {
               })}
             </time>
             <span>
-              {states[e.state]}
+              {e.cancel_request ? "Stop requested" : states[e.state]}
               {e.step && (
                 <>
                   {" "}
@@ -169,7 +169,9 @@ function Results({ report: r }: { report: Report }) {
                   {s.exit_code === 0
                     ? "Passed"
                     : s.exit_code === null
-                      ? "Unconfirmed"
+                      ? r.cancelled
+                        ? "Interrupted"
+                        : "Unconfirmed"
                       : "Exit " + s.exit_code}
                 </span>
               </summary>
@@ -243,13 +245,28 @@ function Body({ task: t, standalone }: { task: Detail; standalone: boolean }) {
           Environment <strong>{cleanup[t.cleanup]}</strong>
         </span>
       </div>
+      {t.cancel_requested && t.state === "unconfirmed" && (
+        <p className="warning">
+          Stop requested. Ask your operator to verify the result before
+          retrying.
+        </p>
+      )}
+      {t.cancel_requested && t.state === "running" && (
+        <p role="status">
+          Stop requested. Waiting for the executor to confirm cleanup.
+        </p>
+      )}
+      {t.cancel_requested &&
+        (t.state === "succeeded" || t.state === "failed") && (
+          <p>The task finished before the executor could stop it.</p>
+        )}
       {t.state === "running" && t.step && (
         <RunningOutput
-          key={`${t.step}-${t.events?.length ?? 0}`}
+          key={`${t.step}-${t.events?.filter((event) => !event.cancel_request).length ?? 0}`}
           step={t.step}
           log={t.live_log}
           standalone={standalone}
-          updated={t.updated_at}
+          updated={t.cancel_requested ? undefined : t.updated_at}
         />
       )}
       {!t.report_expired && t.report?.cleanup_error && (
@@ -259,7 +276,7 @@ function Body({ task: t, standalone }: { task: Detail; standalone: boolean }) {
         <p>The report has expired. Task history is still available.</p>
       ) : t.report ? (
         <Results report={t.report} />
-      ) : t.state === "running" && t.step ? null : (
+      ) : t.state === "running" && (t.step || t.cancel_requested) ? null : (
         <p>
           {t.state === "running" || t.state === "queued"
             ? "Waiting for a report."
@@ -334,7 +351,8 @@ export function TaskDetails({
       (latest.state === "running" &&
         summary.state === "running" &&
         summary.updated_at === latest.updated_at &&
-        summary.step !== latest.step) ||
+        (summary.step !== latest.step ||
+          (summary.cancel_requested && !latest.cancel_requested))) ||
       (latest.state === "running" &&
         summary.state !== "queued" &&
         summary.state !== "running"));
@@ -346,7 +364,14 @@ export function TaskDetails({
   const refresh = detail.refetch;
   useEffect(() => {
     if (behind) void refresh();
-  }, [behind, refresh, summary?.updated_at, summary?.state, summary?.step]);
+  }, [
+    behind,
+    refresh,
+    summary?.updated_at,
+    summary?.state,
+    summary?.step,
+    summary?.cancel_requested,
+  ]);
   useEffect(() => {
     if (
       summary?.state === "running" &&

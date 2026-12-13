@@ -132,6 +132,7 @@ def verify_tasks(tmp, root, env, plan, api, open_mcp, sql, cleanup, stop):
     send, proc = open_mcp(submitter="agent-two")
     assert call("list_cell_tasks") == {"tasks": []}
     call("cell_task_status", {"task_id": task}, error=True)
+    call("cancel_cell_task", {"task_id": task, "allow_running": True}, error=True)
     call("cancel_cell_task", {"task_id": task}, error=True)
     close()
     binary = root / "cells-mcp/target/debug/cells-mcp"
@@ -184,6 +185,7 @@ def verify_tasks(tmp, root, env, plan, api, open_mcp, sql, cleanup, stop):
     close()
     send, proc = open_mcp(submitter="agent-two")
     call("cell_task_status", {"task_id": task}, error=True)
+    call("cancel_cell_task", {"task_id": task, "allow_running": True}, error=True)
     close()
     assert worker.wait(timeout=35) == 0, "SIGTERM interrupted a running task"
     assert not pending.exists() and not ready()
