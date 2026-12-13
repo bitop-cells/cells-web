@@ -11,9 +11,9 @@ an upstream identity. Files in the web distribution must be public assets.
 
 ## Identity contract
 
-Register one confidential Authentik application for the portal. The proposed
-public origin is `https://cells.bitop.dev` and the exact callback would be
-`https://cells.bitop.dev/auth/callback`. Use strict redirect matching. Leave
+Register one confidential Authentik application for the portal. The pilot
+origin is `https://platform.cells.bitop.dev` and the exact callback is
+`https://platform.cells.bitop.dev/auth/callback`. Use strict redirect matching. Leave
 the route disabled until the application, identity mappings, private path
 and release have passed review.
 
@@ -50,7 +50,7 @@ Never place credential contents in Git, arguments or environment variables.
 
 ```json
 {
-  "origin": "https://cells.bitop.dev",
+  "origin": "https://platform.cells.bitop.dev",
   "issuer": "https://login.bitop.dev/application/o/cells/",
   "client_id": "example-client-id",
   "client_secret_file": "/run/secrets/portal/client-secret",
