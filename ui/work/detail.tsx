@@ -21,6 +21,7 @@ const cleanup = {
 };
 function CopyText({ text, link = false }: { text: string; link?: boolean }) {
   const [receipt, setReceipt] = useState<{ text: string; message: string }>();
+  const message = receipt?.text === text ? receipt.message : undefined;
   async function copy() {
     try {
       await navigator.clipboard.writeText(text);
@@ -38,9 +39,15 @@ function CopyText({ text, link = false }: { text: string; link?: boolean }) {
     <div className="actions">
       <button onClick={copy}>
         <Copy size={14} />
-        {link ? "Copy task link" : "Copy log"}
+        <span aria-live="polite">
+          {message === "Copied"
+            ? message
+            : link
+              ? "Copy task link"
+              : "Copy log"}
+        </span>
       </button>
-      <span role="status">{receipt?.text === text && receipt.message}</span>
+      {message && message !== "Copied" && <span role="status">{message}</span>}
     </div>
   );
 }
@@ -74,7 +81,7 @@ function RunningOutput({
       {standalone && <code>{step}</code>}
       {log && (
         <div className="logNote">
-          Last 1,024 characters · {elapsed(updated)}
+          Up to 1,024 characters · {elapsed(updated)}
         </div>
       )}
       {log ? (
@@ -238,7 +245,7 @@ function Body({ task: t, standalone }: { task: Detail; standalone: boolean }) {
       </div>
       {t.state === "running" && t.step && (
         <RunningOutput
-          key={t.step}
+          key={`${t.step}-${t.events?.length ?? 0}`}
           step={t.step}
           log={t.live_log}
           standalone={standalone}
@@ -323,6 +330,11 @@ export function TaskDetails({
     summary &&
     latest &&
     (summary.updated_at > latest.updated_at ||
+      (latest.state === "queued" && summary.state !== "queued") ||
+      (latest.state === "running" &&
+        summary.state === "running" &&
+        summary.updated_at === latest.updated_at &&
+        summary.step !== latest.step) ||
       (latest.state === "running" &&
         summary.state !== "queued" &&
         summary.state !== "running"));
@@ -334,7 +346,7 @@ export function TaskDetails({
   const refresh = detail.refetch;
   useEffect(() => {
     if (behind) void refresh();
-  }, [behind, refresh, summary?.updated_at]);
+  }, [behind, refresh, summary?.updated_at, summary?.state, summary?.step]);
   useEffect(() => {
     if (
       summary?.state === "running" &&
@@ -347,7 +359,7 @@ export function TaskDetails({
   const stale =
     !hideSnapshot &&
     detail.isError &&
-    latest?.state === "running" &&
+    latest &&
     detail.error instanceof Unavailable &&
     detail.error.status >= 500;
   return (

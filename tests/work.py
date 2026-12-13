@@ -253,7 +253,26 @@ with sync_playwright() as pw:
     build.click()
     output = page.get_by_role("region", name="Latest output from build.sh")
     expect(output).to_have_text(LIVE["live_log"])
+    expect(page.locator(".logNote")).to_contain_text("Up to 1,024 characters")
     widths("running")
+    # Preserve a reader's place while the independently polled list advances.
+    LIVE["live_log"] = "before\n" * 100
+    page.clock.fast_forward(5100)
+    expect(output).to_have_text(LIVE["live_log"])
+    output.focus()
+    output.evaluate("el => {el.scrollTop=4; el.dispatchEvent(new Event('scroll'))}")
+    TASKS[1]["updated_at"] += 1
+    LIVE["live_log"] = "after\n" * 100
+    page.clock.fast_forward(15100)
+    expect(output).to_have_text(LIVE["live_log"])
+    expect(output).to_be_focused()
+    assert output.evaluate("el => el.scrollTop") == 4
+    LIVE["updated_at"] = TASKS[1]["updated_at"]
+    LIVE["events"].append(dict(state="running", step="build.sh", cleanup="pending", at=LIVE["updated_at"]))
+    LIVE["live_log"] = "again\n" * 100
+    page.clock.fast_forward(5100)
+    expect(output).to_have_text(LIVE["live_log"])
+    assert output.evaluate("el => el.scrollTop > 4")
     page.get_by_role("link", name="Task link").click()
     expect(page.get_by_role("heading", name="Linux build")).to_be_visible()
     page.emulate_media(color_scheme="dark")
