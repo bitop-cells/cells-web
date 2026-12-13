@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+case "${1:-full}" in fast|full) ;; *) echo 'usage: ./check [fast|full]' >&2; exit 2 ;; esac
+for dep in cells-core; do
+  [[ -f "../$dep/Cargo.toml" ]] || { echo "Missing sibling ../$dep" >&2; exit 1; }
+done
+cargo fmt --check
+cargo test --locked --quiet
+npm test
+node tests/boundaries.mjs
+[[ ${1:-full} == full ]] || exit 0
+cargo clippy --locked --all-targets -- -D warnings
+node_modules/.bin/prettier --check ui index.html tests/boundaries.mjs
+# Do not replace the bundle the local viewer may be serving.
+dist=$(mktemp -d)
+trap 'rm -rf "$dist"' EXIT
+npm run build -- --outDir "$dist"
+CELLS_TEST_DIST="$dist" python3 -B tests/console.py

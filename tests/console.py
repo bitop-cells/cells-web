@@ -1,12 +1,14 @@
 """Run after npm run build with Python Playwright and Chromium. All requests are intercepted."""
 
+import os
+import random
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
-DIST = Path(__file__).resolve().parents[1] / "dist"
+DIST = Path(os.environ.get("CELLS_TEST_DIST", Path(__file__).resolve().parents[1] / "dist")).resolve()
 ORIGIN = "https://console.invalid/"
 HOST = "test-worker"
 CELL = "c-" + "1" * 32
@@ -215,6 +217,23 @@ with sync_playwright() as playwright:
     page.reload()
     button("Plan Cell").wait_for()
     expect(button("Start Cell")).to_have_count(0)
+    # Replay mixed viewports, keyboard navigation and unusual search strings
+    # against the bundled UI. A viewer must never issue a write.
+    writes = []
+    page.on("request", lambda req: writes.append(req.method) if req.method != "GET" else None)
+    seed = 7341
+    rng = random.Random(seed)
+    for i in range(24):
+        width = rng.choice([320, 360, 390, 768, 1024, 1440])
+        query = "".join(rng.choices("aZ0 -_/%?<>[]é花🚀", k=rng.randrange(1, 65)))
+        page.set_viewport_size({"width": width, "height": 800})
+        page.keyboard.press("Control+k")
+        page.locator("dialog input").fill(query)
+        page.keyboard.press(rng.choice(["Tab", "ArrowDown", "ArrowUp"]))
+        page.keyboard.press("Escape")
+        expect(page.locator("dialog[open]")).to_have_count(0)
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), (seed, i, width)
+        assert not writes and not errors, (seed, i, writes, errors)
     assert not errors, errors
     browser.close()
     print(
