@@ -5,6 +5,7 @@ import select
 import shutil
 import socket
 import subprocess as sp
+import time
 
 
 def relay(listener, api, interrupt=lambda: None):
@@ -93,4 +94,43 @@ def verify_faults(tmp, root, env, api, open_mcp, sql, stop):
             if fault == "storage":
                 assert b"Claims paused" in errors
     assert sql("SELECT count(*) FROM tasks WHERE run_key IS NOT NULL") == "1"
+    # The second runner is independent of the deliberately stranded claim.
+    send, proc = open_mcp(submitter="agent-two")
+    info = send("tools/call", {"name": "cell_task_info", "arguments": {}}, 3)
+    task = secrets.token_hex(16)
+    args = dict(
+        task_id=task,
+        resources={"image": "ubuntu", "ttl": 300, "class": "micro"},
+        plan_sha256=info["result"]["structuredContent"]["plan_sha256"],
+    )
+    reply = send("tools/call", {"name": "submit_cell_task", "arguments": args}, 4)
+    assert reply["result"]["structuredContent"]["state"] == "queued"
+    conf = dict(
+        env, CELLS_API_ADDRESS=api,
+        CELLS_RUNNER_DIR=str(tmp / "builder-two"),
+        CELLS_RUNNER_PRINCIPAL="builder-two",
+        CELLS_PROJECT_DIR=str(tmp / "plan-two"),
+        CELLS_TASK_STEP_SECONDS="11",
+        CELLS_TASK_STATE_DIR=str(tmp / "state-timeout"),
+    )
+    worker = sp.Popen([binary, "task-worker"], env=conf, cwd=tmp)
+    try:
+        for n in range(5, 45):
+            assert worker.poll() is None
+            time.sleep(1)
+            reply = send("tools/call", {"name": "cell_task_status", "arguments": {"task_id": task}}, n)
+            result = reply["result"]["structuredContent"]
+            if result["state"] not in ("queued", "running"):
+                break
+        assert result["state"] == "unconfirmed" and result["cleanup"] == "verified", result
+        report = result["report"]
+        assert report["failure"].startswith("Step deadline reached") and not report["artifacts"]
+        step, = report["steps"]
+        assert step["exit_code"] is None and step["log"].strip() == "started"
+        assert sql("SELECT count(*) FROM ownership WHERE released_at IS NULL") == "0"
+    finally:
+        stop(worker)
+        proc.stdin.close()
+        proc.wait(timeout=5)
+    print("PASS: 12-second script completed once, separate 11-second limit kept the tail and verified cleanup.")
     print("PASS: TERM during identity, denied grant, storage pause and post-claim park with no launch.")

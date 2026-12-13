@@ -22,7 +22,9 @@ def prepare(tmp, root, env, accounts, provision):
         "core.hooksPath=/dev/null",
     ]
     sp.check_call([*git, "init", "-q"])
-    (repo / "prepare.sh").write_text("sleep 1\necho 42 > actual.txt\n")
+    (repo / "prepare.sh").write_text(
+        "mkdir once\necho started\nsleep 12\necho 42 > actual.txt\necho finished\n"
+    )
     (repo / "test.sh").write_text(
         'test "$(cat actual.txt)" = 42\necho "All checks passed" > ../report.txt\n'
     )
@@ -141,6 +143,7 @@ def verify_tasks(tmp, root, env, plan, api, open_mcp, sql, cleanup, stop):
         CELLS_RUNNER_PRINCIPAL="builder",
         CELLS_PROJECT_DIR=str(tmp / "plan-one"),
         CELLS_TASK_STATE_DIR=str(journal),
+        CELLS_TASK_STEP_SECONDS="13",
     )
 
     def ready():
@@ -184,6 +187,7 @@ def verify_tasks(tmp, root, env, plan, api, open_mcp, sql, cleanup, stop):
     detail = call("cell_task_status", {"task_id": task})
     assert detail["state"] == "succeeded" and detail["cleanup"] == "verified", detail
     assert detail["report"]["artifacts"][0]["text"] == "All checks passed\n"
+    assert detail["report"]["steps"][0]["log"].strip().endswith("finished")
     assert detail["report_expired"] is False
     assert [e["state"] for e in detail["events"]][0] == "queued"
     assert detail["events"][-1]["cleanup"] == "verified"
