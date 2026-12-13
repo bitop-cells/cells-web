@@ -22,7 +22,7 @@ def prepare(tmp, root, env, accounts, provision):
         "core.hooksPath=/dev/null",
     ]
     sp.check_call([*git, "init", "-q"])
-    (repo / "prepare.sh").write_text("echo 42 > actual.txt\n")
+    (repo / "prepare.sh").write_text("sleep 1\necho 42 > actual.txt\n")
     (repo / "test.sh").write_text(
         'test "$(cat actual.txt)" = 42\necho "All checks passed" > ../report.txt\n'
     )
@@ -132,27 +132,54 @@ def verify_tasks(tmp, root, env, plan, api, open_mcp, sql, cleanup, stop):
     call("cell_task_status", {"task_id": task}, error=True)
     call("cancel_cell_task", {"task_id": task}, error=True)
     close()
-    worker = sp.Popen(
-        [root / "cells-mcp/target/debug/cells-mcp", "task-worker"],
-        cwd=tmp,
-        env=dict(
-            env,
-            CELLS_API_ADDRESS=api,
-            CELLS_RUNNER_DIR=str(tmp / "builder"),
-            CELLS_RUNNER_PRINCIPAL="builder",
-            CELLS_PROJECT_DIR=str(tmp / "plan-one"),
-        ),
+    binary = root / "cells-mcp/target/debug/cells-mcp"
+    journal = tmp / "executor"
+    worker_env = dict(
+        env,
+        CELLS_API_ADDRESS=api,
+        CELLS_RUNNER_DIR=str(tmp / "builder"),
+        CELLS_RUNNER_PRINCIPAL="builder",
+        CELLS_PROJECT_DIR=str(tmp / "plan-one"),
+        CELLS_TASK_STATE_DIR=str(journal),
     )
-    cleanup.callback(stop, worker)
+
+    def ready():
+        return sp.run(
+            [binary, "task-ready"], env=worker_env, cwd=tmp,
+            stderr=sp.DEVNULL, timeout=4
+        ).returncode == 0
+
+    def launch():
+        worker = sp.Popen([binary, "task-worker"], env=worker_env, cwd=tmp)
+        cleanup.callback(stop, worker)
+        return worker
+
+    assert not ready()
+    worker = launch()
     deadline = time.monotonic() + 35
+    pending = journal / ".task-worker.json"
     while time.monotonic() < deadline:
         assert worker.poll() is None, "task executor exited"
-        state = sql(f"select state from tasks where task_id='{task}'")
-        if state not in ("queued", "running"):
+        if pending.exists() and ready():
             break
-        time.sleep(0.2)
-    assert state == "succeeded", state
-    stop(worker)
+        time.sleep(0.05)
+    else:
+        raise AssertionError("worker never claimed the task")
+    worker.terminate()
+    assert worker.wait(timeout=35) == 0, "SIGTERM interrupted a running task"
+    assert not pending.exists() and not ready()
+    assert (journal / ("task-" + task) / "cleanup.json").exists()
+    assert sorted(p.name for p in (tmp / "plan-one").iterdir()) == [
+        "project.json", "source.tar.gz"
+    ]
+    restarted = launch()
+    deadline = time.monotonic() + 15
+    while not ready():
+        assert restarted.poll() is None and time.monotonic() < deadline
+        time.sleep(0.1)
+    stop(restarted)
+    assert restarted.returncode == 0 and not ready()
+    print("PASS: supervised executor drained its claim, preserved cleanup and restarted without replay.")
     send, proc = open_mcp(submitter="agent-one")
     detail = call("cell_task_status", {"task_id": task})
     assert detail["state"] == "succeeded" and detail["cleanup"] == "verified", detail
