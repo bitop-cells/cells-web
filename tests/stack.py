@@ -387,11 +387,11 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             .strip()
         )
 
-    def open_mcp(project=None, submitter=None):
+    def open_mcp(project=None, submitter=None, address=api):
         binary = root / "cells-mcp/target/debug/cells-mcp"
         settings = dict(
             env,
-            CELLS_API_ADDRESS=api,
+            CELLS_API_ADDRESS=address,
             CELLS_RUNNER_DIR=str(runner),
             CELLS_RUNNER_PRINCIPAL="builder",
         )
@@ -568,7 +568,10 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
 
         assert with_mcp, "CELLS_TEST_PROJECT needs MCP enabled"
         project_worker = Worker(docker, image, cleanup)
-        verify(root, tmp, open_mcp, sql)
+        from executor_faults import lost_replies
+
+        with lost_replies(api, project_worker) as address:
+            verify(root, tmp, open_mcp, sql, address)
 
     if durable:
         from project_fixture import Worker

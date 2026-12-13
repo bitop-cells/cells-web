@@ -1,4 +1,6 @@
 """Fault injection against disposable identities, SQL and worker processes only."""
+import contextlib
+import threading
 import json
 import secrets
 import select
@@ -8,7 +10,7 @@ import subprocess as sp
 import time
 
 
-def relay(listener, api, interrupt=lambda: None):
+def relay(listener, api, interrupt=lambda: None, lose=None):
     # Gate one opaque mTLS connection at a time. No certificates, pins or
     # controller responses are changed. Hold the claim until the fault is set.
     client, _ = listener.accept()
@@ -17,13 +19,43 @@ def relay(listener, api, interrupt=lambda: None):
         host, port = api.split(":")
         with socket.create_connection((host, int(port)), timeout=5) as server:
             while True:
-                readable = select.select([client, server], [], [], 6)[0]
+                readable = select.select([client, server], [], [], 18 if lose is not None else 6)[0]
                 assert readable, "fixture connection stalled"
                 for stream in readable:
                     data = stream.recv(65536)
                     if not data:
                         return
+                    if stream is server and lose is not None and lose.is_set():
+                        lose.clear()
+                        return  # discard the response on this connection only
                     (server if stream is client else client).sendall(data)
+
+
+@contextlib.contextmanager
+def lost_replies(api, worker):
+    # The simulated worker arms a drop before returning to the controller.
+    # One serial MCP client, one opaque mTLS connection per HTTP request.
+    worker.lose = threading.Event()
+    worker.drops = [("put", 0), ("put", 49152), ("get", 49152)]
+    done = threading.Event()
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+
+        def forward():
+            while not done.is_set():
+                if select.select([listener], [], [], 0.1)[0]:
+                    relay(listener, api, lose=worker.lose)
+
+        thread = threading.Thread(target=forward, daemon=True)
+        thread.start()
+        try:
+            yield "127.0.0.1:" + str(listener.getsockname()[1])
+            assert thread.is_alive() and not worker.drops and not worker.lose.is_set()
+        finally:
+            done.set()
+            thread.join(timeout=7)
 
 
 def verify_faults(tmp, root, env, api, open_mcp, sql, stop):

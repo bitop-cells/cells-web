@@ -166,6 +166,9 @@ CELLS_TEST_PG_IMAGE=your-local-image-id CELLS_TEST_PROJECT=1 python3 -B tests/st
 The test uses a second isolated container per job with no network or host
 mounts. It exercises a pinned Git snapshot, an offline PostgreSQL fixture,
 chunked uploads and downloads, duplicate refusal and status after restart.
+A loopback relay drops encrypted replies after both source chunks and
+one artifact chunk. The test checks the exact upload operation count,
+the new artifact request key, and the recovered bytes.
 A failing shell script exercises a verbose log, early exit, stdin closure,
 a damaged download and incomplete deletion evidence. Containers supply
 the test dependencies and simulate guest operations. Standard microVM

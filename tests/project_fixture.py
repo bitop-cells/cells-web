@@ -15,6 +15,7 @@ class Worker:
         self.docker = docker
         self.image = image
         self.cleanup = cleanup
+        self.drops = []
         self.incomplete_receipt = False
 
     def start(self, args):
@@ -85,6 +86,9 @@ class Worker:
                 exit_code=p.returncode, output=p.stdout.decode(errors="replace")
             )
         name, offset = args[2], int(args[3])
+        if self.drops and (args[0], offset) == self.drops[0]:
+            self.drops.pop(0)
+            self.lose.set()
         if args[0] == "put":
             assert name == "source.tar.gz" and len(self.source) == offset
             self.source.extend(base64.b64decode(args[6], validate=True))
@@ -113,7 +117,7 @@ class Worker:
         )
 
 
-def verify(root, tmp, open_mcp, sql):
+def verify(root, tmp, open_mcp, sql, address):
     repo = tmp / "repo"
     repo.mkdir()
     git = [
@@ -175,7 +179,7 @@ pg_ctl -D /work/db -m fast -w stop
             ]
         )
     )
-    send, proc = open_mcp(out)
+    send, proc = open_mcp(out, address=address)
     tools = send("tools/list", {}, 2)["result"]["tools"]
     assert {t["name"] for t in tools} == {
         "preview_cell",
@@ -222,7 +226,13 @@ pg_ctl -D /work/db -m fast -w stop
         == "1"
     )
     assert sql("select count(*) from operations where verb='put' and state='ok'") == "2"
-    assert sql("select count(*) from operations where verb='get' and state='ok'") == "3"
+    assert sql("select count(*) from operations where verb='put' and put_digest is not null") == "2"
+    assert sql("select count(*) from operations where verb='get' and state='ok'") == "4"
+    intent = json.loads((out / ("task-" + task) / "intent.json").read_text())
+    key = intent["downloads"][1][1]
+    retry = hashlib.sha256(f"cells/get-retry/v1/{key}".encode()).hexdigest()[:32]
+    assert sql(f"select count(*) from operations where verb='get' and request_id in ('{key}','{retry}')") == "2"
+    print("PASS: two lost upload replies recovered without a repeat write, one lost artifact chunk read again with a fresh key.")
     assert sql("select count(*) from assignments") == "0"
     assert sql("select count(*) from ownership where released_at is null") == "0"
     print(
