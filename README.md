@@ -206,3 +206,13 @@ direct cross-owner denial and sign-out. It also tests the workspace
 switcher, actor-specific journals, operator Cell creation and deletion,
 rejected operator drain, and admin drain and resume. The guest is simulated. This
 does not provision or verify real Authentik, routing or a microVM.
+
+To add a real planner workload to that isolated run, first follow the
+[signed planner verification](https://github.com/bitop-cells/cells-mcp#offline-planner)
+with runner `work-runner`. Set `CELLS_TEST_PLANNER` to the absolute verified
+bundle directory and `CELLS_TEST_PLANNER_SHA256` to the approved
+`plan_sha256`. The fixture creates a separate disposable submitter and
+runner. It requires Linux amd64 execution support in Docker. Only this
+application test enables execution on the isolated worker's work volume.
+The fixture checks the pinned plan, verified upload chunks, the placement
+report and cleanup. Do not point it at a live project or journal.

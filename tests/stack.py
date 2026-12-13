@@ -77,7 +77,13 @@ def agent(sock):
             elif project_worker and op in ("exec", "put", "get"):
                 cid, gen = args[1].split("@")
                 assert cells[cid]["generation"] == int(gen)
-                value = dict(project_worker.request(args), id=cid)
+                try:
+                    value = dict(project_worker.request(args), id=cid)
+                except FileNotFoundError:
+                    if op != "get":
+                        raise
+                    conn.sendall(json.dumps({"error": "artifact unavailable"}).encode())
+                    continue
             elif op in ("create", "run"):
                 if args[1] == "refused":
                     conn.sendall(
@@ -298,11 +304,17 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         runner = provision("builder")
         accounts["builder"] = {"kind": "service", "role": "runner", "quota": 1}
     durable = os.environ.get("CELLS_TEST_TASKS") == "1"
+    planner = os.environ.get("CELLS_TEST_PLANNER")
+    if planner and not durable:
+        raise ValueError("CELLS_TEST_PLANNER requires CELLS_TEST_TASKS=1")
     if durable:
         from task_stack import prepare
 
         assert with_mcp
         plan = prepare(tmp, root, env, accounts, provision)
+        if planner:
+            import planner_fixture
+            planner_plan = planner_fixture.provision_plan(root, tmp, env, accounts, provision)
         if os.environ.get("CELLS_TEST_PORTAL") == "1":
             for name in ["fleet-one", "fleet-two"]:
                 provision(name)
@@ -600,3 +612,6 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         from executor_faults import verify_faults
 
         verify_faults(tmp, root, env, api, open_mcp, sql, stop)
+        if planner:
+            project_worker = Worker(docker, image, cleanup, planner=True)
+            planner_fixture.verify(root, tmp, env, api, open_mcp, sql, stop, planner_plan)

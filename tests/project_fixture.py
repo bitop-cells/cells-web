@@ -11,7 +11,8 @@ import time
 
 
 class Worker:
-    def __init__(self, docker, image, cleanup):
+    def __init__(self, docker, image, cleanup, *, planner=False):
+        self.planner = planner
         self.docker = docker
         self.image = image
         self.cleanup = cleanup
@@ -40,7 +41,7 @@ class Worker:
                     "--user=postgres",
                     "--memory=1g",
                     "--pids-limit=100",
-                    "--tmpfs=/work:rw,mode=1777",
+                    "--tmpfs=/work:rw,exec,mode=1777" if self.planner else "--tmpfs=/work:rw,mode=1777",
                     "--tmpfs=/tmp:rw,mode=1777",
                     "--workdir=/work",
                     "--entrypoint=/bin/sh",
@@ -104,11 +105,17 @@ class Worker:
             return dict(offset=len(self.source), complete=complete)
         if name == "corrupt.bin":
             return dict(size=1, data="YQ==", sha256="0" * 64)
-        assert name in ("checks.txt", "report.txt", "big.bin", "large0", "large1", "large2", "large3")
+        if self.planner:
+            assert name == "plan.json"
+        else:
+            assert name in ("checks.txt", "report.txt", "big.bin", "large0", "large1", "large2", "large3")
         if offset == 0:
             if name.startswith("large"):
                 print("Reading", name, flush=True)
-            self.cached[name] = sp.check_output([*self.inside, "cat", name])
+            result = sp.run([*self.inside, "cat", name], capture_output=True, timeout=10)
+            if result.returncode:
+                raise FileNotFoundError(name)
+            self.cached[name] = result.stdout
         data = self.cached[name]
         return dict(
             size=len(data),
