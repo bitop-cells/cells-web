@@ -121,9 +121,14 @@ dependencies = [
 name = "cells-core"
 version = "0.1.0"
 dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "rustls",
  "serde",
  "serde_json",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -136,13 +141,11 @@ dependencies = [
  "getrandom 0.4.4",
  "http-body-util",
  "hyper",
- "hyper-util",
  "serde",
  "serde_json",
  "subtle",
  "tempfile",
  "tokio",
- "tokio-rustls",
  "tower",
  "tower-http",
 ]

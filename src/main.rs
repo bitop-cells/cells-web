@@ -195,7 +195,8 @@ async fn main() {
         ),
         _ => panic!("set exactly one of CELLS_VIEWER_DIR or CELLS_MANAGER_DIR"),
     };
-    let controller = Box::new(controller::Remote::load(dir.into()));
+    let controller =
+        Box::new(controller::Remote::load(dir.into()).expect("load private API client"));
     let me = controller
         .get("me")
         .await

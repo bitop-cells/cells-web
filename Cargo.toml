@@ -10,13 +10,11 @@ getrandom = "0.4"
 serde = { version = "1", features = ["derive"] }
 subtle = "2"
 axum = "0.8"
-cells-core = { path = "../cells-core", features = ["link"] }
+cells-core = { path = "../cells-core", features = ["api-client"] }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net","time"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 tower-http = { version = "0.6", features = ["fs"] }
 
 [lints.rust]

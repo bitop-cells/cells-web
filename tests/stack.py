@@ -256,30 +256,33 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
     cleanup.callback(inside, "pg_ctl", "-D", "/tmp/db", "-m", "fast", "-w", "stop")
     inside("createdb", "-h", "/tmp", "-U", "cells", "cells")
     (ctrl / "key.der").write_bytes(private(server))
-    (ctrl / "accounts.json").write_text(
-        json.dumps({"alice": {"kind": "user", "role": "manager", "quota": 1}})
-    )
-    manager = tmp / "manager"
-    manager.mkdir()
-    user = Ed25519PrivateKey.generate()
-    (manager / "key.der").write_bytes(private(user))
-    client = make(ca, issuer, user.public_key(), "api-alice", now)
-    (ctrl / "api-alice.der").write_bytes(client)
-    (manager / "cert.der").write_bytes(client)
-    (manager / "ca.der").write_bytes(ca.public_bytes(ser.Encoding.DER))
-    (manager / "server.der").write_bytes((ctrl / "cert.der").read_bytes())
-    (manager / "rotation.json").write_text(
-        json.dumps(
-            {
-                "cert": [
-                    [
-                        int(now.timestamp()) + 600,
-                        list(make(ca, issuer, user.public_key(), "api-alice", now)),
-                    ]
-                ]
-            }
+
+    def provision(name):
+        directory = tmp / name
+        directory.mkdir()
+        user = Ed25519PrivateKey.generate()
+        (directory / "key.der").write_bytes(private(user))
+
+        def leaf():
+            return make(ca, issuer, user.public_key(), "api-" + name, now)
+
+        client = leaf()
+        (ctrl / f"api-{name}.der").write_bytes(client)
+        (directory / "cert.der").write_bytes(client)
+        (directory / "ca.der").write_bytes(ca.public_bytes(ser.Encoding.DER))
+        (directory / "server.der").write_bytes((ctrl / "cert.der").read_bytes())
+        (directory / "rotation.json").write_text(
+            json.dumps({"cert": [[int(now.timestamp()) + 600, list(leaf())]]})
         )
-    )
+        return directory
+
+    manager = provision("alice")
+    accounts = {"alice": {"kind": "user", "role": "manager", "quota": 1}}
+    with_mcp = os.environ.get("CELLS_TEST_MCP", "1") == "1"
+    if with_mcp:
+        runner = provision("builder")
+        accounts["builder"] = {"kind": "service", "role": "runner", "quota": 1}
+    (ctrl / "accounts.json").write_text(json.dumps(accounts))
     (tmp / "sites").write_text(
         json.dumps(
             {
@@ -353,6 +356,107 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         raise RuntimeError("disposable manager failed to start")
     code = re.search(rb"[0-9a-f]{32}", os.read(master, 1024))[0].decode()
     threading.Thread(target=agent, args=(sock,), daemon=True).start()
+
+    def sql(q):
+        return (
+            inside("psql", "-X", "-h", "/tmp", "-U", "cells", "-d", "cells", "-Atc", q)
+            .decode()
+            .strip()
+        )
+
+    def preview_tests():
+        binary = root / "cells-mcp/target/debug/cells-mcp"
+        settings = dict(
+            env,
+            CELLS_API_ADDRESS=api,
+            CELLS_RUNNER_DIR=str(runner),
+            CELLS_RUNNER_PRINCIPAL="builder",
+        )
+        for name, directory in [("alice", manager), ("another", runner)]:
+            bad = sp.run(
+                [binary],
+                env=dict(
+                    settings,
+                    CELLS_RUNNER_PRINCIPAL=name,
+                    CELLS_RUNNER_DIR=str(directory),
+                ),
+                cwd=d,
+                input=b"",
+                check=False,
+                capture_output=True,
+                timeout=10,
+            )
+            assert bad.returncode and b"Expected a named service runner" in bad.stderr
+        proc = sp.Popen([binary], env=settings, cwd=d, stdin=sp.PIPE, stdout=sp.PIPE)
+        cleanup.callback(stop, proc)
+
+        def send(method, params, number=None):
+            msg = {"jsonrpc": "2.0", "method": method, "params": params}
+            if number is not None:
+                msg["id"] = number
+            proc.stdin.write(json.dumps(msg).encode() + b"\n")
+            proc.stdin.flush()
+            if number is None:
+                return None
+            assert select.select([proc.stdout], [], [], 20)[0], method
+            reply = json.loads(proc.stdout.readline())
+            assert reply["id"] == number
+            return reply
+
+        send(
+            "initialize",
+            {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "fixture", "version": "1"},
+            },
+            1,
+        )["result"]
+        send("notifications/initialized", {})
+        tools = send("tools/list", {}, 2)["result"]["tools"]
+        assert (
+            len(tools) == 1
+            and tools[0]["name"] == "preview_cell"
+            and tools[0]["annotations"]["readOnlyHint"]
+        )
+
+        def call(number, **fields):
+            args = {"class": "nano", "image": "ubuntu", "ttl": 300, **fields}
+            return send(
+                "tools/call", {"name": "preview_cell", "arguments": args}, number
+            )
+
+        invalid = call(3, host="other")
+        assert "error" in invalid or invalid["result"]["isError"]
+        assert call(4, ttl=3601)["result"]["structuredContent"] == {
+            "decision": "blocked",
+            "reasons": ["runner_policy"],
+        }
+        assert call(5)["result"]["structuredContent"] == {
+            "decision": "fits",
+            "reasons": [],
+        }
+        for table in ["operations", "activity", "assignments", "ownership"]:
+            assert sql("select count(*) from " + table) == "0"
+        # Emulate an outstanding claim whose worker reply never arrived.
+        sql("""INSERT INTO operations(request_id,actor,verb,state) VALUES(repeat('a',32),'builder','create','dispatched');
+        INSERT INTO ownership(request_id,actor) VALUES(repeat('a',32),'builder')""")
+        assert call(6)["result"]["structuredContent"] == {
+            "decision": "blocked",
+            "reasons": ["quota_exceeded"],
+        }
+        assert sql("select count(*) from activity") == "1"
+        sql("UPDATE ownership SET released_at=clock_timestamp() WHERE actor='builder'")
+        assert call(7)["result"]["structuredContent"]["decision"] == "fits"
+        return call, proc
+
+    def close_preview(proc):
+        proc.stdin.close()
+        assert proc.wait(timeout=5) == 0
+        print(
+            "PASS: MCP discovery, identity refusal, input boundary, policy, placement and quota. Zero preview writes."
+        )
+
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
         page = browser.new_page(viewport={"width": 1280, "height": 860})
@@ -373,6 +477,8 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         page.get_by_label("Pairing code").fill(code)
         btn("Connect").click()
         expect(btn("Create Cell")).to_be_enabled(timeout=15000)
+        if with_mcp:
+            call_preview, preview_process = preview_tests()
         for name in ["refused", "demo"]:
             btn("Create Cell").click()
             page.get_by_label("Name", exact=True).fill(name)
@@ -395,17 +501,16 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         for label in ["Drain host", "Resume host"]:
             btn(label).click()
             submit(label)
+            if with_mcp and label == "Drain host":
+                assert call_preview(8)["result"]["structuredContent"] == {
+                    "decision": "blocked",
+                    "reasons": ["not_accepting"],
+                }
+                close_preview(preview_process)
         btn("Console account").click()
         btn("Sign out").click()
         page.get_by_label("Pairing code").wait_for()
         browser.close()
-
-    def sql(q):
-        return (
-            inside("psql", "-X", "-h", "/tmp", "-U", "cells", "-d", "cells", "-Atc", q)
-            .decode()
-            .strip()
-        )
 
     assert sql("select count(*) from assignments") == "0"
     assert sql("select count(*) from ownership where released_at is null") == "0"

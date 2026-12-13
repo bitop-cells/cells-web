@@ -133,6 +133,7 @@ npm run build
 cargo build --locked
 (cd ../cells-controller && cargo build --locked --features pg)
 (cd ../cells-agent && cargo build --locked --bin cells-link)
+(cd ../cells-mcp && cargo build --locked)
 CELLS_TEST_PG_IMAGE=your-local-image-id python3 -B tests/stack.py
 ```
 
@@ -142,3 +143,7 @@ Unix socket. Chromium exercises a capacity refusal with a one-Cell quota,
 then create, start, stop, delete, drain, resume and sign-out. It checks
 journal entries, audit transitions and released reservations before teardown.
 It uses no fleet credentials and boots no VMs.
+
+By default it also exercises MCP discovery, identity rejection, read-only
+placement, quota and a drained worker. Set `CELLS_TEST_MCP=0` to run the
+console portion without the cells-mcp sibling.
