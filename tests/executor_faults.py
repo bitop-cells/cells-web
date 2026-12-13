@@ -19,7 +19,7 @@ def relay(listener, api, interrupt=lambda: None, lose=None):
         host, port = api.split(":")
         with socket.create_connection((host, int(port)), timeout=5) as server:
             while True:
-                readable = select.select([client, server], [], [], 18 if lose is not None else 6)[0]
+                readable = select.select([client, server], [], [], 20 if lose is not None else 6)[0]
                 assert readable, "fixture connection stalled"
                 for stream in readable:
                     data = stream.recv(65536)
@@ -43,10 +43,16 @@ def lost_replies(api, worker):
         listener.bind(("127.0.0.1", 0))
         listener.listen()
 
+        failures = []
+
         def forward():
-            while not done.is_set():
-                if select.select([listener], [], [], 0.1)[0]:
-                    relay(listener, api, lose=worker.lose)
+            try:
+                while not done.is_set():
+                    if select.select([listener], [], [], 0.1)[0]:
+                        relay(listener, api, lose=worker.lose)
+            except Exception as error:
+                failures.append(error)
+                listener.close()
 
         thread = threading.Thread(target=forward, daemon=True)
         thread.start()
@@ -55,7 +61,10 @@ def lost_replies(api, worker):
             assert thread.is_alive() and not worker.drops and not worker.lose.is_set()
         finally:
             done.set()
-            thread.join(timeout=7)
+            thread.join(timeout=21)
+            if failures:
+                raise failures[0]
+            assert not thread.is_alive()
 
 
 def verify_faults(tmp, root, env, api, open_mcp, sql, stop):
