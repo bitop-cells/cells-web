@@ -1,5 +1,6 @@
 """Submit and quit. Only then start the separate executor and reconnect."""
 
+import hashlib
 import json
 import secrets
 import subprocess as sp
@@ -30,7 +31,14 @@ def prepare(tmp, root, env, accounts, provision):
     )
     sp.check_call([*git, "add", "prepare.sh", "test.sh"])
     sp.check_call([*git, "commit", "--no-gpg-sign", "-qm", "task"])
-    for name in ["member-one", "member-two", "agent-one", "agent-two", "builder-two"]:
+    # Another project for the first member has its own credentials and plan.
+    offline = ["observe-offline.sh", "verify-offline.sh"]
+    for script in offline:
+        (repo / script).write_bytes((root / "cells-mcp" / script).read_bytes())
+    sp.check_call([*git, "add", *offline])
+    sp.check_call([*git, "commit", "--no-gpg-sign", "-qm", "offline checks"])
+    for name in ["member-one", "member-two", "agent-one", "agent-two", "builder-two",
+                 "agent-three", "builder-three"]:
         provision(name)
         role = {"member": "member", "agent": "submitter", "builder": "runner"}[
             name.split("-")[0]
@@ -41,7 +49,9 @@ def prepare(tmp, root, env, accounts, provision):
             quota=int(role == "runner"),
         )
     grants = []
-    for suffix, runner in [("one", "builder"), ("two", "builder-two")]:
+    for suffix, runner in [("one", "builder"), ("two", "builder-two"), ("three", "builder-three")]:
+        secondary = suffix == "three"
+        steps = offline if secondary else ["prepare.sh", "test.sh"]
         directory = tmp / ("plan-" + suffix)
         sp.check_output(
             [
@@ -51,19 +61,15 @@ def prepare(tmp, root, env, accounts, provision):
                 "--repo",
                 repo,
                 "--revision",
-                "HEAD",
+                "HEAD" if secondary else "HEAD~1",
                 "--runner",
                 runner,
                 "--out",
                 directory,
-                "--step",
-                "prepare.sh",
-                "--step",
-                "test.sh",
-                "--include",
-                "prepare.sh",
+                *[item for step in steps for item in ("--step", step)],
+                "--include", steps[0],
                 "--artifact",
-                "report.txt",
+                "checks.txt" if secondary else "report.txt",
             ]
         )
         plan = json.loads(
@@ -74,10 +80,10 @@ def prepare(tmp, root, env, accounts, provision):
                 ),
             )
         )
-        plan["project"] = "gateway-tests"
+        plan["project"] = "offline-observation" if secondary else "gateway-tests"
         grants.append(
             dict(
-                owner="member-" + suffix,
+                owner="member-one" if secondary else "member-" + suffix,
                 agent="agent-" + suffix,
                 expires_at=int(time.time()) + 600,
                 plan=plan,
@@ -89,7 +95,7 @@ def prepare(tmp, root, env, accounts, provision):
     return grants[0]["plan"]
 
 
-def verify_tasks(tmp, root, env, plan, api, open_mcp, sql, cleanup, stop):
+def verify_tasks(tmp, root, env, plan, api, open_mcp, sql, cleanup, stop, simulation):
     number = 2
 
     def call(name, args=None, error=False):
@@ -98,9 +104,14 @@ def verify_tasks(tmp, root, env, plan, api, open_mcp, sql, cleanup, stop):
         r = send("tools/call", {"name": name, "arguments": args or {}}, number)
         if error:
             assert "error" in r or r["result"].get("isError"), r
+            if isinstance(error, str):
+                assert error in json.dumps(r), r
             return
         assert "structuredContent" in r.get("result", {}), r
         return r["result"]["structuredContent"]
+
+    hidden = "Task unavailable for this account."
+    wrong_digest = "Project digest or runner resources rejected"
 
     def close():
         proc.stdin.close()
@@ -131,9 +142,32 @@ def verify_tasks(tmp, root, env, plan, api, open_mcp, sql, cleanup, stop):
     close()
     send, proc = open_mcp(submitter="agent-two")
     assert call("list_cell_tasks") == {"tasks": []}
-    call("cell_task_status", {"task_id": task}, error=True)
-    call("cancel_cell_task", {"task_id": task, "allow_running": True}, error=True)
-    call("cancel_cell_task", {"task_id": task}, error=True)
+    call("cell_task_status", {"task_id": task}, error=hidden)
+    call("cancel_cell_task", {"task_id": task, "allow_running": True}, error=hidden)
+    call("cancel_cell_task", {"task_id": task}, error=hidden)
+    close()
+    # Prove a second approved project can share a human owner without
+    # giving either submitter read, launch or stop access to its sibling.
+    from executor_faults import lost_replies
+
+    send, proc = open_mcp(submitter="agent-three")
+    other_plan = call("cell_task_info")
+    assert other_plan["runner"] == "builder-three"
+    assert other_plan["revision"] != plan["revision"]
+    assert call("list_cell_tasks") == {"tasks": []}
+    call("cell_task_status", {"task_id": task}, error=hidden)
+    call("cancel_cell_task", {"task_id": task, "allow_running": True}, error=hidden)
+    other = secrets.token_hex(16)
+    call("submit_cell_task", dict(args, task_id=other), error=wrong_digest)
+    second = dict(args, task_id=other, plan_sha256=other_plan["plan_sha256"])
+    assert call("submit_cell_task", second)["state"] == "queued"
+    close()
+    send, proc = open_mcp(submitter="agent-one")
+    call("submit_cell_task", dict(second, task_id=secrets.token_hex(16)), error=wrong_digest)
+    call("cell_task_status", {"task_id": other}, error=hidden)
+    call("cancel_cell_task", {"task_id": other, "allow_running": True}, error=hidden)
+    assert call("list_cell_tasks", {"before": other}) == {"tasks": []}
+    assert len(call("list_cell_tasks")["tasks"]) == 2
     close()
     binary = root / "cells-mcp/target/debug/cells-mcp"
     journal = tmp / "executor"
@@ -184,8 +218,8 @@ def verify_tasks(tmp, root, env, plan, api, open_mcp, sql, cleanup, stop):
     assert all("live_log" not in event for event in live["events"])
     close()
     send, proc = open_mcp(submitter="agent-two")
-    call("cell_task_status", {"task_id": task}, error=True)
-    call("cancel_cell_task", {"task_id": task, "allow_running": True}, error=True)
+    call("cell_task_status", {"task_id": task}, error=hidden)
+    call("cancel_cell_task", {"task_id": task, "allow_running": True}, error=hidden)
     close()
     assert worker.wait(timeout=35) == 0, "SIGTERM interrupted a running task"
     assert not pending.exists() and not ready()
@@ -232,4 +266,82 @@ def verify_tasks(tmp, root, env, plan, api, open_mcp, sql, cleanup, stop):
     print(
         "PASS: submitter disconnected before executor launch, queued cancel, owner isolation, audit, replay, report and cleanup."
     )
-    return task
+    # The first worker has already polled again on restart.
+    assert sql(f"SELECT state FROM tasks WHERE task_id='{other}'") == "queued"
+    with lost_replies(api, simulation, [("put", 0), ("get", 0)]) as address:
+        config = dict(
+            worker_env, CELLS_API_ADDRESS=address,
+            CELLS_RUNNER_DIR=str(tmp / "builder-three"),
+            CELLS_RUNNER_PRINCIPAL="builder-three",
+            CELLS_PROJECT_DIR=str(tmp / "plan-three"),
+            CELLS_TASK_STATE_DIR=str(tmp / "journal-three"),
+            CELLS_TASK_STEP_SECONDS="30",
+        )
+        executor = sp.Popen([binary, "task-worker"], env=config, cwd=tmp)
+        cleanup.callback(stop, executor)
+        send, proc = open_mcp(submitter="agent-three")
+        try:
+            for _ in range(4):
+                outcome = call("cell_task_status", dict(task_id=other, wait_seconds=15))
+                if outcome["state"] not in ("queued", "running"):
+                    break
+            assert outcome["state"] == "succeeded" and outcome["cleanup"] == "verified"
+            report = outcome["report"]
+            assert report["plan_sha256"] == other_plan["plan_sha256"]
+            assert [s["exit_code"] for s in report["steps"]] == [0, 0]
+            assert report["steps"][0]["log"].splitlines() == ["Observation started", "Observation complete"]
+            assert report["artifacts"][0]["text"] == "SHA-256 and gzip round-trip passed.\n"
+            assert [t["task_id"] for t in call("list_cell_tasks")["tasks"]] == [other]
+        finally:
+            close()
+            stop(executor)
+        assert executor.returncode == 0
+    assert sql("SELECT count(*) FROM ownership WHERE released_at IS NULL") == "0"
+    assert sql("SELECT count(*) FROM operations WHERE actor='builder-three' AND verb='put'") == "1"
+    assert sql("SELECT count(*) FROM operations WHERE actor='builder-three' AND verb='get'") == "2"
+    intent = json.loads((tmp / "journal-three" / ("task-" + other) / "intent.json").read_text())
+    put, = intent["upload"]
+    get = intent["downloads"][0][0]
+    retry = hashlib.sha256(f"cells/get-retry/v1/{get}".encode()).hexdigest()[:32]
+    assert sql(f"SELECT count(*) FROM operations WHERE actor='builder-three' AND verb='put' AND state='ok' AND octet_length(put_digest)=32 AND request_id='{put}'") == "1"
+    assert sql(f"SELECT count(*) FROM operations WHERE actor='builder-three' AND verb='get' AND state='ok' AND request_id IN ('{get}','{retry}')") == "2"
+    send, proc = open_mcp(submitter="agent-one")
+    call("cell_task_status", {"task_id": other}, error=hidden)
+    close()
+    print("PASS: separate plans for one member, cross-project denial and supervised transfer recovery.")
+    # The other project is running for the same member. Only its own
+    # submitter can observe output and request a stop.
+    interrupted = secrets.token_hex(16)
+    send, proc = open_mcp(submitter="agent-three")
+    assert call("submit_cell_task", dict(second, task_id=interrupted))["state"] == "queued"
+    executor = sp.Popen([binary, "task-worker"], env=dict(config, CELLS_API_ADDRESS=api), cwd=tmp)
+    cleanup.callback(stop, executor)
+    try:
+        until = time.monotonic() + 12
+        while time.monotonic() < until:
+            observed = call("cell_task_status", {"task_id": interrupted})
+            if (observed.get("live_log") or "").strip() == "Observation started":
+                break
+            assert executor.poll() is None
+            time.sleep(0.25)
+        else:
+            raise AssertionError("missing observation output")
+        close()
+        send, proc = open_mcp(submitter="agent-one")
+        cancel = dict(task_id=interrupted, allow_running=True)
+        call("cell_task_status", {"task_id": interrupted}, error=hidden)
+        call("cancel_cell_task", cancel, error=hidden)
+        close()
+        send, proc = open_mcp(submitter="agent-three")
+        assert call("cancel_cell_task", cancel)["cancel_requested"]
+        final = call("cell_task_status", dict(task_id=interrupted, wait_seconds=15))
+        assert final["state"] == "cancelled" and final["cleanup"] == "verified"
+        assert final["report"]["cancelled"] and not final["report"]["artifacts"]
+        assert [s["script"] for s in final["report"]["steps"]] == ["observe-offline.sh"]
+        assert not any(e["step"] == "verify-offline.sh" for e in final["events"])
+        assert sql("SELECT count(*) FROM ownership WHERE released_at IS NULL") == "0"
+    finally:
+        close()
+        stop(executor)
+    print("PASS: same-owner sibling denied active output and stop, original agent stopped before verification.")
+    return task, other

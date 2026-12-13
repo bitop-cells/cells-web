@@ -32,11 +32,11 @@ def relay(listener, api, interrupt=lambda: None, lose=None):
 
 
 @contextlib.contextmanager
-def lost_replies(api, worker):
+def lost_replies(api, worker, drops=None):
     # The simulated worker arms a drop before returning to the controller.
     # One serial MCP client, one opaque mTLS connection per HTTP request.
     worker.lose = threading.Event()
-    worker.drops = [("put", 0), ("put", 49152), ("get", 49152)]
+    worker.drops = drops or [("put", 0), ("put", 49152), ("get", 49152)]
     done = threading.Event()
 
     with socket.socket() as listener:
@@ -134,7 +134,7 @@ def verify_faults(tmp, root, env, api, open_mcp, sql, stop):
                 assert b"No launch attempted" in errors
             if fault == "storage":
                 assert b"Claims paused" in errors
-    assert sql("SELECT count(*) FROM tasks WHERE run_key IS NOT NULL") == "1"
+    assert sql("SELECT count(*) FROM tasks WHERE runner='builder' AND run_key IS NOT NULL") == "1"
     # The second runner is independent of the deliberately stranded claim.
     send, proc = open_mcp(submitter="agent-two")
     info = send("tools/call", {"name": "cell_task_info", "arguments": {}}, 3)

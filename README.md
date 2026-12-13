@@ -194,7 +194,10 @@ CELLS_TEST_PG_IMAGE=your-local-image-id CELLS_TEST_TASKS=1 CELLS_TEST_PORTAL=1 p
 (cd ../cells-mcp && cargo build --locked)
 ```
 
-This generates disposable identities for two owners and their agents.
+Use the sibling cells-mcp checkout containing `observe-offline.sh` and
+`verify-offline.sh`. This test creates disposable identities for two
+owners and three agents. The first owner has two pinned projects with
+separate submitters, runners and private journals.
 Submission exits before the executor starts. The fixture checks queued
 cancellation, replay, scope, event history, paging and verified deletion.
 Chromium follows a signed code flow via an isolated HTTPS issuer and

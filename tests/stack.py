@@ -51,7 +51,9 @@ def agent(sock):
     while True:
         conn, _ = sock.accept()
         with conn:
-            args = json.load(conn.makefile())
+            conn.settimeout(10)
+            with conn.makefile() as request:
+                args = json.load(request)
             op = args[0]
             if op == "inspect":
                 pool = {"vcpu": 2, "memory_mib": 6144, "scratch_gib": 48}
@@ -110,6 +112,7 @@ def agent(sock):
             else:
                 raise AssertionError(op)
             conn.sendall(json.dumps({"ok": value}).encode())
+            conn.shutdown(socket.SHUT_WR)
 
 
 def attach():
@@ -578,11 +581,11 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         from task_stack import verify_tasks
 
         project_worker = Worker(docker, image, cleanup)
-        task_id = verify_tasks(tmp, root, env, plan, api, open_mcp, sql, cleanup, stop)
+        task_id, other = verify_tasks(tmp, root, env, plan, api, open_mcp, sql, cleanup, stop, project_worker)
         if os.environ.get("CELLS_TEST_PORTAL") == "1":
             from portal_fixture import verify_portal
 
-            verify_portal(tmp, root, env, api, task_id, cleanup, stop, port)
+            verify_portal(tmp, root, env, api, task_id, other, cleanup, stop, port)
             for name in ["fleet-one", "fleet-two"]:
                 assert (
                     sql(

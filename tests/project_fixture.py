@@ -104,7 +104,7 @@ class Worker:
             return dict(offset=len(self.source), complete=complete)
         if name == "corrupt.bin":
             return dict(size=1, data="YQ==", sha256="0" * 64)
-        assert name in ("report.txt", "big.bin", "large0", "large1", "large2", "large3")
+        assert name in ("checks.txt", "report.txt", "big.bin", "large0", "large1", "large2", "large3")
         if offset == 0:
             if name.startswith("large"):
                 print("Reading", name, flush=True)

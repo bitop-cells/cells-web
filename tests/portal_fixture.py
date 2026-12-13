@@ -90,7 +90,7 @@ class Silent(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def verify_portal(tmp, root, env, api, task_id, cleanup, stop, port):
+def verify_portal(tmp, root, env, api, task_id, other, cleanup, stop, port):
     ctx, pin = certificates(tmp)
     backend = port()
     signing = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -288,29 +288,39 @@ def verify_portal(tmp, root, env, api, task_id, cleanup, stop, port):
             expect(page.get_by_role("heading", name="My work")).to_be_visible()
             if subject == "one":
                 rows = page.locator("li.row")
+                expect(rows).to_have_count(4)
+                search = page.get_by_role("searchbox")
+                search.fill("offline-observation")
+                expect(rows).to_have_count(2)
+                rows.filter(has_text="verify-offline.sh").first.get_by_role("button").click()
+                page.locator("summary").filter(has_text="checks.txt").click()
+                expect(page.get_by_text("SHA-256 and gzip round-trip passed.")).to_be_visible()
+                search.fill("gateway-tests")
                 expect(rows).to_have_count(2)
                 previous = page.evaluate("""async () => {
                     const s = await (await fetch('/api/session')).json();
                     const headers = {'X-Cells-CSRF':s.csrf};
                     const page = await (await fetch('/api/tasks',{headers})).json();
-                    const cursor = page.tasks[0].task_id;
+                    const cursor = page.tasks[2].task_id;
                     const older = await (await fetch('/api/tasks/before/'+cursor,{headers})).json();
-                    return older.tasks.map(t=>t.task_id);
+                    return [page.tasks[1].task_id, ...older.tasks.map(t=>t.task_id)];
                 }""")
-                assert previous == [task_id]
+                assert previous == [other, task_id]
                 rows.filter(has_text="test.sh").first.get_by_role("button").click()
                 page.locator("summary").filter(has_text="report.txt").click()
                 expect(page.get_by_text("All checks passed")).to_be_visible()
             else:
                 expect(page.get_by_text("No tasks yet")).to_be_visible()
-                code = page.evaluate(
-                    """async id=>{
+                codes = page.evaluate(
+                    """async ids=>{
                   const s=await (await fetch('/api/session')).json();
-                  return (await fetch('/api/tasks/'+id,{headers:{'X-Cells-CSRF':s.csrf}})).status;
+                  const headers = {'X-Cells-CSRF':s.csrf};
+                  const older = await (await fetch('/api/tasks/before/'+ids[1],{headers})).json();
+                  return [older.tasks, ...await Promise.all(ids.map(async id=>(await fetch('/api/tasks/'+id,{headers})).status))];
                 }""",
-                    task_id,
+                    [task_id, other],
                 )
-                assert code == 404, code
+                assert codes == [[], 404, 404], codes
             switch = page.get_by_role("button", name="Switch workspace")
             status = page.evaluate("""async () => {
               const me=await (await fetch('/api/session')).json();
