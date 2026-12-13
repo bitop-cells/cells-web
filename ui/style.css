@@ -231,18 +231,34 @@ aside nav {
   flex: 1;
   overflow: auto;
 }
-aside h4 {
-  margin: 22px 10px 7px;
-  color: var(--dim);
-  letter-spacing: 1px;
-  font-size: 10px;
-  text-transform: uppercase;
-  font-weight: 540;
+.nav-row {
+  display: flex;
+  align-items: center;
+  margin-bottom: 3px;
 }
-aside .divider {
-  border-top: 1px solid var(--rule);
-  padding: 18px 10px 0;
-  margin: 17px 0 7px;
+.nav-row a {
+  flex: 1;
+  height: 37px;
+}
+.nav-row .tree-toggle {
+  flex: 0 0 34px;
+  height: 37px;
+  justify-content: center;
+  padding: 0;
+}
+.tree-toggle svg {
+  width: 15px;
+}
+.tree-toggle[aria-expanded="true"] svg {
+  transform: rotate(90deg);
+}
+.tree-toggle:hover {
+  background: var(--hover);
+}
+.tree {
+  margin: 2px 0 6px 12px;
+  border-left: 1px solid var(--rule);
+  padding-left: 3px;
 }
 aside a,
 aside button {
@@ -297,7 +313,12 @@ aside .account {
   padding: 0 6px;
   height: 30px;
   width: 100%;
-  min-width: max-content;
+  min-width: 0;
+  white-space: normal;
+  height: auto;
+  min-height: 30px;
+  overflow-wrap: anywhere;
+  text-align: left;
 }
 .tree svg {
   width: 15px;

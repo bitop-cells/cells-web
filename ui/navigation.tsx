@@ -115,6 +115,7 @@ export function Sidebar({
   manager: boolean;
   account: () => void;
 }) {
+  const [treeOpen, setTreeOpen] = useState(false);
   return (
     <aside
       id="inventory"
@@ -125,22 +126,46 @@ export function Sidebar({
       <nav aria-label="Fleet navigation">
         {pages.map(([key, name, Icon]) => (
           <div key={key}>
-            {key === "cells" && <h4>Compute</h4>}
-            {key === "activity" && <h4>Operations</h4>}
-            <a
-              href={"#" + key}
-              aria-current={path === key ? "page" : undefined}
-            >
-              <Icon />
-              {name}
-              {data && (key === "cells" || key === "hosts") && (
-                <small>{data[key]?.length ?? "—"}</small>
+            <div className="nav-row">
+              <a
+                href={"#" + key}
+                aria-current={
+                  path === key
+                    ? "page"
+                    : path.startsWith(key + "/") &&
+                        !(treeOpen && (key === "hosts" || key === "cells"))
+                      ? "location"
+                      : undefined
+                }
+              >
+                <Icon />
+                {name}
+                {data && (key === "cells" || key === "hosts") && (
+                  <small>{data[key]?.length ?? "—"}</small>
+                )}
+              </a>
+              {data && key === "hosts" && (
+                <button
+                  className="tree-toggle"
+                  aria-label="Host hierarchy"
+                  title={
+                    treeOpen ? "Hide host hierarchy" : "Show host hierarchy"
+                  }
+                  aria-controls="host-hierarchy"
+                  aria-expanded={treeOpen}
+                  onClick={() => setTreeOpen((open) => !open)}
+                >
+                  <ChevronRight />
+                </button>
               )}
-            </a>
+            </div>
+            {key === "hosts" && data && (
+              <div id="host-hierarchy" hidden={!treeOpen}>
+                <Tree data={data} path={path} />
+              </div>
+            )}
           </div>
         ))}
-        <h4 className="divider">Inventory</h4>
-        {data && <Tree data={data} path={path} />}
       </nav>
       <button className="account" onClick={account}>
         <ShieldCheck />

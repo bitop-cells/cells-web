@@ -162,7 +162,7 @@ function App({ me }: { me: Account }) {
           <div className="brandline">
             <button
               className="icon"
-              aria-label="Toggle inventory"
+              aria-label="Toggle navigation"
               aria-controls="inventory"
               onClick={() => setNav(!nav)}
             >
@@ -218,7 +218,7 @@ function App({ me }: { me: Account }) {
         {nav && (
           <button
             className="shade"
-            aria-label="Close inventory"
+            aria-label="Close navigation"
             onClick={() => setNav(false)}
           />
         )}

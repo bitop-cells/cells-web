@@ -98,7 +98,7 @@ No shared login or identity provider is configured.
 - Available capacity across accepting hosts vs. the configured pool, not
   CPU utilization. Resource views show unreserved resources and admission
   state separately. Incomplete inventory is not an empty result.
-- The sidebar groups reporting hosts by region, zone and pool. Select a
+- Expand Hosts in the sidebar to browse by region, zone and pool. Select a
   resource to open a tab. The bottom task drawer shows the most recent
   20 operation summaries; its expanded state is saved locally.
 - Inventory refreshes every ten seconds in a foreground tab. The overview

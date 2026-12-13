@@ -491,6 +491,7 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
                 btn("Dismiss").click()
             else:
                 submit("Create Cell")
+        btn("Host hierarchy").click()
         page.get_by_role("link", name="demo", exact=True).first.click()
         for label in ["Start Cell", "Stop Cell", "Delete Cell"]:
             btn(label).click()
