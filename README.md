@@ -1,11 +1,12 @@
 # Bitop Cells console
 
-Single-user, **loopback-only viewer** for the private management API. React,
+Single-user, **loopback-only console** for the private management API.
+Run the viewer or explicitly enable a separate named manager process. React,
 TypeScript, TanStack Query and Zod run in the browser. Rust/Axum serves
 the Vite build and makes narrowly scoped reads over pinned, hybrid TLS 1.3.
 Keep cells-core checked out next to this repository.
 
-## Run on a trusted workstation
+## Run the viewer on a trusted workstation
 
 Use Node 22.12+ and npm 11, a current Rust toolchain, and a viewer directory
 provisioned by the offline issuer. Do not use operator credentials. Keep
@@ -25,7 +26,7 @@ Replace the example IP with the routed private API address. Open
 http://127.0.0.1:7840 (exact Host required). Rebuild after UI changes;
 reload the page to pick up new assets.
 
-The server requires a viewer role on startup. It accepts no browser-supplied
+The viewer process requires a viewer role on startup. It accepts no browser-supplied
 upstream address or identity. It exposes only viewer info, overview and
 per-Cell metrics. No external font, script or image services are needed.
 Local processes on the same system can read this information; the Host and
@@ -33,10 +34,69 @@ browser checks are not user authentication. **Do not port-forward, reverse
 proxy or publish this preview.** Shared access requires per-user identity
 and authorization first.
 
+## Pair a local manager
+
+This mode requires the updated controller and an individually provisioned
+human manager credential. See the [API role policy](https://github.com/bitop-cells/cells-docs/blob/main/API.md).
+Managers can change or delete other people's Cells and control host admission.
+Give this role only to people trusted with the whole fleet. No guest shell,
+exec or arbitrary command forwarding is available. The local viewer remains
+read-only even if management runs alongside it.
+
+Run from this repository with a built UI and an interactive terminal. Choose
+one credential directory per process. Keep the journal private and outside
+the served build and source tree. The example uses a documentation address.
+
+```sh
+mkdir -m 700 -p "$HOME/.local/state/cells/alice"
+CELLS_MANAGER_DIR=/absolute/path/to/api-alice \
+CELLS_MANAGER_PRINCIPAL=alice \
+CELLS_JOURNAL_DIR="$HOME/.local/state/cells/alice" \
+CELLS_API_ADDRESS=192.0.2.10:7446 cargo run --locked
+```
+
+Open exactly http://127.0.0.1:7841 on the same trusted computer. The
+server verifies the configured name, human manager role and cap using
+the pinned private API. It rejects operator, service, runner and viewer
+credentials. Use the terminal code within two minutes. Five failed attempts
+invalidate the code. Press Enter in that terminal to revoke the active session
+and issue a fresh code. Keep the terminal private and open.
+
+The code pairs one tab for 30 minutes. The browser keeps the session token
+in memory and uses an explicit authorization header. Refreshing loses the
+token. Use Sign out or the terminal to revoke it server-side. Local writes
+also require the exact Origin and console header. This assumes a trusted
+workstation and local browser. Never publish, tunnel or proxy either port.
+No shared login or identity provider is configured.
+
+### Confirm and recover actions
+
+- Create a Cell from the header. Review the size, image, network, lease and
+  initial state. Open the Cell or host detail tab to change its state.
+  Stop before deleting and type the full ID. Every Cell state change includes
+  the reviewed generation. A start changes generation and preserves expiry.
+- The console checks current inventory before submission. Host admission
+  needs only that host's known drain state. If fleet inventory is incomplete,
+  search for a full Cell ID to query its owner. Only a verified target with
+  a known generation can be managed. Creation stays disabled until the fleet
+  inventory is available. Host actions have no generation fence.
+  Coordinate maintenance with other managers.
+- The browser saves the pending request ID locally. The server writes and
+  syncs a new owner-only journal file named by that ID before dispatch.
+  It records time, principal, method, path and lifecycle parameters. Presence
+  means intent only. No file is replayed automatically.
+- On timeout or conflict, use **Check status** and refresh inventory. A
+  missing operation, disconnected host or unconfirmed result does not prove
+  failure. After reload, pair again as the same user. If browser storage
+  was cleared, recover the ID from the journal and ask a trusted CLI
+  operator to run `cells-ctl operation REQUEST_ID` and check the owning host.
+  Acknowledge reconciliation only after verifying the outcome. Keep unresolved
+  files and apply your retention policy to resolved ones.
+
 ## What the console shows
 
 - Available capacity across accepting hosts vs. the configured pool, not
-  CPU utilization. Individual cards show unreserved resources and admission
+  CPU utilization. Resource views show unreserved resources and admission
   state separately. Incomplete inventory is not an empty result.
 - The sidebar groups reporting hosts by region, zone and pool. Select a
   resource to open a tab. The bottom task drawer shows the most recent
@@ -45,7 +105,40 @@ and authorization first.
   plots up to 15 minutes of CPU and memory reservations sampled in this
   tab, including host overhead. There is no invented history on reload.
   Running Cell metrics refresh every five seconds. CPU time is cumulative.
-- Press Cmd/Ctrl+K to jump to a resource. Use Plan Cell to check a size
+- Press Cmd/Ctrl+K to jump to a resource. In viewer mode, use Plan Cell to check a size
   against the latest snapshot and copy a CLI command. Nothing is provisioned
   until an operator actually runs it. No background writes or automatic
   retries of lifecycle operations.
+
+## Offline browser regression check
+
+After building, run `python3 tests/console.py` with Python Playwright and
+its Chromium installed. It intercepts every request against a reserved test
+origin and loads assets from the build directory. No controller, viewer or
+credentials are needed. This covers both roles, mobile confirmations, partial
+inventory, expiry, and recovery without replay after a lost reply.
+
+## Isolated management integration test
+
+Run this optional test from cells-web after installing the UI dependencies.
+It uses Python cryptography 50, Playwright with Chromium, and a local Docker
+Unix socket. Leave loopback ports 5432 and 7841 free. Set
+`CELLS_TEST_PG_IMAGE` to a trusted, locally available PostgreSQL 18 image
+that runs as postgres and supports `ssl_groups='X25519MLKEM768'`. The test
+was verified with the CloudNativePG PostgreSQL 18.6 image and OpenSSL 3.5.
+It never pulls an image.
+
+```sh
+npm run build
+cargo build --locked
+(cd ../cells-controller && cargo build --locked --features pg)
+(cd ../cells-agent && cargo build --locked --bin cells-link)
+CELLS_TEST_PG_IMAGE=your-local-image-id python3 -B tests/stack.py
+```
+
+The test generates temporary identities, starts an isolated database,
+controller, agent link and paired console, and simulates the worker at its
+Unix socket. Chromium exercises a capacity refusal with a one-Cell quota,
+then create, start, stop, delete, drain, resume and sign-out. It checks
+journal entries, audit transitions and released reservations before teardown.
+It uses no fleet credentials and boots no VMs.

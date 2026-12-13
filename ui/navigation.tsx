@@ -106,11 +106,13 @@ export function Sidebar({
   path,
   data,
   close,
+  manager,
   account,
 }: {
   path: string;
   data?: Fleet;
   close: () => void;
+  manager: boolean;
   account: () => void;
 }) {
   return (
@@ -142,7 +144,7 @@ export function Sidebar({
       </nav>
       <button className="account" onClick={account}>
         <ShieldCheck />
-        Read-only viewer
+        {manager ? "Fleet manager" : "Read-only viewer"}
         <ChevronRight />
       </button>
     </aside>

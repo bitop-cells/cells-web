@@ -1,3 +1,4 @@
+import { api } from "./session";
 import { z } from "zod";
 const num = z.number().nonnegative();
 const capacity = z.object({ vcpu: num, memory_mib: num, scratch_gib: num });
@@ -22,7 +23,7 @@ const host = z.object({
   transport: z.string().optional(),
   runtime: z.string().optional(),
 });
-const cell = z.object({
+export const cell = z.object({
   id: z.string().regex(/^c-[0-9a-f]{32}$/),
   host: z.string(),
   state: z.string(),
@@ -35,7 +36,7 @@ const cell = z.object({
   memory_mib: num.optional(),
   disk_mib: num.optional(),
 });
-const operation = z.object({
+export const operation = z.object({
   seq: num,
   request_id: z.string(),
   actor: z.string(),
@@ -59,10 +60,16 @@ export const overview = z
     hosts: v.hosts.sort((a, b) => a.host.localeCompare(b.host)),
     events: v.events.sort((a, b) => b.seq - a.seq),
   }));
-export const viewer = z.object({
-  principal: z.string(),
-  role: z.literal("viewer"),
-});
+export const account = z.discriminatedUnion("role", [
+  z.object({ principal: z.string(), role: z.literal("viewer") }),
+  z.object({
+    principal: z.string(),
+    role: z.literal("manager"),
+    kind: z.literal("user"),
+    max_cells: z.number().int().min(1).max(8),
+  }),
+]);
+export type Account = z.output<typeof account>;
 export const stats = z.object({
   host_memory_bytes: num.nullish(),
   cpu_usage_ns: num.nullish(),
@@ -78,10 +85,7 @@ export async function fetchData<T>(
   schema: z.ZodType<T>,
   signal: AbortSignal,
 ) {
-  const response = await fetch("/api/" + path, {
-    signal,
-    headers: { "X-Cells-Console": "1" },
-  });
+  const response = await api(path, { signal });
   if (!response.ok) throw new Error("Private API unavailable");
   return schema.parse(await response.json());
 }

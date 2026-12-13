@@ -973,11 +973,123 @@ code svg {
   }
 }
 @media (max-width: 370px) {
-  .brand img,
   .primary svg {
     display: none;
   }
   .tools {
     gap: 3px;
+  }
+}
+.pair {
+  display: grid;
+  min-height: 100dvh;
+  place-items: center;
+  padding: 14px;
+}
+.pair form {
+  width: min(416px, 100%);
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: 12px;
+}
+.pair h1 {
+  margin-top: 24px;
+}
+.pair p:last-child {
+  margin-bottom: 0;
+  font-size: 12px;
+}
+.sheet label + button {
+  margin-top: 14px;
+}
+.controls {
+  margin-bottom: 14px;
+  flex-wrap: wrap;
+}
+.receipt {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  margin-bottom: 16px;
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+}
+.receipt div {
+  flex: 1 1 230px;
+  overflow-wrap: anywhere;
+}
+.receipt span {
+  display: block;
+  color: var(--dim);
+  margin-top: 5px;
+  font-size: 12px;
+}
+@media (max-width: 430px) {
+  .brand {
+    font-size: 0;
+    gap: 0;
+  }
+  .brand img {
+    width: 25px;
+  }
+  .pair .brand {
+    font-size: 16px;
+    gap: 8px;
+  }
+  .receipt button {
+    padding-inline: 8px;
+    font-size: 12px;
+  }
+}
+.identifier {
+  word-break: break-all;
+  user-select: all;
+}
+.confirm-buttons {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  margin-top: 16px;
+}
+.confirm-buttons button {
+  height: 36px;
+}
+.danger {
+  color: #ff9898;
+  border-color: #9e4c52;
+}
+.light .danger {
+  color: #a22434;
+  border-color: #ca7b84;
+}
+.confirm .danger:not(:disabled) {
+  color: white;
+  background: #b6263e;
+  border-color: #d04555;
+}
+.receipt.warning {
+  border-color: var(--warning);
+}
+.receipt.success {
+  border-left: 3px solid var(--ok);
+}
+.receipt.waiting {
+  border-left: 3px solid var(--accent);
+}
+.receipt .secondary {
+  background: none;
+  color: var(--dim);
+  border-color: transparent;
+}
+@media (max-width: 620px) {
+  .capacity > div {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+  .confirm-buttons button {
+    padding-inline: 9px;
   }
 }

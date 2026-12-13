@@ -1,0 +1,202 @@
+"""Run after npm run build with Python Playwright and Chromium. All requests are intercepted."""
+
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from playwright.sync_api import expect, sync_playwright
+
+DIST = Path(__file__).resolve().parents[1] / "dist"
+ORIGIN = "https://console.invalid/"
+HOST = "test-worker"
+CELL = "c-" + "1" * 32
+TOKEN = "2" * 32
+pool = {"vcpu": 2, "memory_mib": 6144, "scratch_gib": 48}
+site = {
+    "region": "test",
+    "zone": "local",
+    "pool": "test",
+    "trust": "private",
+    "arch": "amd64",
+}
+host = {
+    "host": HOST,
+    "accepting": True,
+    "draining": False,
+    "site": site,
+    "pool": pool,
+    "available": pool,
+}
+cell = {"name": "demo", "id": CELL, "host": HOST, "state": "stopped", "generation": 0}
+fleet = {"hosts": [host], "cells": [cell], "events": [], "inventory_error": None}
+actions = []
+errors = []
+lookups = []
+viewer = False
+
+
+def intercept(route):
+    req = route.request
+    path = urlsplit(req.url).path
+    if not path.startswith("/api/"):
+        asset = (DIST / (path.lstrip("/") or "index.html")).resolve()
+        if DIST in asset.parents and asset.is_file():
+            return route.fulfill(path=asset)
+        return route.abort()
+    if path == "/api/session":
+        assert req.headers["authorization"] == "Pair " + "3" * 32
+        return route.fulfill(json={"token": TOKEN, "expires_in": 1800})
+    if not viewer and req.headers.get("authorization") != "Bearer " + TOKEN:
+        return route.fulfill(status=401)
+    if path == "/api/me":
+        if viewer:
+            return route.fulfill(json={"principal": "reader", "role": "viewer"})
+        return route.fulfill(
+            json={
+                "principal": "alice",
+                "role": "manager",
+                "kind": "user",
+                "max_cells": 2,
+            }
+        )
+    if path == "/api/overview":
+        return route.fulfill(json=fleet)
+    if path == "/api/cells/" + CELL:
+        return route.fulfill(json=cell)
+    if path == "/api/actions":
+        assert not viewer
+        actions.append(req.post_data_json)
+        return route.fulfill(status=[504, 412, 401][len(actions) - 1])
+    if path.startswith("/api/operations/"):
+        key = actions[0]["request_id"]
+        assert path == "/api/operations/" + key
+        lookups.append(key)
+        if len(lookups) == 1:
+            return route.fulfill(status=503)
+        if len(lookups) == 2:
+            return route.fulfill(status=404)
+        now = int(time.time())
+        return route.fulfill(
+            json={
+                "request_id": key,
+                "seq": 1,
+                "verb": "start",
+                "actor": "alice",
+                "state": "ok",
+                "host": HOST,
+                "id": CELL,
+                "started_at": now,
+                "finished_at": now,
+            }
+        )
+    return route.abort()
+
+
+with sync_playwright() as playwright:
+    browser = playwright.chromium.launch()
+    page = browser.new_page(
+        service_workers="block", viewport={"width": 1440, "height": 900}
+    )
+    page.route("**/*", intercept)
+    page.on("pageerror", lambda error: errors.append(error))
+    page.set_default_timeout(4000)
+
+    def button(name):
+        return page.get_by_role("button", name=name, exact=True)
+
+    def pair():
+        page.get_by_label("Pairing code").fill("3" * 32)
+        button("Connect").click()
+        expect(button("Create Cell")).to_be_visible()
+
+    def start():
+        button("Start Cell").click()
+        page.locator("dialog").get_by_role("button", name="Start Cell").click()
+
+    page.goto(ORIGIN)
+    pair()
+    button("Create Cell").click()
+    page.get_by_label("Name", exact=True).fill("edited")
+    button("Review creation").click()
+    button("Back to edit").click()
+    expect(page.get_by_label("Name", exact=True)).to_have_value("edited")
+    page.keyboard.press("Escape")
+    page.goto(ORIGIN + "#hosts/" + HOST)
+    button("Drain host").click()
+    button("Cancel").click()
+    host.update(draining=True, accepting=False)
+    button("Refresh inventory").click()
+    button("Resume host").click()
+    button("Cancel").click()
+    host.update(draining=False, accepting=True)
+    button("Refresh inventory").click()
+    button("Drain host").wait_for()
+    page.goto(ORIGIN + "#cells/" + CELL)
+    button("Start Cell").wait_for()
+    for width in [1440, 768, 390, 320]:
+        page.set_viewport_size({"width": width, "height": 740})
+        expect(page.locator("header .brand img")).to_be_visible()
+        button("Delete Cell").click()
+        confirm = page.locator("dialog").get_by_role("button", name="Delete Cell")
+        expect(confirm).to_be_disabled()
+        page.get_by_label("Type the full Cell ID").fill(CELL)
+        expect(confirm).to_be_enabled()
+        assert page.evaluate("""() => [...document.querySelectorAll(
+          'body,header,main,.intro,dialog[open],.sheet,.tools'
+        )].every(e => e.scrollWidth <= e.clientWidth + 1)""")
+        button("Cancel").click()
+    assert not actions
+
+    # A lost reply survives a reload. Only the request ID persists.
+    start()
+    button("Check status").wait_for()
+    expect(button("Start Cell")).to_be_disabled()
+    assert actions[0]["action"] == {"verb": "start", "id": CELL, "generation": 0}
+    assert TOKEN not in page.evaluate("JSON.stringify(localStorage)")
+    page.reload()
+    pair()
+    button("Check status").click()
+    page.get_by_text("Status unavailable", exact=False).wait_for()
+    expect(button("I reconciled this request")).to_have_count(0)
+    expect(button("Start Cell")).to_be_disabled()
+    button("Check status").click()
+    button("I reconciled this request").click()
+    button("Keep reminder").click()
+    expect(button("Start Cell")).to_be_disabled()
+    button("Check status").click()
+    button("Dismiss").click()
+    assert len(actions) == 1
+
+    # Known rejection needs no reconciliation. Expired sessions must not strand a key.
+    start()
+    button("Dismiss").wait_for()
+    expect(button("Check status")).to_have_count(0)
+    button("Dismiss").click()
+    start()
+    pair()
+    expect(button("Start Cell")).to_be_enabled()
+    assert len({a["request_id"] for a in actions}) == 3
+    # Unknown fleet inventory must not disable direct reads of a known healthy owner.
+    fleet.update(cells=None, inventory_error={"host": "offline"})
+    fleet["hosts"].append(
+        {"host": "offline", "accepting": False, "error": "disconnected"}
+    )
+    button("Refresh inventory").click()
+    page.get_by_text("This Cell was verified directly", exact=False).wait_for()
+    expect(button("Create Cell")).to_be_disabled()
+    expect(button("Start Cell")).to_be_enabled()
+    page.goto(ORIGIN + "#overview")
+    button("Search fleet").click()
+    page.locator("dialog input").fill(CELL)
+    page.get_by_text("Check owner").click()
+    button("Start Cell").wait_for()
+    fleet.update(cells=[cell], inventory_error=None, hosts=[host])
+    viewer = True
+    page.reload()
+    button("Plan Cell").wait_for()
+    expect(button("Start Cell")).to_have_count(0)
+    assert not errors, errors
+    browser.close()
+    print(
+        "PASS: isolated viewer, pairing, confirmations, mobile layout, recovery and expiry"
+    )
