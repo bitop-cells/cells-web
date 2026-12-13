@@ -42,6 +42,9 @@ def port(n=0):
         return "127.0.0.1:" + str(s.getsockname()[1])
 
 
+project_worker = None
+
+
 def agent(sock):
     draining = False
     cells = {}
@@ -66,6 +69,13 @@ def agent(sock):
             elif op in ("drain", "resume"):
                 draining = op == "drain"
                 value = {"draining": draining}
+            elif project_worker and op == "run":
+                value = project_worker.start(args)
+                cells[value["id"]] = value
+            elif project_worker and op in ("exec", "put", "get"):
+                cid, gen = args[1].split("@")
+                assert cells[cid]["generation"] == int(gen)
+                value = dict(project_worker.request(args), id=cid)
             elif op in ("create", "run"):
                 if args[1] == "refused":
                     conn.sendall(
@@ -95,6 +105,8 @@ def agent(sock):
                 if op == "delete":
                     del cells[cid]
                     value.update(state="deleted", disk_removed=True, unit_removed=True)
+                    if project_worker and project_worker.incomplete_receipt:
+                        del value["unit_removed"]
             else:
                 raise AssertionError(op)
             conn.sendall(json.dumps({"ok": value}).encode())
@@ -364,7 +376,7 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             .strip()
         )
 
-    def preview_tests():
+    def open_mcp(project=None):
         binary = root / "cells-mcp/target/debug/cells-mcp"
         settings = dict(
             env,
@@ -372,21 +384,26 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             CELLS_RUNNER_DIR=str(runner),
             CELLS_RUNNER_PRINCIPAL="builder",
         )
-        for name, directory in [("alice", manager), ("another", runner)]:
-            bad = sp.run(
-                [binary],
-                env=dict(
-                    settings,
-                    CELLS_RUNNER_PRINCIPAL=name,
-                    CELLS_RUNNER_DIR=str(directory),
-                ),
-                cwd=d,
-                input=b"",
-                check=False,
-                capture_output=True,
-                timeout=10,
-            )
-            assert bad.returncode and b"Expected a named service runner" in bad.stderr
+        if project:
+            settings["CELLS_PROJECT_DIR"] = str(project)
+        else:
+            for name, directory in [("alice", manager), ("another", runner)]:
+                bad = sp.run(
+                    [binary],
+                    env=dict(
+                        settings,
+                        CELLS_RUNNER_PRINCIPAL=name,
+                        CELLS_RUNNER_DIR=str(directory),
+                    ),
+                    cwd=d,
+                    input=b"",
+                    check=False,
+                    capture_output=True,
+                    timeout=10,
+                )
+                assert (
+                    bad.returncode and b"Expected a named service runner" in bad.stderr
+                )
         proc = sp.Popen([binary], env=settings, cwd=d, stdin=sp.PIPE, stdout=sp.PIPE)
         cleanup.callback(stop, proc)
 
@@ -398,7 +415,8 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             proc.stdin.flush()
             if number is None:
                 return None
-            assert select.select([proc.stdout], [], [], 20)[0], method
+            timeout = 100 if os.environ.get("CELLS_TEST_LARGE_PROJECT") == "1" else 20
+            assert select.select([proc.stdout], [], [], timeout)[0], method
             reply = json.loads(proc.stdout.readline())
             assert reply["id"] == number
             return reply
@@ -413,6 +431,10 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             1,
         )["result"]
         send("notifications/initialized", {})
+        return send, proc
+
+    def preview_tests():
+        send, proc = open_mcp()
         tools = send("tools/list", {}, 2)["result"]["tools"]
         assert (
             len(tools) == 1
@@ -523,3 +545,10 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
     print(
         "PASS: Chromium -> cells-web -> pinned management API -> isolated PostgreSQL -> cells-link -> simulated worker. 6 actions, one refusal, 14 audit transitions, 0 quota leaks, logout."
     )
+
+    if os.environ.get("CELLS_TEST_PROJECT") == "1":
+        from project_fixture import Worker, verify
+
+        assert with_mcp, "CELLS_TEST_PROJECT needs MCP enabled"
+        project_worker = Worker(docker, image, cleanup)
+        verify(root, tmp, open_mcp, sql)

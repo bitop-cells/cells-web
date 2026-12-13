@@ -147,3 +147,27 @@ It uses no fleet credentials and boots no VMs.
 By default it also exercises MCP discovery, identity rejection, read-only
 placement, quota and a drained worker. Set `CELLS_TEST_MCP=0` to run the
 console portion without the cells-mcp sibling.
+
+### Include a pinned project
+
+After the builds above, use a workspace-enabled MCP binary for this run.
+
+```sh
+(cd ../cells-mcp && cargo build --locked --features workspace)
+CELLS_TEST_PG_IMAGE=your-local-image-id CELLS_TEST_PROJECT=1 python3 -B tests/stack.py
+(cd ../cells-mcp && cargo build --locked)
+```
+
+The test uses a second isolated container per job with no network or host
+mounts. It exercises a pinned Git snapshot, an offline PostgreSQL fixture,
+chunked uploads and downloads, duplicate refusal and status after restart.
+A failing shell script exercises a verbose log, early exit, stdin closure,
+a damaged download and incomplete deletion evidence. Containers supply
+the test dependencies and simulate guest operations. Standard microVM
+images still need their own acceptance run.
+
+Add `CELLS_TEST_LARGE_PROJECT=1` alongside `CELLS_TEST_PROJECT=1` for a
+maximum chunk-count run. It sends 171 upload and 684 download requests,
+checks all four digests and verifies quota release. The fixture caches
+each exported file inside the simulator to avoid timing Docker startup
+for every chunk. Its latency does not predict real VM or WAN performance.
