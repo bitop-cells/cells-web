@@ -240,8 +240,15 @@ aside nav {
   flex: 1;
   height: 37px;
 }
+.nav-row a:only-child small {
+  margin-right: 36px;
+}
+.nav-row:has(a[aria-current]) {
+  background: var(--tint);
+  border-radius: 5px;
+}
 .nav-row .tree-toggle {
-  flex: 0 0 34px;
+  flex: 0 0 36px;
   height: 37px;
   justify-content: center;
   padding: 0;
@@ -311,7 +318,6 @@ aside .account {
   gap: 6px;
   font-size: 12px;
   padding: 0 6px;
-  height: 30px;
   width: 100%;
   min-width: 0;
   white-space: normal;
@@ -874,6 +880,20 @@ code svg {
   }
   aside {
     display: none;
+  }
+  .nav-row .tree-toggle,
+  .nav-row a {
+    height: 44px;
+  }
+  .nav-row .tree-toggle {
+    flex-basis: 44px;
+  }
+  .nav-row a:only-child small {
+    margin-right: 44px;
+  }
+  .tree button,
+  .tree a {
+    min-height: 40px;
   }
   .toggled aside {
     position: fixed;
