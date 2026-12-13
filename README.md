@@ -1,6 +1,9 @@
 # Bitop Cells console
 
-Single-user, **loopback-only console** for the private management API.
+For personal task history see the [My work portal](PORTAL.md), a separate
+server with OIDC login and member-only reads. A local build creates no route.
+
+The single-user administration console is **loopback-only**.
 Run the viewer or explicitly enable a separate named manager process. React,
 TypeScript, TanStack Query and Zod run in the browser. Rust/Axum serves
 the Vite build and makes narrowly scoped reads over pinned, hybrid TLS 1.3.
@@ -171,3 +174,25 @@ maximum chunk-count run. It sends 171 upload and 684 download requests,
 checks all four digests and verifies quota release. The fixture caches
 each exported file inside the simulator to avoid timing Docker startup
 for every chunk. Its latency does not predict real VM or WAN performance.
+
+### Verify durable tasks and personal login
+
+Build the management integration dependencies above, including the portal.
+Use a private temporary build directory so the local console stays intact.
+
+```sh
+(cd ../cells-mcp && cargo build --locked --features workspace)
+cargo build --locked --bin cells-portal
+export CELLS_TEST_DIST="$(mktemp -d)"
+npm run build -- --outDir "$CELLS_TEST_DIST"
+CELLS_TEST_PG_IMAGE=your-local-image-id CELLS_TEST_TASKS=1 CELLS_TEST_PORTAL=1 python3 -B tests/stack.py
+(cd ../cells-mcp && cargo build --locked)
+```
+
+This generates disposable identities for two owners and their agents.
+Submission exits before the executor starts. The fixture checks queued
+cancellation, replay, scope, event history, paging and verified deletion.
+Chromium follows a signed code flow via an isolated HTTPS issuer and
+private test ingress. It checks wrong-group refusal, the saved report,
+direct cross-owner denial and sign-out. The guest is simulated. This
+does not provision or verify real Authentik, routing or a microVM.

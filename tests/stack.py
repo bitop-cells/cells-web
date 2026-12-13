@@ -294,6 +294,12 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
     if with_mcp:
         runner = provision("builder")
         accounts["builder"] = {"kind": "service", "role": "runner", "quota": 1}
+    durable = os.environ.get("CELLS_TEST_TASKS") == "1"
+    if durable:
+        from task_stack import prepare
+
+        assert with_mcp
+        plan = prepare(tmp, root, env, accounts, provision)
     (ctrl / "accounts.json").write_text(json.dumps(accounts))
     (tmp / "sites").write_text(
         json.dumps(
@@ -376,7 +382,7 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             .strip()
         )
 
-    def open_mcp(project=None):
+    def open_mcp(project=None, submitter=None):
         binary = root / "cells-mcp/target/debug/cells-mcp"
         settings = dict(
             env,
@@ -384,7 +390,13 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             CELLS_RUNNER_DIR=str(runner),
             CELLS_RUNNER_PRINCIPAL="builder",
         )
-        if project:
+        if submitter:
+            settings.update(
+                CELLS_TASK_MODE="submit",
+                CELLS_RUNNER_PRINCIPAL=submitter,
+                CELLS_RUNNER_DIR=str(tmp / submitter),
+            )
+        elif project:
             settings["CELLS_PROJECT_DIR"] = str(project)
         else:
             for name, directory in [("alice", manager), ("another", runner)]:
@@ -552,3 +564,14 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         assert with_mcp, "CELLS_TEST_PROJECT needs MCP enabled"
         project_worker = Worker(docker, image, cleanup)
         verify(root, tmp, open_mcp, sql)
+
+    if durable:
+        from project_fixture import Worker
+        from task_stack import verify_tasks
+
+        project_worker = Worker(docker, image, cleanup)
+        task_id = verify_tasks(tmp, root, env, plan, api, open_mcp, sql, cleanup, stop)
+        if os.environ.get("CELLS_TEST_PORTAL") == "1":
+            from portal_fixture import verify_portal
+
+            verify_portal(tmp, root, env, api, task_id, cleanup, stop, port)

@@ -45,3 +45,41 @@ export async function signOut() {
     lock();
   }
 }
+
+// The personal portal uses its own same-origin, HttpOnly session. Never
+// forward the local console's pairing token or accept a caller-provided URL.
+export function portalRequest(
+  request:
+    | "session"
+    | { csrf: string; task?: string; before?: string }
+    | { logout: string },
+  signal?: AbortSignal,
+) {
+  const timeout = AbortSignal.timeout(20000);
+  const options: RequestInit = {
+    credentials: "same-origin",
+    redirect: "error",
+    cache: "no-store",
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+  };
+  if (request === "session") return fetch("/api/session", options);
+  if ("logout" in request) {
+    return fetch("/auth/logout", {
+      ...options,
+      method: "POST",
+      headers: { "X-Cells-CSRF": request.logout },
+    });
+  }
+  // A new login in another tab must not switch the account under this page.
+  options.headers = { "X-Cells-CSRF": request.csrf };
+  if (request.before !== undefined) {
+    if (!/^[a-f0-9]{32}$/.test(request.before))
+      throw new Error("Invalid history cursor");
+    return fetch("/api/tasks/before/" + request.before, options);
+  }
+  if (request.task === undefined) return fetch("/api/tasks", options);
+  if (!/^[a-f0-9]{32}$/.test(request.task)) {
+    throw new Error("Invalid task ID");
+  }
+  return fetch("/api/tasks/" + request.task, options);
+}

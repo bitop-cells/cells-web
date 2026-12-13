@@ -1,0 +1,429 @@
+mod identity;
+mod session;
+
+use axum::{
+    Json, Router,
+    extract::{Path, Query, Request, State},
+    http::{HeaderMap, Method, StatusCode, header::SET_COOKIE},
+    middleware::{self, Next},
+    response::{IntoResponse, Redirect, Response},
+    routing::{get, post},
+};
+use cells_core::{
+    api_client::{NAME, Remote},
+    compute::label,
+};
+use http_body_util::Full;
+use hyper::body::Bytes;
+use identity::{Failure, Provider};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use session::{LOGIN, SESSION, Sessions};
+use std::{
+    collections::{HashMap, HashSet},
+    env, fs,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex, RwLock},
+    time::{Duration, Instant},
+};
+use tower_http::services::{ServeDir, ServeFile};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    origin: String,
+    issuer: String,
+    issuer_ca_file: Option<PathBuf>,
+    client_id: String,
+    client_secret_file: PathBuf,
+    dist: PathBuf,
+    listen: Option<SocketAddr>,
+    members: Vec<Mapping>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mapping {
+    sub: String,
+    principal: String,
+    dir: PathBuf,
+}
+
+#[async_trait::async_trait]
+trait Tasks: Send + Sync {
+    async fn get(&self, path: &str) -> Result<Value, StatusCode>;
+}
+#[async_trait::async_trait]
+impl Tasks for Remote {
+    async fn get(&self, path: &str) -> Result<Value, StatusCode> {
+        let request = hyper::Request::get(path)
+            .header("host", NAME)
+            .body(Full::new(Bytes::new()))
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        self.send(request, 15)
+            .await
+            .map_err(|status| match status.as_u16() {
+                401 | 403 => StatusCode::FORBIDDEN,
+                404 => StatusCode::NOT_FOUND,
+                503 | 504 => status,
+                _ => StatusCode::BAD_GATEWAY,
+            })
+    }
+}
+struct Member {
+    principal: String,
+    tasks: Box<dyn Tasks>,
+}
+impl Member {
+    async fn verify(&self) -> Result<(), StatusCode> {
+        let me = self.tasks.get("/v1/me").await?;
+        if me["kind"] != "user"
+            || me["role"] != "member"
+            || me["principal"] != self.principal
+            || me["task_owner"] != self.principal
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok(())
+    }
+}
+struct Portal {
+    origin: String,
+    provider: RwLock<(Arc<Provider>, Instant)>,
+    ready: tokio::sync::Mutex<Option<(Instant, StatusCode)>>,
+    members: HashMap<String, Arc<Member>>,
+    sessions: Mutex<Sessions>,
+}
+type Shared = Arc<Portal>;
+type Reply = Result<Json<Value>, StatusCode>;
+
+fn single<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut all = headers.get_all(name).iter();
+    let value = all.next()?.to_str().ok()?;
+    all.next().is_none().then_some(value)
+}
+
+fn allowed(req: &Request, origin: &str) -> bool {
+    let h = req.headers();
+    let path = req.uri().path();
+    if matches!(path, "/healthz" | "/readyz") {
+        return true;
+    }
+    if single(h, "host") != origin.strip_prefix("https://") {
+        return false;
+    }
+    if path.starts_with("/api/") || path == "/auth/logout" {
+        if req.uri().query().is_some()
+            || (h.contains_key("sec-fetch-site")
+                && single(h, "sec-fetch-site") != Some("same-origin"))
+        {
+            return false;
+        }
+        if (h.contains_key("origin") || req.method() == Method::POST)
+            && single(h, "origin") != Some(origin)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+async fn protect(State(app): State<Shared>, req: Request, next: Next) -> Response {
+    let mut reply = if allowed(&req, &app.origin) {
+        next.run(req).await
+    } else {
+        StatusCode::FORBIDDEN.into_response()
+    };
+    for (name, value) in [
+        (
+            "content-security-policy",
+            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'none'",
+        ),
+        ("cache-control", "no-store"),
+        ("referrer-policy", "no-referrer"),
+        ("x-content-type-options", "nosniff"),
+        ("cross-origin-resource-policy", "same-origin"),
+        ("x-frame-options", "DENY"),
+    ] {
+        reply.headers_mut().insert(name, value.parse().unwrap());
+    }
+    reply
+}
+impl Portal {
+    fn current_provider(&self) -> Option<Arc<Provider>> {
+        let (provider, loaded) = &*self.provider.read().unwrap();
+        (loaded.elapsed() < Duration::from_secs(900)).then(|| provider.clone())
+    }
+}
+async fn ready(State(app): State<Shared>) -> StatusCode {
+    if app.current_provider().is_none() {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    // Coalesce probes. Never turn a public route into unbounded API traffic.
+    let mut cache = app.ready.lock().await;
+    if let Some((at, status)) = *cache
+        && at.elapsed() < Duration::from_secs(15)
+    {
+        return status;
+    }
+    let member = app.members.values().next().expect("configured member");
+    let status = match tokio::time::timeout(Duration::from_secs(3), member.verify()).await {
+        Ok(Ok(())) => StatusCode::NO_CONTENT,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    *cache = Some((Instant::now(), status));
+    status
+}
+async fn login(State(app): State<Shared>, h: HeaderMap) -> Result<Response, StatusCode> {
+    let (url, flow) = app
+        .current_provider()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+        .begin();
+    let cookie = app.sessions.lock().unwrap().start(&h, flow)?;
+    Ok(([(SET_COOKIE, cookie)], Redirect::to(url.as_str())).into_response())
+}
+#[derive(Deserialize)]
+struct Callback {
+    code: String,
+    state: String,
+    error: Option<String>,
+}
+async fn exchange(
+    app: &Portal,
+    h: &HeaderMap,
+    cb: Callback,
+) -> Result<hyper::header::HeaderValue, Failure> {
+    if cb.error.is_some() || cb.code.is_empty() || cb.code.len() > 4096 {
+        return Err(Failure::Invalid);
+    }
+    let flow = app
+        .sessions
+        .lock()
+        .unwrap()
+        .take(h, &cb.state)
+        .ok_or(Failure::Invalid)?;
+    let identity = app
+        .current_provider()
+        .ok_or(Failure::Unavailable)?
+        .finish(flow, cb.code)
+        .await?;
+    let member = app.members.get(&identity.subject).ok_or(Failure::Denied)?;
+    member.verify().await.map_err(|_| Failure::Unavailable)?;
+    app.sessions
+        .lock()
+        .unwrap()
+        .open(h, member.clone(), identity.lifetime)
+        .map_err(|_| Failure::Unavailable)
+}
+async fn callback(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    query: Result<Query<Callback>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let result = match query {
+        Ok(Query(cb)) => exchange(&app, &h, cb).await,
+        Err(_) => Err(Failure::Invalid),
+    };
+    let mut response = match result {
+        Ok(cookie) => ([(SET_COOKIE, cookie)], Redirect::to("/work")).into_response(),
+        Err(failure) => Redirect::to(match failure {
+            Failure::Invalid => "/work?error=login",
+            Failure::Denied => "/work?error=access",
+            Failure::Unavailable => "/work?error=unavailable",
+        })
+        .into_response(),
+    };
+    response
+        .headers_mut()
+        .append(SET_COOKIE, session::set(LOGIN, "", Duration::ZERO));
+    response
+}
+async fn session_info(State(app): State<Shared>, h: HeaderMap) -> Reply {
+    let sessions = app.sessions.lock().unwrap();
+    let s = sessions.current(&h).ok_or(StatusCode::UNAUTHORIZED)?;
+    Ok(Json(
+        json!({"name":s.member.principal,"csrf":s.csrf,"admin":false}),
+    ))
+}
+async fn logout(State(app): State<Shared>, h: HeaderMap) -> Result<Response, StatusCode> {
+    app.sessions.lock().unwrap().logout(&h)?;
+    Ok((
+        [(SET_COOKIE, session::set(SESSION, "", Duration::ZERO))],
+        StatusCode::NO_CONTENT,
+    )
+        .into_response())
+}
+async fn read_task(app: Shared, h: HeaderMap, path: &str) -> Reply {
+    let member = app.sessions.lock().unwrap().reader(&h)?;
+    // Only a member response includes the certificate-derived task_owner.
+    // Check it on every read, including after credential rotation.
+    let mut result = member.tasks.get(path).await?;
+    let owner = result.as_object_mut().and_then(|v| v.remove("task_owner"));
+    if owner.as_ref().and_then(Value::as_str) != Some(member.principal.as_str()) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if !app
+        .sessions
+        .lock()
+        .unwrap()
+        .current(&h)
+        .is_some_and(|s| Arc::ptr_eq(&s.member, &member))
+    {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(Json(result))
+}
+async fn list(State(app): State<Shared>, h: HeaderMap) -> Reply {
+    read_task(app, h, "/v1/tasks").await
+}
+fn check_id(id: &str) -> Result<(), StatusCode> {
+    if id.len() != 32
+        || !id
+            .bytes()
+            .all(|v| v.is_ascii_hexdigit() && !v.is_ascii_uppercase())
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(())
+}
+async fn older(State(app): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> Reply {
+    check_id(&id)?;
+    read_task(app, h, &format!("/v1/tasks/before/{id}")).await
+}
+async fn detail(State(app): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> Reply {
+    check_id(&id)?;
+    read_task(app, h, &format!("/v1/tasks/{id}")).await
+}
+fn router(app: Shared, dist: PathBuf) -> Router {
+    let shell = ServeFile::new(dist.join("work.html"));
+    Router::new()
+        .route_service("/", shell.clone())
+        .route_service("/work", shell)
+        .nest_service(
+            "/assets",
+            ServeDir::new(dist.join("assets")).append_index_html_on_directories(false),
+        )
+        .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
+        .route("/readyz", get(ready))
+        .route("/auth/login", get(login))
+        .route("/auth/callback", get(callback))
+        .route("/auth/logout", post(logout))
+        .route("/api/session", get(session_info))
+        .route("/api/tasks", get(list))
+        .route("/api/tasks/{id}", get(detail))
+        .route("/api/tasks/before/{id}", get(older))
+        .layer(middleware::from_fn_with_state(app.clone(), protect))
+        .with_state(app)
+}
+
+// Only immutable, regular build output may be served. A symlink within
+// ServeDir could otherwise make a separate secret mount reachable.
+fn assets_ok(path: &std::path::Path) -> std::io::Result<bool> {
+    if !path.symlink_metadata()?.is_dir() {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if !(kind.is_file() || kind.is_dir() && assets_ok(&entry.path())?) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
+    let path = PathBuf::from(env::var_os("CELLS_PORTAL_CONFIG").ok_or("Set CELLS_PORTAL_CONFIG")?);
+    if !path.is_absolute() {
+        return Err("Provide an absolute configuration path".into());
+    }
+    let config: Config =
+        serde_json::from_slice(&fs::read(&path)?).map_err(|_| "Invalid portal configuration")?;
+    let dist = config.dist.canonicalize()?;
+    if identity::https(&config.origin)?
+        .origin()
+        .ascii_serialization()
+        != config.origin
+        || !config.dist.is_absolute()
+        || !dist.join("work.html").symlink_metadata()?.is_file()
+        || !assets_ok(&dist.join("assets"))?
+        || path.canonicalize()?.starts_with(&dist)
+        || config.client_secret_file.canonicalize()?.starts_with(&dist)
+        || !config.client_secret_file.is_absolute()
+        || !(1..=32).contains(&config.members.len())
+    {
+        return Err("Invalid portal origin, distribution, secret path or member count".into());
+    }
+    let mut names = HashSet::new();
+    let mut dirs = HashSet::new();
+    let mut members = HashMap::new();
+    for mapping in config.members {
+        if mapping.sub.trim().is_empty()
+            || mapping.sub.len() > 255
+            || !mapping.dir.is_absolute()
+            || mapping
+                .dir
+                .join("key.der")
+                .canonicalize()?
+                .starts_with(&dist)
+            || !label(&mapping.principal)
+            || members.contains_key(&mapping.sub)
+            || !names.insert(mapping.principal.clone())
+            || !dirs.insert(mapping.dir.canonicalize()?)
+        {
+            return Err("Invalid or duplicate member mapping".into());
+        }
+        let member = Member {
+            principal: mapping.principal,
+            tasks: Box::new(Remote::load(mapping.dir)?),
+        };
+        member
+            .verify()
+            .await
+            .map_err(|_| "Unable to verify portal member")?;
+        members.insert(mapping.sub, Arc::new(member));
+    }
+    let secret = fs::read_to_string(config.client_secret_file)
+        .map_err(|_| "Unable to read OIDC client secret")?;
+    let network = identity::transport(config.issuer_ca_file.as_deref())?;
+    let origin = config.origin.clone();
+    let discover = move || {
+        let (origin, issuer, id, secret, net) = (
+            origin.clone(),
+            config.issuer.clone(),
+            config.client_id.clone(),
+            secret.trim().to_owned(),
+            network.clone(),
+        );
+        async move { Provider::discover(&issuer, &origin, id, secret, net).await }
+    };
+    let provider = discover().await?;
+    let portal = Arc::new(Portal {
+        origin: config.origin,
+        provider: RwLock::new((Arc::new(provider), Instant::now())),
+        ready: Default::default(),
+        members,
+        sessions: Mutex::default(),
+    });
+    let refresh = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            match discover().await {
+                Ok(next) => *portal.provider.write().unwrap() = (Arc::new(next), Instant::now()),
+                Err(_) => eprintln!("OIDC metadata refresh failed"),
+            }
+        }
+    };
+    let listener =
+        tokio::net::TcpListener::bind(config.listen.unwrap_or(([127, 0, 0, 1], 7850).into()))
+            .await?;
+    tokio::select! {
+        result = axum::serve(listener,router(portal.clone(),dist)).into_future() => result?,
+        () = refresh => unreachable!(),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

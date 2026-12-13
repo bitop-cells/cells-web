@@ -39,7 +39,7 @@ jobs:
       - name: Prepare isolated test dependencies
         run: |
           python3 -m venv .venv
-          .venv/bin/pip install playwright==1.60.0
+          .venv/bin/pip install playwright==1.60.0 cryptography==50.0.1
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
           .venv/bin/playwright install --with-deps chromium
       - run: ./check

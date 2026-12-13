@@ -1,10 +1,12 @@
 [package]
 name = "cells-web"
+default-run = "cells-web"
 version = "0.1.0"
 edition = "2024"
 publish = false
 
 [dependencies]
+openidconnect = "4.1"
 async-trait = "0.1"
 getrandom = "0.4"
 serde = { version = "1", features = ["derive"] }
@@ -21,5 +23,8 @@ tower-http = { version = "0.6", features = ["fs"] }
 unsafe_code = "forbid"
 
 [dev-dependencies]
+rsa = "0.9"
+rand = "0.8"
+chrono = "0.4"
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
