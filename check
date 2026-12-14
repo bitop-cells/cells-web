@@ -15,18 +15,23 @@ case "${1:-full}" in
     fi
     controller_features=pg
     mcp_features=sandbox,probe
-    if [[ $1 == terminal ]]; then
+    if [[ $1 == terminal || $1 == forward ]]; then
       if [[ -n ${CELLS_TEST_FIRECRACKER:-} ]]; then
         [[ -z ${CELLS_TEST_TERMINAL_GUEST:-} && "$CELLS_TEST_FIRECRACKER" = /* &&
            -x "$CELLS_TEST_FIRECRACKER/runner" ]] || exit 2
-      else
+      fi
+    else
+      unset CELLS_TEST_FIRECRACKER
+    fi
+    if [[ $1 == terminal ]]; then
+      if [[ -z ${CELLS_TEST_FIRECRACKER:-} ]]; then
         : "${CELLS_TEST_TERMINAL_GUEST:?Provide the disposable Linux tty-lab binary or set CELLS_TEST_FIRECRACKER}"
         [[ "$CELLS_TEST_TERMINAL_GUEST" = /* && -x "$CELLS_TEST_TERMINAL_GUEST" ]] || exit 2
       fi
       controller_features=terminal
       mcp_features=terminal,probe
     else
-      unset CELLS_TEST_TERMINAL_GUEST CELLS_TEST_FIRECRACKER
+      unset CELLS_TEST_TERMINAL_GUEST
     fi
     unset CELLS_TEST_FORWARD CELLS_TEST_RELAY
     unset CELLS_TEST_PLANNER CELLS_TEST_LARGE_PROJECT CELLS_TEST_PROJECT

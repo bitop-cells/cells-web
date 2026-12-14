@@ -1,38 +1,12 @@
 """Controlled test worker with a Linux PTY or a disposable Firecracker guest."""
-import json
 import os
 from pathlib import Path
 import secrets
-import select
 import subprocess
 import time
 
 from compute_fixture import ComputeWorker
-
-
-def _exact(pipe, size, deadline):
-    data = bytearray()
-    while len(data) < size:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0 or not select.select([pipe], [], [], remaining)[0]:
-            raise TimeoutError("terminal fixture reply timed out")
-        chunk = os.read(pipe.fileno(), size - len(data))
-        if not chunk:
-            raise EOFError("terminal guest exited")
-        data.extend(chunk)
-    return data
-
-
-def _exchange(proc, args, timeout=6):
-    deadline = time.monotonic() + timeout
-    if args:
-        packet = json.dumps(args, separators=(",", ":")).encode()
-        assert len(packet) <= 8192
-        proc.stdin.write(len(packet).to_bytes(4, "big") + packet)
-        proc.stdin.flush()
-    size = int.from_bytes(_exact(proc.stdout, 4, deadline), "big")
-    assert 0 < size <= 98304
-    return json.loads(_exact(proc.stdout, size, deadline))
+from firecracker.client import exchange, machine
 
 
 class TerminalWorker(ComputeWorker):
@@ -44,18 +18,11 @@ class TerminalWorker(ComputeWorker):
         self.tty_calls = []
         self.lose_next = False
         self.processes = {}
-        cleanup.callback(self.close)
         if firecracker:
-            from firecracker.prepare import verify
-            verify(self.binary)
-            self.host = subprocess.Popen(
-                [self.binary / "runner", self.binary / "boot/vmlinux", self.binary / "lab.cpio"],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, env={}, cwd="/",
-            )
-            if _exchange(self.host, []) != "ready":
-                raise RuntimeError("Firecracker test host did not start")
+            self.host = cleanup.enter_context(machine(self.binary))
         else:
             assert self.binary.is_file() and os.access(self.binary, os.X_OK)
+            cleanup.callback(self.close)
 
     def _guest(self, cid):
         if self.host:
@@ -96,20 +63,6 @@ class TerminalWorker(ComputeWorker):
             proc.stdout.close()
 
     def close(self):
-        if self.host:
-            proc = self.host
-            self.host = None
-            try:
-                if not self.processes and proc.poll() is None:
-                    if _exchange(proc, ["exit"]) != "finished" or proc.wait(timeout=6):
-                        raise RuntimeError("Firecracker test host did not stop")
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait(timeout=5)
-                proc.stdin.close()
-                proc.stdout.close()
-            return
         for cid in list(self.processes):
             self._stop(cid)
 
@@ -120,15 +73,15 @@ class TerminalWorker(ComputeWorker):
             assert (record["memory_mib"], record["disk_mib"], record["vcpu"]) == (512, 1024, 1)
             command = (["run", cid, record["name"], record["network"], str(record["expires_at"])]
                        if op == "run" else ["start", args[1]])
-            if _exchange(self.host, command, 35) != "booted":
+            if exchange(self.host, command, 35) != "booted":
                 raise RuntimeError("Firecracker guest did not boot")
             self.processes[cid] = self.host, None
         elif op in ("stop", "delete"):
             if cid in self.processes:
-                if _exchange(self.host, ["stop", args[1]], 8) != "halted":
+                if exchange(self.host, ["stop", args[1]], 8) != "halted":
                     raise RuntimeError("Firecracker guest did not halt")
                 self.processes.pop(cid)
-            if op == "delete" and _exchange(self.host, ["delete", args[1]]) != "removed":
+            if op == "delete" and exchange(self.host, ["delete", args[1]]) != "removed":
                 raise RuntimeError("Firecracker scratch disk survived deletion")
 
     def handle(self, op, args, cells):
@@ -148,7 +101,7 @@ class TerminalWorker(ComputeWorker):
                 or args[2] not in {"agent-open", "agent-read", "agent-input",
                                    "agent-resize", "agent-close"}):
             return None, "invalid terminal target"
-        result = _exchange(self._guest(cid), args)
+        result = exchange(self._guest(cid), args)
         if "error" in result:
             return None, "guest rejected terminal action"
         if self.lose_next:

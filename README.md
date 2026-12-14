@@ -176,6 +176,36 @@ read must prevent dispatch. PostgreSQL must record exactly four successful
 fetches, including the withheld response, and no assignments after deletion.
 Run this separately from `./check stack` because they use the same ports.
 
+#### Exercise a service inside Firecracker
+
+To check a real HTTP service, use the [Firecracker lab prerequisites](#verify-agent-terminals-in-firecracker).
+Also cache the pinned `CURL` image from `tests/firecracker/prepare.py`.
+Prepare a fresh lab with the extra test client, then run the forward check
+with the lab path set. Omitting the path selects the container fixture.
+
+```sh
+python3 -B tests/firecracker/prepare.py --with-forward \
+  --stage "$worker" --receipt "$receipt" --public "$public" \
+  --boot "$boot" --registry "$registry" --output "$lab"
+CELLS_TEST_FIRECRACKER="$lab" ./check forward
+```
+
+Only this mode attaches the microVM to a TAP inside the disposable Linux
+host. The operator terminal starts a fixed Perl service in Ubuntu. The
+host has no external network, default route or IP forwarding. The test
+uses curl with the worker's arguments and checks each request received
+by the application. It sends the four kinds of HTTP checks above, renders
+a reviewed document with the CLI's offline viewer, halts the guest between
+a fetch and delivery, and checks the original listener again after reboot.
+A new listener must still reach the new generation.
+
+The lab uses an ARM64 guest with a test configuration and simulated
+placement. It does not change production ARM64 admission, which requires
+networking off. The host already runs the client unprivileged on the
+private network, so this test omits systemd and namespace entry. The TAP
+lives until the outer host shuts down. Scratch disk removal is real.
+Service unit receipts come from the fixture.
+
 ### Exercise a reusable MCP sandbox
 
 After building the management integration dependencies, run the following

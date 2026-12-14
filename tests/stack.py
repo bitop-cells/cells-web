@@ -453,7 +453,11 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
                 accounts[name] = dict(kind="user", role="manager", quota=1)
                 (tmp / (name + "-journal")).mkdir(mode=0o700)
     firecracker = os.environ.get("CELLS_TEST_FIRECRACKER")
-    terminal_guest = os.environ.get("CELLS_TEST_TERMINAL_GUEST") or firecracker
+    with_forward = os.environ.get("CELLS_TEST_FORWARD") == "1"
+    terminal_guest = os.environ.get("CELLS_TEST_TERMINAL_GUEST")
+    assert not (terminal_guest and (with_forward or firecracker))
+    if firecracker and not with_forward:
+        terminal_guest = firecracker
     if terminal_guest:
         assert with_mcp and not with_compute and not durable
     if with_compute or terminal_guest:
@@ -916,9 +920,9 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         project_worker = RelayWorker("worker", path.parent)
         verify_relay(tmp, root, env, cleanup, stop, open_mcp, sql, project_worker, second_home)
 
-    if os.environ.get("CELLS_TEST_FORWARD") == "1":
+    if with_forward:
         from forward_fixture import ForwardWorker, verify_forward
 
         assert not with_relay, "run the single-worker forward and relay phases separately"
-        project_worker = ForwardWorker(docker, image, cleanup)
+        project_worker = ForwardWorker(docker, image, cleanup, lab=firecracker)
         verify_forward(tmp, root, env, sql, project_worker, stop)

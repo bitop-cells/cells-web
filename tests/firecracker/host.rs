@@ -1,4 +1,4 @@
-// Test-only supervisor on a networkless Linux KVM host. All state lives in
+// Test-only supervisor on an isolated Linux KVM host. All state lives in
 // that host's initramfs. No daemon or listener reaches the developer machine.
 use cells_core::compute::Launch;
 use cells_runtime::managed;
@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::{self, Read, Write},
+    os::unix::net::UnixStream,
     os::unix::process::CommandExt,
     path::Path,
     process::{Command, Stdio},
@@ -45,7 +46,47 @@ fn args(values: &[String]) -> Vec<&str> {
     values.iter().map(String::as_str).collect()
 }
 
-fn vm(dir: &Path, reference: &str) -> io::Result<()> {
+// Serial readiness alone cannot guarantee that the guest helper is
+// accepting vsock connections. Probe transport only, never retry a tty
+// request whose delivery is uncertain.
+fn listener_ready(dir: &Path) -> io::Result<()> {
+    let mut peer = UnixStream::connect(dir.join("vsock"))?;
+    let wait = Some(Duration::from_millis(300));
+    peer.set_write_timeout(wait)?;
+    peer.set_read_timeout(wait)?;
+    peer.write_all(b"CONNECT 8000\n")?;
+    let mut ack = [0; 3];
+    peer.read_exact(&mut ack)?;
+    require(&ack == b"OK ", "guest listener unavailable")
+}
+
+// The host is already isolated and unprivileged. Use the worker curl
+// arguments directly, without the production systemd namespace launcher.
+// The method, destination, port and path never come from a client.
+fn fetch() -> io::Result<String> {
+    let out = Command::new("/usr/bin/curl")
+        .env_clear()
+        .args([
+            "-q",
+            "--noproxy",
+            "*",
+            "--max-time",
+            "4",
+            "--max-filesize",
+            "65536",
+            "-fsS",
+            "http://192.0.2.2:3001/",
+        ])
+        .stdin(Stdio::null())
+        .output()?;
+    require(
+        out.status.success() && out.stdout.len() <= 65536,
+        "guest HTTP request failed",
+    )?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn vm(dir: &Path, reference: &str, private: bool, expiry: u64) -> io::Result<()> {
     let log = dir.join("serial.out");
     let mut child = Command::new(Path::new(ASSETS).join("firecracker"))
         .current_dir(dir)
@@ -74,15 +115,38 @@ fn vm(dir: &Path, reference: &str) -> io::Result<()> {
             )?;
             thread::sleep(Duration::from_millis(25));
         }
+        let wait = Instant::now();
+        while listener_ready(dir).is_err() {
+            require(
+                wait.elapsed() < Duration::from_secs(3) && child.try_wait()?.is_none(),
+                "guest listener startup",
+            )?;
+            thread::sleep(Duration::from_millis(25));
+        }
         send(json!("booted"))?;
         loop {
             let message = receive()?;
             let command = args(&message);
             match command.as_slice() {
                 ["stop", target] if *target == reference => break,
+                ["fetch", target, "3001"] if private && *target == reference => {
+                    require(
+                        child.try_wait()?.is_none() && now()? < expiry,
+                        "stale service",
+                    )?;
+                    let body = fetch()?;
+                    require(
+                        child.try_wait()?.is_none() && now()? < expiry,
+                        "stale reply",
+                    )?;
+                    send(json!({"body":body}))?;
+                }
                 ["tty", target, ..] if *target == reference => {
-                    let reply = managed::dispatch(Path::new(STORE), &command)
-                        .unwrap_or_else(|_| json!({"error":"terminal refused"}));
+                    let reply =
+                        managed::dispatch(Path::new(STORE), &command).unwrap_or_else(|err| {
+                            eprintln!("Guest operation refused ({:?})", err.kind());
+                            json!({"error":"terminal refused"})
+                        });
                     send(reply)?;
                 }
                 _ => return Err(io::Error::other("invalid guest command")),
@@ -111,12 +175,23 @@ fn vm(dir: &Path, reference: &str) -> io::Result<()> {
     result
 }
 
-fn run(id: &str, name: &str, network: &str, expiry: &str) -> io::Result<()> {
+fn now() -> io::Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_secs())
+}
+
+fn run(id: &str, name: &str, network: &str, expiry: &str, private: bool) -> io::Result<()> {
     require(
         id.len() == 34
             && id.starts_with("c-")
             && id[2..].bytes().all(|b| b.is_ascii_hexdigit())
-            && matches!(network, "none" | "project"),
+            && if private {
+                network == "private"
+            } else {
+                matches!(network, "none" | "project")
+            },
         "unexpected cell",
     )?;
     let spec = Launch::parse(
@@ -147,10 +222,7 @@ fn run(id: &str, name: &str, network: &str, expiry: &str) -> io::Result<()> {
         "disposable scratch",
     )?;
     for generation in 1..=2 {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(io::Error::other)?
-            .as_secs();
+        let now = now()?;
         require(
             expires_at > now + 5 && expires_at <= now + u64::from(spec.lease_seconds) + 5,
             "unexpected lease",
@@ -158,10 +230,20 @@ fn run(id: &str, name: &str, network: &str, expiry: &str) -> io::Result<()> {
         let row = json!({"id":id,"spec":spec,"generation":generation,"expires_at":expires_at});
         fs::write(dir.join("record.json"), serde_json::to_vec(&row)?)?;
         let config = managed::fixture_config(Path::new(STORE), id)?;
-        require(config.get("network-interfaces").is_none(), "NIC requested")?;
+        let net = config.get("network-interfaces");
+        if private {
+            require(
+                net == Some(
+                    &json!([{"iface_id":"eth0","guest_mac":"02:fc:00:00:00:02","host_dev_name":"celltap"}]),
+                ),
+                "wrong private attachment",
+            )?;
+        } else {
+            require(net.is_none(), "NIC requested")?;
+        }
         fs::write(dir.join("config.json"), serde_json::to_vec(&config)?)?;
         let reference = format!("{id}@{generation}");
-        vm(&dir, &reference)?;
+        vm(&dir, &reference, private, expires_at)?;
         // Firecracker leaves its Unix socket on disk after a clean exit.
         fs::remove_file(dir.join("vsock"))?;
         match args(&receive()?).as_slice() {
@@ -180,11 +262,16 @@ fn run(id: &str, name: &str, network: &str, expiry: &str) -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
+    let private = fs::read_to_string("/proc/cmdline")?
+        .split_whitespace()
+        .any(|s| s == "cells.forward=1");
     require(
         fs::read_to_string("/proc/cmdline")?
             .split_whitespace()
             .any(|s| s == "cells.fixture=1")
-            && fs::read_dir("/sys/class/net")?.count() == 1
+            && fs::read_dir("/sys/class/net")?.count() == 1 + usize::from(private)
+            && Path::new("/sys/class/net/celltap").try_exists()? == private
+            && fs::read_to_string("/proc/sys/net/ipv4/ip_forward")?.trim() == "0"
             && Path::new("/sys/class/net/lo").exists()
             && !Path::new("/dev/vda").try_exists()?,
         "expected isolated lab",
@@ -196,7 +283,7 @@ fn main() -> io::Result<()> {
     send(json!("ready"))?;
     loop {
         match args(&receive()?).as_slice() {
-            ["run", id, name, network, expiry] => run(id, name, network, expiry)?,
+            ["run", id, name, network, expiry] => run(id, name, network, expiry, private)?,
             ["exit"] => return send(json!("finished")),
             _ => return Err(io::Error::other("unexpected test command")),
         }

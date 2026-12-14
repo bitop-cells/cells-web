@@ -1,23 +1,21 @@
 """Check an unattended PTY deadline in a private Firecracker VM, without the stack."""
 import base64
-from contextlib import ExitStack
 import secrets
 import sys
 import time
 
-from terminal_worker import TerminalWorker, _exchange
+from firecracker.client import exchange, machine
 
 
 def check(lab):
     cid = "c-" + secrets.token_hex(16)
     target = cid + "@1"
     key = secrets.token_hex(16)
-    with ExitStack() as cleanup:
-        host = TerminalWorker(None, None, cleanup, lab, firecracker=True).host
-        assert _exchange(host, ["run", cid, "idle", "none", str(int(time.time()) + 300)], 35) == "booted"
+    with machine(lab) as host:
+        assert exchange(host, ["run", cid, "idle", "none", str(int(time.time()) + 300)], 35) == "booted"
 
         def request(*args):
-            return _exchange(host, ["tty", target, *args])
+            return exchange(host, ["tty", target, *args])
 
         assert request("agent-open", key, "24", "80") == {"id": cid, "sequence": 0}
         # The waiting group ignores terminal hangup. It would write the file
@@ -61,8 +59,8 @@ def check(lab):
             assert not reply["done"]
             output.extend(base64.b64decode(reply["data"], validate=True))
         assert request("close", other) == {"id": cid, "done": True}
-        assert _exchange(host, ["stop", target]) == "halted"
-        assert _exchange(host, ["delete", target]) == "removed"
+        assert exchange(host, ["stop", target]) == "halted"
+        assert exchange(host, ["delete", target]) == "removed"
     print("PASS: idle agent cleanup, operator reuse and resize, clean guest halt and disk removal.")
 
 

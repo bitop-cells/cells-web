@@ -3,19 +3,24 @@ import argparse
 import gzip
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import platform
 import plistlib
+import re
 import shutil
 import stat
 import subprocess
+import tarfile
 import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 RUST = "rust@sha256:4cd829461bd5c4d511c32e269da9cb8929223b666519d8004e35fc8d1d771ab7"
+# Debian trixie-curl, pinned to the linux/arm64 manifest.
+CURL = "docker.io/library/buildpack-deps@sha256:4c90bdf326e8230cfe469129d1ff3bfabefb2200ddfc6ab17358b8a06921ffe0"
 ASSETS = "opt/bitop-cells/arm64"
 
 
@@ -132,7 +137,37 @@ gzip -1c /tmp/work.ext4 > /output/empty.gz
 """
 
 
-def build(tmp, registry, ubuntu):
+def curl_assets(docker, env):
+    """Stage only curl and its shared objects for the optional private VM test."""
+    # The lab replaces the worker's namespace entry but must preserve curl flags.
+    worker = (ROOT / "cells-runtime/src/pilot/managed.rs").read_text()
+    args = worker.split('"/usr/bin/curl",', 1)[1].split("])", 1)[0]
+    flags = re.findall(r'"([^"]+)"', args.replace("{port}", "3001"))
+    host = (HERE / "host.rs").read_text().split('Command::new("/usr/bin/curl")', 1)[1]
+    if not flags or flags != re.findall(r'"([^"]+)"', host.split("])", 1)[0]):
+        raise ValueError("the test must match the managed worker curl arguments")
+    script = r"""
+        set -eu
+        libs=$(ldd /usr/bin/curl | awk '{for(i=1;i<=NF;i++) if ($i ~ /^\//) print substr($i,2)}')
+        cd /
+        tar -chf - usr/bin/curl $libs
+    """
+    blob = run(*docker, "run", "--rm", "--platform=linux/arm64", "--pull=never",
+               "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+               "--user=65534:65534", "--pids-limit=32", CURL, "sh", "-ec", script, env=env, timeout=30)
+    files = {}
+    with tarfile.open(fileobj=io.BytesIO(blob), mode="r:") as package:
+        for item in package:
+            if (not item.isfile() or not 0 < item.size <= 16 << 20 or item.name in files
+                    or not re.fullmatch(r"usr/bin/curl|lib/(?:aarch64-linux-gnu/)?[a-zA-Z0-9_.+-]+\.so[.0-9]*", item.name)):
+                raise ValueError("unexpected curl dependency")
+            files[item.name] = (True, package.extractfile(item).read())
+    if "usr/bin/curl" not in files or "lib/ld-linux-aarch64.so.1" not in files:
+        raise ValueError("curl executable or loader unavailable")
+    return files
+
+
+def build(tmp, registry, ubuntu, forward):
     source, output = tmp / "source", tmp / "output"
     for repo in ("cells-core", "cells-runtime"):
         shutil.copytree(ROOT / repo / "src", source / repo / "src")
@@ -153,13 +188,14 @@ def build(tmp, registry, ubuntu):
                    "--format", "{{.Endpoints.docker.Host}}", env=env)
     if not endpoint.startswith(b"unix:///"):
         raise ValueError("local Docker Desktop socket required")
+    http = curl_assets(docker, env) if forward else {}
     run(*docker, "run", "--rm", "--platform=linux/arm64", "--pull=never",
         "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
         "--pids-limit=128", "--tmpfs=/tmp:rw,nosuid,nodev,exec,mode=1777,size=1536m",
         "--user", f"{os.getuid()}:{os.getgid()}", "-v", f"{source}:/build:ro",
         "-v", f"{tmp}/ubuntu.gz:/ubuntu.gz:ro", "-v", f"{output}:/output",
         "-w", "/build/cells-runtime", RUST, "sh", "-ec", BUILD, env=env, timeout=600)
-    return output
+    return output, http
 
 
 def prepare(args):
@@ -173,7 +209,7 @@ def prepare(args):
     (out / "boot/vmlinux").write_bytes(inputs["vmlinux"])
     with tempfile.TemporaryDirectory(dir=out) as temp:
         tmp = Path(temp)
-        binary = build(tmp, args.registry, inputs["ubuntu.gz"])
+        binary, http = build(tmp, args.registry, inputs["ubuntu.gz"], args.with_forward)
         guest = {}
         for name in ("bin/busybox", "bin/vsock.ko", "bin/vmw_vsock_virtio_transport_common.ko",
                      "bin/vmw_vsock_virtio_transport.ko", "etc/ssl/certs/ca-certificates.crt"):
@@ -185,6 +221,7 @@ def prepare(args):
         guest["bin/cells-guest"] = (True, (binary / "cells-guest").read_bytes())
         initrd = gzip.compress(archive(guest), mtime=0)
         host = {
+            **http,
             "bin/busybox": guest["bin/busybox"],
             "init": (True, (HERE / "init").read_bytes()),
             "assets/host": (True, (binary / "host").read_bytes()),
@@ -209,6 +246,7 @@ def prepare(args):
 if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--with-forward", action="store_true", help="include pinned ARM64 curl in the test host")
     for option in ("stage", "receipt", "public", "boot", "registry", "output"):
         parser.add_argument("--" + option, type=Path, required=True)
     prepare(parser.parse_args())

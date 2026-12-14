@@ -17,6 +17,21 @@ host() {
     epoch=$(sed -n 's/.*fixture_clock=\([0-9]*\).*/\1/p' /proc/cmdline)
     test -n "$epoch"
     date -u -s "@$epoch" >/dev/null
+    # The outer host has no external adapter. Only the forwarding test
+    # creates a private TAP between this RAM disk and the inner VM.
+    if grep -Fqw cells.forward=1 /proc/cmdline; then
+        test -x /usr/bin/curl || { echo 'Rebuild with --with-forward'; exit 1; }
+        /usr/bin/curl -q --version >/dev/null
+        test -c /dev/net/tun
+        test "$(cat /proc/sys/net/ipv4/ip_forward)" = 0
+        chown 65534:65534 /dev/net/tun
+        chmod 600 /dev/net/tun
+        tunctl -t celltap
+        ip address add 192.0.2.1/30 dev celltap
+        ip link set dev celltap up
+        # BusyBox ignores the "default" selector on some builds.
+        awk 'NR>1 && ($1 != "celltap" || $2 == "00000000") {exit 1}' /proc/net/route
+    fi
     chown 65534:65534 /work /dev/kvm
     exec 4<>/dev/hvc1
     stty raw -echo <&4

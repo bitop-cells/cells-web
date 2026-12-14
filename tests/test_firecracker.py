@@ -1,6 +1,8 @@
 """Offline validation of Firecracker lab provenance and initramfs safety."""
+import io
 import json
 from pathlib import Path
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -79,6 +81,43 @@ class Firecracker(unittest.TestCase):
                 prepare.archive({name: init})
         with self.assertRaises(ValueError):
             prepare.archive({"conflict": init, "conflict/nested": init})
+
+    def test_curl_is_pinned_to_worker_flags_and_only_regular_dependencies(self):
+        worker = self.root / "cells-runtime/src/pilot/managed.rs"
+        worker.parent.mkdir()
+        worker.write_text('"/usr/bin/curl", "-q", &format!("http://192.0.2.2:{port}/"), ])')
+        host = self.root / "cells-web/tests/firecracker/host.rs"
+        host.write_text('Command::new("/usr/bin/curl").args(["-q", "http://192.0.2.2:3001/"])')
+        required = ("usr/bin/curl", "lib/ld-linux-aarch64.so.1", "lib/aarch64-linux-gnu/libc.so.6")
+
+        def bundle(names, link=False):
+            output = io.BytesIO()
+            with tarfile.open(fileobj=output, mode="w") as tar:
+                for name in names:
+                    entry = tarfile.TarInfo(name)
+                    if link and name == names[-1]:
+                        entry.type = tarfile.SYMTYPE
+                        entry.linkname = "other"
+                    else:
+                        entry.size = 1
+                    tar.addfile(entry, io.BytesIO(b"x"))
+            return output.getvalue()
+
+        with patch.object(prepare, "run") as run:
+            run.return_value = bundle(required)
+            self.assertEqual(set(prepare.curl_assets(["docker"], {})), set(required))
+            self.assertIn("--network=none", run.call_args.args)
+            self.assertIn("--pull=never", run.call_args.args)
+            for data in (bundle(required[:1]), bundle(required, link=True),
+                         bundle((*required, "init")), bundle((*required, required[0]))):
+                run.return_value = data
+                with self.assertRaises(ValueError):
+                    prepare.curl_assets(["docker"], {})
+            run.reset_mock()
+            host.write_text('Command::new("/usr/bin/curl").args(["-L", "http://192.0.2.2:3001/"])')
+            with self.assertRaisesRegex(ValueError, "arguments"):
+                prepare.curl_assets(["docker"], {})
+            run.assert_not_called()
 
 
 if __name__ == "__main__":
