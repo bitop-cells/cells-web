@@ -248,6 +248,7 @@ def verify_tasks(tmp, root, env, plan, api, open_mcp, sql, cleanup, stop, simula
     live = call("cell_task_status", {"task_id": task})
     assert live["state"] == "running" and live["step"] == "prepare.sh", live["state"]
     assert live["live_log"].strip() == "started"
+    assert "service" not in live and "service" not in observed
     assert all("live_log" not in item for item in call("list_cell_tasks")["tasks"])
     assert all("live_log" not in event for event in live["events"])
     close()
@@ -394,20 +395,27 @@ def verify_service(tmp, root, env, api, open_mcp, sql, stop, other, simulation, 
             return
         return r["result"]["structuredContent"]
 
-    def check_inventory(access=None):
+    def check_inventory(query, access=None):
         snapshot = inventory()
         assert set(snapshot) == {"observed_at", "services"}
         assert abs(time.time() - snapshot["observed_at"]) < 10
+        detail = call("cell_task_status", query)
+        metadata = call("cell_task_status", dict(query, metadata_only=True))
+        assert "live_log" not in metadata and metadata["report"] is None
+        listed = call("list_cell_tasks", {})["tasks"]
+        assert any(t["task_id"] == query["task_id"] for t in listed)
+        assert all("service" not in t for t in listed)
         if access is None:
             assert snapshot["services"] == []
+            assert "service" not in detail and "service" not in metadata
             return
         cid, expiry = sql(
             "SELECT cell_id, floor(extract(epoch FROM started_at))::bigint + 300 "
             "FROM operations WHERE verb='run' AND actor='builder-four' ORDER BY seq DESC LIMIT 1"
         ).split("|")
-        assert snapshot["services"] == [
-            dict(cell_id=cid, host="worker", port=8080, access=access, expires_at=int(expiry))
-        ]
+        hint = dict(port=8080, access=access, expires_at=int(expiry))
+        assert snapshot["services"] == [dict(hint, cell_id=cid, host="worker")]
+        assert detail["service"] == metadata["service"] == hint
 
     worker = None
     simulation.expect_service = True
@@ -420,7 +428,8 @@ def verify_service(tmp, root, env, api, open_mcp, sql, stop, other, simulation, 
         query = {"task_id": task}
         fetch = "fetch_task_service"
         call(fetch, {"task_id": other}, True)
-        call(
+        call("cell_task_status", {"task_id": other}, True)
+        queued = call(
             "submit_cell_task",
             dict(
                 query,
@@ -429,7 +438,8 @@ def verify_service(tmp, root, env, api, open_mcp, sql, stop, other, simulation, 
             ),
         )
         call(fetch, query, True)
-        check_inventory()
+        assert "service" not in queued
+        check_inventory(query)
         config = dict(
             env,
             CELLS_API_ADDRESS=api,
@@ -458,17 +468,18 @@ def verify_service(tmp, root, env, api, open_mcp, sql, stop, other, simulation, 
 
         def cancel(query):
             result = call("cancel_cell_task", dict(query, allow_running=True))
-            assert result["cancel_requested"]
-            check_inventory()
+            assert result["cancel_requested"] and "service" not in result
+            check_inventory(query)
             call(fetch, query, True)
             state = call("cell_task_status", dict(query, wait_seconds=15))
+            assert "service" not in state
             assert state["state"] == "cancelled" and state["cleanup"] == "verified", (
                 state
             )
             call(fetch, query, True)
 
         ready(query)
-        check_inventory("unused")
+        check_inventory(query, "unused")
         assert simulation.fetches == 0
         call(fetch, dict(query, port=8081), True)
         response = call(fetch, query)
@@ -478,7 +489,7 @@ def verify_service(tmp, root, env, api, open_mcp, sql, stop, other, simulation, 
             port=8080,
             untrusted_text="fixture service",
         )
-        check_inventory("consumed")
+        check_inventory(query, "consumed")
         call(fetch, query, True)
         cancel(query)
 
@@ -493,9 +504,9 @@ def verify_service(tmp, root, env, api, open_mcp, sql, stop, other, simulation, 
             ),
         )
         ready(second)
-        check_inventory("unused")
+        check_inventory(second, "unused")
         cancel(second)
-        check_inventory()
+        check_inventory(second)
         assert simulation.fetches == 1
         assert (
             sql("SELECT actor,state FROM operations WHERE verb='task-service'")
@@ -508,6 +519,7 @@ def verify_service(tmp, root, env, api, open_mcp, sql, stop, other, simulation, 
         assert sql("SELECT count(*) FROM ownership WHERE released_at IS NULL") == "0"
         worker.terminate()
         assert worker.wait(timeout=6) == 0
+        print("PASS: scoped task status discovers the same service window and withdraws it on cancel.")
         print("PASS: manager inventory tracks unused, consumed and revoked access without a guest probe.")
         print(
             "PASS: private task, one audited container HTTP GET, denied override, sibling, replay and unused access after cancellation, both deletions verified."
