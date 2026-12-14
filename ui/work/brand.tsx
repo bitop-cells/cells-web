@@ -196,7 +196,7 @@ export function Login({ message }: { message: string | null }) {
             </p>
           )}
           <a className="primary" href="/auth/login" onClick={rememberLink}>
-            Sign in with Authentik <ArrowRight size={19} />
+            Sign in <ArrowRight size={19} />
           </a>
         </div>
         <Layers />

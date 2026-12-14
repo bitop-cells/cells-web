@@ -198,7 +198,7 @@ with sync_playwright() as pw:
                     full_page=True,
                 )
 
-    login = page.get_by_role("link", name="Sign in with Authentik")
+    login = page.get_by_role("link", name="Sign in", exact=True)
     page.goto(ORIGIN + "/")
     expect(login).to_have_attribute("href", "/auth/login")
     assert "/api/tasks" not in requests

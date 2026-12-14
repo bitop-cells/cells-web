@@ -150,19 +150,19 @@ def verify_portal(tmp, root, env, api, task_id, other, cleanup, stop, port, sql)
 
         def do_GET(self):
             path = urlsplit(self.path)
-            if path.path == "/application/o/cells/.well-known/openid-configuration":
+            if path.path == "/tenants/engineering/.well-known/openid-configuration":
                 self.emit(
                     dict(
                         issuer=issuer,
-                        authorization_endpoint=issuer + "authorize",
-                        token_endpoint=issuer + "token",
-                        jwks_uri=issuer + "keys",
+                        authorization_endpoint=provider_origin + "/oauth/authorize",
+                        token_endpoint=provider_origin + "/oauth/token",
+                        jwks_uri=provider_origin + "/signing/keys",
                         response_types_supported=["code"],
                         subject_types_supported=["public"],
                         id_token_signing_alg_values_supported=["RS256"],
                     )
                 )
-            elif path.path.endswith("/keys"):
+            elif path.path == "/signing/keys":
                 self.emit(
                     dict(
                         keys=[
@@ -177,8 +177,10 @@ def verify_portal(tmp, root, env, api, task_id, other, cleanup, stop, port, sql)
                         ]
                     )
                 )
-            elif path.path.endswith("/authorize"):
+            elif path.path == "/oauth/authorize":
                 q = parse_qs(path.query)
+                assert set(q["scope"][0].split()) == {"openid", "profile"}
+                assert q["response_type"] == ["code"] and q["client_id"] == ["portal"]
                 assert q["redirect_uri"] == [origin + "/auth/callback"] and q[
                     "code_challenge_method"
                 ] == ["S256"]
@@ -196,7 +198,7 @@ def verify_portal(tmp, root, env, api, task_id, other, cleanup, stop, port, sql)
                 self.send_error(404)
 
         def do_POST(self):
-            assert self.path.endswith("/token")
+            assert self.path == "/oauth/token"
             expected = (
                 "Basic " + base64.b64encode(("portal:" + secret).encode()).decode()
             )
@@ -251,7 +253,8 @@ def verify_portal(tmp, root, env, api, task_id, other, cleanup, stop, port, sql)
 
         do_POST = do_GET
 
-    issuer = f"https://localhost:{start(Provider)}/application/o/cells/"
+    provider_origin = f"https://localhost:{start(Provider)}"
+    issuer = provider_origin + "/tenants/engineering"
     origin = f"https://127.0.0.1:{start(Ingress)}"
     (tmp / "oidc-secret").write_text(secret)
     dist = Path(os.environ["CELLS_TEST_DIST"]).resolve()
@@ -308,7 +311,7 @@ def verify_portal(tmp, root, env, api, task_id, other, cleanup, stop, port, sql)
             page = browser.new_page()
             page.set_default_timeout(7500)
             page.goto(origin + "/work")
-            login = page.get_by_role("link", name="Sign in with Authentik")
+            login = page.get_by_role("link", name="Sign in", exact=True)
             expect(login).to_be_visible()
             assert (
                 page.evaluate("async()=> (await fetch('/api/session')).status") == 401

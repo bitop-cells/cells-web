@@ -282,7 +282,7 @@ private test ingress. It checks wrong-group refusal, the saved report,
 direct cross-owner denial and sign-out. It also tests the workspace
 switcher, actor-specific journals, operator Cell creation and deletion,
 rejected operator drain, and admin drain and resume. The guest is simulated. This
-does not provision or verify real Authentik, routing or a microVM.
+does not provision or verify a live OIDC provider, routing or a microVM.
 
 To add a real planner workload to that isolated run, first follow the
 [signed planner verification](https://github.com/bitop-cells/cells-mcp#offline-planner)

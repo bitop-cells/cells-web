@@ -49,7 +49,7 @@ Task detail still requires a separate authorized request.
 
 ## Identity contract
 
-Register one confidential Authentik application for the portal. The pilot
+Register the portal as a confidential client with your OpenID Connect (OIDC) provider. The pilot
 origin is `https://platform.cells.bitop.dev` and the exact callback is
 `https://platform.cells.bitop.dev/auth/callback`. Use strict redirect matching. Leave
 the route disabled until the application, identity mappings, private path
@@ -79,6 +79,11 @@ and release have passed review.
   authorized rollout. Never reassign a member principal to a different
   account. The principal owns historical reports even after a login change.
 
+The portal trusts one configured issuer. When moving to another issuer,
+review every subject mapping and restart the portal before reopening access.
+A subject identifier from a different issuer can belong to a different person.
+Keep all controller identities and fleet permissions separate from browser sign-in.
+
 ## Configuration
 
 The following example describes the server contract. It contains illustrative
@@ -89,7 +94,7 @@ Never place credential contents in Git, arguments or environment variables.
 ```json
 {
   "origin": "https://platform.cells.bitop.dev",
-  "issuer": "https://login.bitop.dev/application/o/cells/",
+  "issuer": "https://id.example.org/tenants/engineering",
   "client_id": "example-client-id",
   "client_secret_file": "/run/secrets/portal/client-secret",
   "dist": "/srv/cells/dist",
@@ -203,7 +208,7 @@ grants before reverting any component.
 
 Before enabling remote ingress, verify an isolated role matrix, a
 dedicated writable journal, a signed portal image and role-specific
-Authentik mappings. Keep the local listeners private. Allow only the
+OIDC group mappings. Keep the local listeners private. Allow only the
 exact admin routes through a reviewed HTTPS gateway. Remove the mapping
 and restart to revoke active access, then revoke the associated credential.
 
@@ -261,8 +266,8 @@ target/release/cells-portal
   The UI sends `X-Cells-CSRF` on reads to detect an account change in a
   different tab. Sign-out uses `POST /auth/logout` with a same-origin
   Origin header and the matching CSRF token. It revokes the portal session.
-  A separate Authentik SSO session may still allow automatic sign-in.
-- Authentik groups are checked at sign-in. Changes take effect at the next
+  A separate session at your identity provider may still allow automatic sign-in.
+- Signed group claims are checked at sign-in. Changes take effect at the next
   login. For urgent revocation, remove the mapping and restart the portal,
   or revoke the dedicated controller identity. Keep the existing private
   controller, worker links, object store and databases off public routes.

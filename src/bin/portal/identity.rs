@@ -1,4 +1,4 @@
-//! Authentik Authorization Code + S256. Accept group membership only from
+//! OpenID Connect authorization code flow with S256 PKCE. Accept group membership only from
 //! the verified ID token, never from the ingress or the browser.
 use openidconnect::{
     AccessTokenHash, AdditionalClaims, AuthorizationCode, Client, ClientId, ClientSecret,

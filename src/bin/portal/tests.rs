@@ -14,7 +14,7 @@ use rsa::pkcs1::EncodeRsaPrivateKey;
 use std::{io, sync::OnceLock};
 use tower::ServiceExt;
 
-const ISSUER: &str = "https://auth.example.test/application/o/cells/";
+const ISSUER: &str = "https://auth.example.test/";
 const ORIGIN: &str = "https://cells.example.test";
 const HOST: &str = "cells.example.test";
 const CLIENT: &str = "test-client";
@@ -107,7 +107,7 @@ impl Issuer {
 impl identity::Network for Issuer {
     async fn request(&self, r: HttpRequest) -> io::Result<HttpResponse> {
         let body = match r.uri().path() {
-            "/application/o/cells/.well-known/openid-configuration" => json!({
+            "/.well-known/openid-configuration" => json!({
                 "issuer":ISSUER,
                 "authorization_endpoint":"https://auth.example.test/authorize",
                 "token_endpoint":"https://auth.example.test/token",
