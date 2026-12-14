@@ -199,13 +199,46 @@ link and SQL are real. VM lifecycle and disk receipts are simulated.
 The fixture can run alongside the task and portal tests below using the
 sandbox build, which includes the workspace feature.
 
+### Verify agent terminals in isolation
+
+Use a native Linux builder matching Docker's architecture, the cached
+Cargo dependencies and the same local PostgreSQL image and hybrid curl
+as the combined test. The image must have `setsid`, `sh` and `stty`.
+Stage only the test tree. Never install `tty-lab` on a worker.
+
+```sh
+lab=$(mktemp -d)
+python3 -B tests/prepare_terminal.py "$lab/source"
+triple=$(rustc -vV | sed -n 's/^host: //p')
+(cd "$lab/source/cells-runtime" && CARGO_TARGET_DIR="$lab/target" \
+  RUSTFLAGS="-C target-feature=+crt-static" cargo build --frozen \
+  --target "$triple" --bin tty-lab)
+chmod 755 "$lab/target/$triple/debug/tty-lab"
+CELLS_TEST_TERMINAL_GUEST="$lab/target/$triple/debug/tty-lab" ./check terminal
+```
+
+On a Mac, run the build step inside a Linux build container and pass
+the absolute path of the resulting Linux executable to `./check terminal`
+on the Mac. Remove the disposable build tree after the test. Run only
+one stack at a time.
+
+The test uses a real MCP launcher, controller, PostgreSQL, encrypted
+link, managed terminal dispatch and guest shell. A private Unix listener
+answers the Firecracker handshake. A network-disabled, unprivileged
+container provides a temporary store and PTY. VM lifecycle and network
+approval are simulated. The test loses replies, reconnects, resizes the
+window, interrupts a running job and verifies output byte for byte.
+It also withdraws approval in its disposable roster and checks that the
+runner can still stop and delete the Cell. The normal stack continues
+to test the 24-tool pilot build.
+
 ### Verify the combined compute stack
 
 For one repeatable run, set `CELLS_TEST_PG_IMAGE` as above and
 `CELLS_TEST_HYBRID_CURL` to the absolute path to a curl with TLS 1.3 and
 X25519MLKEM768 support. With Cargo dependencies cached, run
 `./check stack`. The command builds the controller, link, web binaries
-and all-feature MCP under `target/stack`, then runs Chromium with a
+and MCP with `sandbox,probe` under `target/stack`, then runs Chromium with a
 temporary frontend export. Existing debug clients and `dist` stay intact.
 The first build takes longer. Subsequent runs reuse the isolated target.
 

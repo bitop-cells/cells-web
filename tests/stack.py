@@ -452,7 +452,10 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
                 provision(name)
                 accounts[name] = dict(kind="user", role="manager", quota=1)
                 (tmp / (name + "-journal")).mkdir(mode=0o700)
-    if with_compute:
+    terminal_guest = os.environ.get("CELLS_TEST_TERMINAL_GUEST")
+    if terminal_guest:
+        assert with_mcp and not with_compute and not durable
+    if with_compute or terminal_guest:
         from compute_fixture import prepare_compute
 
         compute_task_worker = prepare_compute(
@@ -461,6 +464,9 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         if durable:
             for person in ("one", "two"):
                 accounts["compute-" + person]["compute_owner"] = "member-" + person
+        if terminal_guest:
+            for person in ("one", "two"):
+                accounts["compute-" + person]["compute_owner"] = "compute-owner"
     with_relay = os.environ.get("CELLS_TEST_RELAY") == "1"
     portal = None  # Set by the portal phase for the later compute phase.
     if with_relay:
@@ -825,6 +831,22 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         project_worker = SandboxWorker(docker, image, cleanup)
         verify_sandbox(tmp, open_mcp, sql, project_worker)
 
+    if with_compute or terminal_guest:
+        def restart_controller(change):
+            global controller
+            stop(controller)
+            roster = json.loads((ctrl / "accounts.json").read_text())
+            change(roster)
+            (ctrl / "accounts.json").write_text(json.dumps(roster))
+            controller = launch_controller()
+
+    if terminal_guest:
+        from terminal_worker import TerminalWorker
+        from terminal_fixture import verify_terminal
+        project_worker = TerminalWorker(docker, image, cleanup, terminal_guest)
+        verify_terminal(tmp, open_mcp, sql, project_worker, api,
+                        os.environ["CELLS_TEST_HYBRID_CURL"], restart_controller)
+        assert not project_worker.processes
     if with_compute:
         from compute_fixture import (
             ComputeWorker,
@@ -863,14 +885,6 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
 
         project_worker = SyncWorker(docker, image, cleanup)
         verify_sync(tmp, root, env, api, open_mcp, sql, project_worker)
-
-        def restart_controller(change):
-            global controller
-            stop(controller)
-            roster = json.loads((ctrl / "accounts.json").read_text())
-            change(roster)
-            (ctrl / "accounts.json").write_text(json.dumps(roster))
-            controller = launch_controller()
 
         if portal:
             from workspace_streams import verify_streams
