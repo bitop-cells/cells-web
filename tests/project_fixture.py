@@ -14,6 +14,8 @@ class Worker:
     def __init__(self, docker, image, cleanup, *, planner=False):
         self.planner = planner
         self.expect_service = False
+        self.expected_ttl = 300
+        self.launches = []
         self.fetches = 0
         self.docker = docker
         self.image = image
@@ -22,13 +24,16 @@ class Worker:
         self.incomplete_receipt = False
 
     def start(self, args):
+        ttl = self.expected_ttl
         flags = dict(zip(args[2::2], args[3::2]))
         assert flags["--class"] == "micro" and flags["--network"] == (
             "private" if self.expect_service else "none"
         )
         assert (
-            flags["--image"] in ("ubuntu:24.04", "busybox") and flags["--ttl"] == "300"
+            flags["--image"] in ("ubuntu:24.04", "busybox")
+            and flags["--ttl"] == str(ttl)
         )
+        self.launches.append(dict(flags))
         self.incomplete_receipt = flags["--image"] == "busybox"
         container = (
             sp.check_output(
@@ -73,8 +78,8 @@ class Worker:
             vcpu=1,
             memory_mib=1024,
             disk_mib=4096,
-            max_run_seconds=300,
-            expires_at=int(time.time()) + 300,
+            max_run_seconds=ttl,
+            expires_at=int(time.time()) + ttl,
         )
 
     def fetch(self):

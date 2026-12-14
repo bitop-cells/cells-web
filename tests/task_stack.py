@@ -49,7 +49,10 @@ def prepare(tmp, root, env, accounts, provision):
         sleep 20;
     '
 """)
-    sp.check_call([*git, "add", *offline, "service.sh"])
+    (repo / "extended.sh").write_text(
+        'echo "Extended lease passed" > ../report.txt\necho done\n'
+    )
+    sp.check_call([*git, "add", *offline, "service.sh", "extended.sh"])
     sp.check_call([*git, "commit", "--no-gpg-sign", "-qm", "offline checks"])
     for name in [
         "member-one",
@@ -61,6 +64,8 @@ def prepare(tmp, root, env, accounts, provision):
         "builder-three",
         "agent-four",
         "builder-four",
+        "agent-five",
+        "builder-five",
     ]:
         provision(name)
         role = {"member": "member", "agent": "submitter", "builder": "runner"}[
@@ -71,17 +76,32 @@ def prepare(tmp, root, env, accounts, provision):
             role=role,
             quota=int(role == "runner"),
         )
+    conflict = tmp / "plan-conflict"
+    assert sp.run(
+        [
+            sys.executable, "-B", root / "cells-mcp/tools/prepare_project.py",
+            "--repo", repo, "--revision", "HEAD", "--runner", "builder-five",
+            "--service-port", "8080", "--max-lease-seconds", "7200",
+            "--out", conflict, "--step", "extended.sh", "--include", "extended.sh",
+            "--artifact", "report.txt",
+        ],
+        capture_output=True,
+    ).returncode != 0 and not conflict.exists()
     grants = []
     for suffix, runner in [
         ("one", "builder"),
         ("two", "builder-two"),
         ("three", "builder-three"),
         ("four", "builder-four"),
+        ("five", "builder-five"),
     ]:
         secondary = suffix == "three"
+        extended = suffix == "five"
         steps = offline if secondary else ["prepare.sh", "test.sh"]
         if suffix == "four":
             steps = ["service.sh"]
+        elif extended:
+            steps = ["extended.sh"]
         directory = tmp / ("plan-" + suffix)
         sp.check_output(
             [
@@ -91,10 +111,11 @@ def prepare(tmp, root, env, accounts, provision):
                 "--repo",
                 repo,
                 "--revision",
-                "HEAD" if secondary or suffix == "four" else "HEAD~1",
+                "HEAD" if secondary or suffix in ("four", "five") else "HEAD~1",
                 "--runner",
                 runner,
                 *(["--service-port", "8080"] if suffix == "four" else []),
+                *(["--max-lease-seconds", "7200"] if extended else []),
                 "--out",
                 directory,
                 *[item for step in steps for item in ("--step", step)],
@@ -112,14 +133,27 @@ def prepare(tmp, root, env, accounts, provision):
                 ),
             )
         )
-        plan["project"] = "offline-observation" if secondary else "gateway-tests"
+        assert (plan.get("max_lease_seconds") == 7200) == extended
+        assert ("service_port" in plan) == (suffix == "four")
+        manifest = {k: plan[k] for k in ("revision", "sha256", "runner", "steps", "artifacts")}
+        if "service_port" in plan:
+            manifest["service_port"] = plan["service_port"]
+        if "max_lease_seconds" in plan:
+            manifest["max_lease_seconds"] = plan["max_lease_seconds"]
+        digest = hashlib.sha256(json.dumps(manifest, separators=(",", ":")).encode()).hexdigest()
+        assert plan["plan_sha256"] == digest
+        plan["project"] = (
+            "extended-lease"
+            if extended
+            else ("offline-observation" if secondary else "gateway-tests")
+        )
         grants.append(
             dict(
                 owner="member-one"
-                if secondary or suffix == "four"
+                if suffix in ("three", "four", "five")
                 else "member-" + suffix,
                 agent="agent-" + suffix,
-                expires_at=int(time.time()) + 600,
+                expires_at=int(time.time()) + (14400 if extended else 600),
                 plan=plan,
             )
         )
@@ -530,3 +564,120 @@ def verify_service(tmp, root, env, api, open_mcp, sql, stop, other, simulation, 
         proc.stdin.close()
         assert proc.wait(timeout=6) == 0
         simulation.expect_service = False
+
+
+def verify_extended_lease(tmp, root, env, api, open_mcp, sql, stop, other, simulation):
+    """Supervised 7200-second offline plan with network=none and short script."""
+    binary = root / "cells-mcp/target/debug/cells-mcp"
+    send, proc = open_mcp(submitter="agent-five")
+    number = 2
+
+    def call(name, args=None, refused=False):
+        nonlocal number
+        number += 1
+        r = send("tools/call", {"name": name, "arguments": args or {}}, number)
+        if refused:
+            assert "error" in r or r["result"].get("isError"), r
+            if isinstance(refused, str):
+                assert refused in json.dumps(r), r
+            return
+        assert "structuredContent" in r.get("result", {}), r
+        return r["result"]["structuredContent"]
+
+    worker = None
+    assert not simulation.expect_service
+    simulation.expected_ttl = 7200
+    launches_before = len(simulation.launches)
+    try:
+        tools = {t["name"]: t for t in send("tools/list", {}, 2)["result"]["tools"]}
+        assert set(tools) == {
+            "cell_task_info", "submit_cell_task", "cell_task_status",
+            "list_cell_tasks", "cancel_cell_task",
+        }
+        ttl_schema = tools["submit_cell_task"]["inputSchema"]["properties"]["resources"]["properties"]["ttl"]
+        assert ttl_schema["maximum"] == 7200
+        plan = call("cell_task_info")
+        assert plan["runner"] == "builder-five" and plan["project"] == "extended-lease"
+        assert plan["max_lease_seconds"] == 7200 and "service_port" not in plan
+        assert plan["steps"] == ["extended.sh"] and plan["artifacts"] == ["report.txt"]
+        assert call("list_cell_tasks") == {"tasks": []}
+        call("cell_task_status", {"task_id": other}, "Task unavailable for this account.")
+        too_long = secrets.token_hex(16)
+        call(
+            "submit_cell_task",
+            dict(
+                task_id=too_long,
+                plan_sha256=plan["plan_sha256"],
+                resources={"class": "micro", "image": "ubuntu", "ttl": 7201},
+            ),
+            True,
+        )
+        assert sql(f"SELECT count(*) FROM tasks WHERE task_id='{too_long}'") == "0"
+        task = secrets.token_hex(16)
+        args = dict(
+            task_id=task,
+            plan_sha256=plan["plan_sha256"],
+            resources={"class": "micro", "image": "ubuntu", "ttl": 7200},
+        )
+        for _ in range(2):
+            queued = call("submit_cell_task", args)
+            assert queued["state"] == "queued" and "service" not in queued
+        journal = tmp / "journal-five"
+        config = dict(
+            env,
+            CELLS_API_ADDRESS=api,
+            CELLS_RUNNER_DIR=str(tmp / "builder-five"),
+            CELLS_RUNNER_PRINCIPAL="builder-five",
+            CELLS_PROJECT_DIR=str(tmp / "plan-five"),
+            CELLS_TASK_STATE_DIR=str(journal),
+            CELLS_TASK_STEP_SECONDS="7200",
+        )
+        worker = sp.Popen([binary, "task-worker"], env=config, cwd=tmp)
+        for _ in range(4):
+            outcome = call("cell_task_status", dict(task_id=task, wait_seconds=15))
+            if outcome["state"] not in ("queued", "running"):
+                break
+            assert worker.poll() is None, "extended task worker exited"
+        assert outcome["state"] == "succeeded" and outcome["cleanup"] == "verified", outcome
+        assert "service" not in outcome and "live_log" not in outcome
+        report = outcome["report"]
+        assert report["plan_sha256"] == plan["plan_sha256"] and report["failure"] is None and not report["missing"], report
+        assert [s["exit_code"] for s in report["steps"]] == [0]
+        assert report["steps"][0]["script"] == "extended.sh" and report["steps"][0]["log"].strip() == "done"
+        assert report["artifacts"][0]["text"] == "Extended lease passed\n"
+        assert outcome["events"][0]["state"] == "queued" and outcome["events"][-1]["cleanup"] == "verified"
+        assert call("submit_cell_task", args) == outcome
+        assert [t["task_id"] for t in call("list_cell_tasks")["tasks"]] == [task]
+        worker.terminate()
+        assert worker.wait(timeout=10) == 0
+        worker = None
+        assert not (journal / ".task-worker.json").exists()
+        assert (journal / ("task-" + task) / "cleanup.json").exists()
+        intent = json.loads((journal / ("task-" + task) / "intent.json").read_text())
+        assert intent["step_seconds"] == 7200 and intent["resources"]["ttl"] == 7200
+        assert intent["project"]["max_lease_seconds"] == 7200 and "service_port" not in intent["project"]
+        # Restarting the worker after completion must not duplicate the launch.
+        worker = sp.Popen([binary, "task-worker"], env=config, cwd=tmp)
+        deadline = time.monotonic() + 15
+        while sp.run([binary, "task-ready"], env=config, cwd=tmp, stderr=sp.DEVNULL, timeout=4).returncode != 0:
+            assert worker.poll() is None and time.monotonic() < deadline
+            time.sleep(0.1)
+        worker.terminate()
+        assert worker.wait(timeout=10) == 0
+        worker = None
+        launched = simulation.launches[launches_before:]
+        assert len(launched) == 1, launched
+        assert launched[0]["--ttl"] == "7200" and launched[0]["--network"] == "none"
+        assert sql(f"SELECT (resources->>'ttl')::int, cooperative FROM tasks WHERE task_id='{task}'") == "7200|t"
+        assert sql("SELECT count(*) FROM tasks WHERE runner='builder-five'") == "1"
+        assert sql("SELECT count(*) FROM operations WHERE actor='builder-five' AND verb='run' AND state='ok'") == "1"
+        assert sql("SELECT count(*) FROM operations WHERE actor='builder-five' AND verb='delete' AND state='ok'") == "1"
+        assert sql("SELECT count(*) FROM assignments") == "0"
+        assert sql("SELECT count(*) FROM ownership WHERE released_at IS NULL") == "0"
+        print("PASS: extended-lease offline plan, 7201 refusal, supervised 7200 network-none launch, verified cleanup and no duplicate.")
+    finally:
+        if worker:
+            stop(worker)
+        proc.stdin.close()
+        assert proc.wait(timeout=6) == 0
+        simulation.expected_ttl = 300
