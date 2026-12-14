@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import os
 import secrets
 import tempfile
 import unittest
@@ -11,12 +12,18 @@ from pathlib import Path
 from compute_fixture import (
     CELL_ID_RE,
     CHUNK,
+    EXPECTED_TOOLS,
     NET_OWNER,
     NET_RUNNER,
+    PEER_RUNNER,
+    PROJECT_VERBS,
     ComputeWorker,
     GuestComputeWorker,
     _assert_cells_match,
     _cell_core,
+    _hybrid,
+    _project_args,
+    _projects,
     prepare_compute,
 )
 
@@ -246,11 +253,101 @@ class ComputeFixtureTests(unittest.TestCase):
         self.assertEqual(accounts[NET_OWNER], {"kind": "user", "role": "member", "quota": 0})
         self.assertNotEqual(NET_OWNER, NET_RUNNER)
         self.assertNotIn(NET_OWNER, grant_owners)
+        # RC25: an offline peer shares the owner, giving a second project namespace.
+        self.assertEqual(
+            accounts[PEER_RUNNER],
+            {"kind": "service", "role": "runner", "quota": 2, "compute_owner": NET_OWNER},
+        )
+        linked = sorted(n for n, a in accounts.items() if a.get("compute_owner") == NET_OWNER)
+        self.assertEqual(linked, [NET_RUNNER, PEER_RUNNER])
         opted = sorted(n for n, a in accounts.items() if "compute_network" in a)
         self.assertEqual(opted, [NET_RUNNER])
         for name in ("compute-one", "compute-two"):
             self.assertNotIn("compute_network", accounts[name])
             self.assertNotEqual(accounts[name].get("compute_owner"), NET_OWNER)
+
+    def test_worker_records_every_op(self):
+        worker = ComputeWorker()
+        cells = {}
+        rec, _ = worker.handle("run", ["run", "sandbox-555555555555", "--ttl", "300"], cells)
+        worker.handle("status", ["status", rec["id"]], cells)
+        worker.handle("exec", ["exec", f"{rec['id']}@1", "true"], cells)
+        worker.handle("delete", ["delete", f"{rec['id']}@1"], cells)
+        self.assertEqual(worker.ops, ["run", "status", "exec", "delete"])
+
+    def test_project_tools_and_inventory_shape(self):
+        self.assertEqual(len(EXPECTED_TOOLS), 20)
+        self.assertLessEqual({"list_projects", "set_project"}, EXPECTED_TOOLS)
+        self.assertEqual(PROJECT_VERBS, ("project-set", "project-delete"))
+        a, b = ("c-" + secrets.token_hex(16) for _ in range(2))
+        args = _project_args("web", 2, {"api": a, "db": b})
+        self.assertRegex(args.pop("request_id"), r"^[0-9a-f]{32}$")
+        self.assertEqual(args, {"name": "web", "revision": 2, "delete": False,
+                                "members": [{"name": "api", "cell_id": a}, {"name": "db", "cell_id": b}]})
+        self.assertEqual(_project_args("x", 1, delete=True, key="k")["members"], [])
+        self.assertEqual(_project_args("x", 1, key="k")["request_id"], "k")
+
+        inventory = {"projects": [
+            {"name": "web", "revision": 3, "members": [{"name": "api", "cell_id": a}]},
+            {"name": "db", "revision": 1, "members": []},
+        ]}
+        self.assertEqual(_projects(inventory), {"web": (3, {"api": a}), "db": (1, {})})
+        self.assertEqual(_projects({"projects": []}), {})
+
+        def project(**over):
+            return dict({"name": "web", "revision": 1, "members": []}, **over)
+
+        for bad in (
+            {},
+            {"projects": [], "extra": 1},
+            {"projects": {}},
+            {"projects": [project(), project()]},
+            {"projects": [project(name="Web")]},
+            {"projects": [project(name="web-")]},
+            {"projects": [project(name="w" * 32)]},
+            {"projects": [project(revision=0)]},
+            {"projects": [project(revision=True)]},
+            {"projects": [project(revision=2**53)]},
+            {"projects": [project(revision="1")]},
+            {"projects": [project(retired=False)]},
+            {"projects": [project(members=[{"name": "api", "cell_id": "c-x"}])]},
+            {"projects": [project(members=[{"name": "api", "cell_id": a, "x": 1}])]},
+            {"projects": [project(members=[{"name": "api", "cell_id": a}, {"name": "api", "cell_id": b}])]},
+            {"projects": [project(members=[{"name": "api", "cell_id": a}]),
+                          project(name="db", members=[{"name": "db", "cell_id": a}])]},
+            {"projects": [project(name=f"p{i}") for i in range(9)]},
+            {"projects": [project(members=[{"name": f"m{i}", "cell_id": "c-" + secrets.token_hex(16)}
+                                           for i in range(9)])]},
+        ):
+            with self.assertRaises(AssertionError, msg=bad):
+                _projects(bad)
+
+    def test_hybrid_idempotency_header(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            log = tmp / "argv.json"
+            fake = tmp / "curl"
+            fake.write_text(
+                "#!/usr/bin/env python3\nimport json, sys\n"
+                f"open({str(log)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                "sys.stdout.write('{\"ok\": true}\\n201')\n"
+            )
+            os.chmod(fake, 0o700)
+            body = {"name": "web"}
+            self.assertEqual(_hybrid(fake, tmp, "127.0.0.1:1", "r", "GET", "/v1/me"), (201, {"ok": True}))
+            _hybrid(fake, tmp, "127.0.0.1:1", "r", "POST", "/p", body)
+            _hybrid(fake, tmp, "127.0.0.1:1", "r", "POST", "/p", body, "f" * 32)
+            _hybrid(fake, tmp, "127.0.0.1:1", "r", "POST", "/p", body, idempotency=False)
+            calls = [json.loads(line) for line in log.read_text().splitlines()]
+            headers = [[a for a in c if a.startswith("Idempotency-Key")] for c in calls]
+            self.assertEqual(headers[0], [])
+            self.assertRegex(headers[1][0], r"^Idempotency-Key: [0-9a-f]{32}$")
+            self.assertEqual(headers[2], ["Idempotency-Key: " + "f" * 32])
+            self.assertEqual(headers[3], [])
+            self.assertNotIn("--json", calls[0])
+            for c in calls[1:]:
+                self.assertEqual(c[c.index("--json") + 1], json.dumps(body))
+                self.assertEqual(c[c.index("-X") + 1], "POST")
 
 
 if __name__ == "__main__":

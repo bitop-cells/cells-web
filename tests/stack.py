@@ -810,6 +810,7 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             GuestComputeWorker,
             verify_compute,
             verify_compute_network,
+            verify_compute_projects,
             verify_network_api,
             verify_network_withdrawal,
             verify_compute_processes,
@@ -821,6 +822,9 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         if curl := os.environ.get("CELLS_TEST_HYBRID_CURL"):
             verify_network_api(tmp, api, sql, curl)
         verify_compute_network(tmp, open_mcp, sql, project_worker)
+        project_worker = ComputeWorker()
+        verify_compute_projects(tmp, open_mcp, sql, project_worker, accounts, api,
+                                os.environ.get("CELLS_TEST_HYBRID_CURL"))
         project_worker = GuestComputeWorker(docker, image, cleanup)
         verify_compute_processes(tmp, open_mcp, sql, project_worker)
 

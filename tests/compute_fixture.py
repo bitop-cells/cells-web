@@ -31,7 +31,11 @@ EXPECTED_TOOLS = {
     "download_chunk",
     "inspect_cell",
     "check_port",
+    "list_projects",
+    "set_project",
 }
+PROJECT_LABEL_RE = re.compile(r"^[a-z](?:[a-z0-9-]{0,29}[a-z0-9])?$")
+PROJECT_VERBS = ("project-set", "project-delete")
 CHUNK = 49152
 CORE_CELL_FIELDS = (
     "id",
@@ -79,8 +83,10 @@ class ComputeWorker:
     def __init__(self):
         self.launches = []
         self.guests = {}
+        self.ops = []
 
     def handle(self, op, args, cells):
+        self.ops.append(op)
         if op == "run":
             return self._run(args, cells)
         if op == "status":
@@ -376,6 +382,7 @@ class GuestComputeWorker(ComputeWorker):
 
 NET_RUNNER = "compute-net"
 NET_OWNER = "compute-net-owner"
+PEER_RUNNER = "compute-peer"
 
 
 def prepare_compute(tmp, env, accounts, provision, *, durable):
@@ -383,6 +390,8 @@ def prepare_compute(tmp, env, accounts, provision, *, durable):
 
     RC24: one extra dedicated runner opts into internet egress. It names its own
     member so existing member workspaces and portal expectations stay unchanged.
+    RC25: a second offline runner linked to that same passive member gives the
+    project tests a separate (runner, owner) namespace under one owner.
     """
     for name in ("compute-one", "compute-two"):
         provision(name)
@@ -397,6 +406,8 @@ def prepare_compute(tmp, env, accounts, provision, *, durable):
         compute_owner=NET_OWNER,
         compute_network="internet",
     )
+    provision(PEER_RUNNER)
+    accounts[PEER_RUNNER] = dict(kind="service", role="runner", quota=2, compute_owner=NET_OWNER)
     if durable:
         return "builder"
     provision("compute-owner")
@@ -1316,8 +1327,11 @@ def verify_network_api(tmp, api, sql, curl):
     print("PASS: direct hybrid HTTPS network identity and pre-dispatch launch refusals")
 
 
-def _hybrid(curl, tmp, api, role, method, path, body=None, key=None):
-    """One direct mTLS request as `role`; returns (status, parsed body or None)."""
+def _hybrid(curl, tmp, api, role, method, path, body=None, key=None, *, idempotency=True):
+    """One direct mTLS request as `role`; returns (status, parsed body or None).
+
+    A body is sent with an Idempotency-Key (random unless `key`) unless
+    `idempotency` is False."""
     host = "controller.cells.internal:7446"
     folder = tmp / role
     cmd = [
@@ -1330,7 +1344,9 @@ def _hybrid(curl, tmp, api, role, method, path, body=None, key=None):
         "--write-out", "\n%{http_code}", "-X", method,
     ]
     if body is not None:
-        cmd += ["-H", "Idempotency-Key: " + (key or secrets.token_hex(16)), "--json", json.dumps(body)]
+        if idempotency:
+            cmd += ["-H", "Idempotency-Key: " + (key or secrets.token_hex(16))]
+        cmd += ["--json", json.dumps(body)]
     raw, status = sp.check_output(cmd + [f"https://{host}{path}"]).rsplit(b"\n", 1)
     try:
         return int(status), json.loads(raw)
@@ -1420,4 +1436,376 @@ def verify_network_withdrawal(tmp, api, sql, open_mcp, worker, restart_controlle
         "exec/put/start refused, status/stop/delete allowed, "
         + ("manager start denied directly, " if curl else "")
         + "new launches default offline."
+    )
+
+
+def _projects(result):
+    """Validate a {projects:[...]} inventory; returns {name: (revision, {member: cell_id})}."""
+    assert isinstance(result, dict) and set(result) == {"projects"}, result
+    assert isinstance(result["projects"], list), result
+    out, cells = {}, set()
+    for project in result["projects"]:
+        assert isinstance(project, dict) and set(project) == {"name", "revision", "members"}, project
+        name, revision, rows = project["name"], project["revision"], project["members"]
+        assert isinstance(name, str) and PROJECT_LABEL_RE.match(name) and name not in out, project
+        assert type(revision) is int and 1 <= revision < 2**53, project
+        assert isinstance(rows, list) and len(rows) <= 8, project
+        members = {}
+        for row in rows:
+            assert isinstance(row, dict) and set(row) == {"name", "cell_id"}, row
+            assert isinstance(row["name"], str) and PROJECT_LABEL_RE.match(row["name"]), row
+            assert isinstance(row["cell_id"], str) and CELL_ID_RE.match(row["cell_id"]), row
+            assert row["name"] not in members and row["cell_id"] not in cells, result
+            members[row["name"]] = row["cell_id"]
+            cells.add(row["cell_id"])
+        out[name] = (revision, members)
+    assert len(out) <= 8 and len(cells) <= 8, result
+    return out
+
+
+def _project_args(name, revision, members=None, *, delete=False, key=None):
+    return dict(
+        request_id=key or secrets.token_hex(16),
+        name=name,
+        revision=revision,
+        members=[dict(name=n, cell_id=c) for n, c in (members or {}).items()],
+        delete=delete,
+    )
+
+
+def verify_compute_projects(tmp, open_mcp, sql, worker, accounts, api=None, curl=None):
+    """RC25: named groupings of a linked dedicated runner's own confirmed Cells.
+
+    A project is ledger state only: no worker call, guest command, file,
+    connectivity or DNS change. Namespaces are (runner, compute owner); each
+    Cell is in at most one project and recreating a name advances its revision.
+    """
+    assert not worker.launches and not worker.guests
+    assert accounts[NET_RUNNER].get("compute_owner") == NET_OWNER
+    assert accounts[PEER_RUNNER].get("compute_owner") == NET_OWNER
+    verb_count = "select count(*) from operations where actor='{}' and verb='{}' and state='ok'"
+    any_verb = "select count(*) from operations where actor='{}' and verb in ('project-set','project-delete')"
+
+    def ledger(actor):
+        return tuple(int(sql(verb_count.format(actor, v))) for v in PROJECT_VERBS)
+
+    expected = {NET_RUNNER: list(ledger(NET_RUNNER)), PEER_RUNNER: list(ledger(PEER_RUNNER))}
+    unlinked = [r for r in ("compute-one", "compute-two", "compute-task")
+                if r in accounts and not accounts[r].get("compute_owner")]
+    linked_others = [r for r in ("compute-one", "compute-two") if accounts[r].get("compute_owner")]
+    passive = {r: int(sql(any_verb.format(r))) for r in (*unlinked, *linked_others, NET_OWNER, "alice")}
+    owner_ops = f"select count(*) from operations where actor='{NET_OWNER}'"
+    owner_ops_before = sql(owner_ops)
+    other_ops = "select count(*) from operations where verb not in ('project-set','project-delete')"
+
+    def untouched():
+        """Everything a project change must never alter."""
+        return (
+            len(worker.launches),
+            [op for op in worker.ops if op not in ("status", "stats")],
+            {cid: (len(g["commands"]), sorted(g["files"]), dict(g["record"]))
+             for cid, g in worker.guests.items()},
+            sql(other_ops),
+        )
+
+    def check_ledger():
+        for actor, (sets, deletes) in expected.items():
+            assert ledger(actor) == (sets, deletes), (actor, ledger(actor), sets, deletes)
+        for actor, count in passive.items():
+            assert int(sql(any_verb.format(actor))) == count, actor
+
+    def change(client, name, revision, members=None, *, delete=False, key=None, actor=NET_RUNNER):
+        args = _project_args(name, revision, members, delete=delete, key=key)
+        result = _projects(client.call("set_project", **args))
+        expected[actor][1 if delete else 0] += 1
+        assert _projects(client.call("list_projects")) == result, result
+        return result
+
+    def refuse(client, name, revision, members=None, *, delete=False, key=None):
+        before = _projects(client.call("list_projects"))
+        client.call("set_project", deny=True,
+                    **_project_args(name, revision, members, delete=delete, key=key))
+        assert _projects(client.call("list_projects")) == before
+
+    # 1. Every compute client lists 20 tools; list_projects is read-only and strict.
+    net = _Client(*open_mcp(compute=_mkdir_private(tmp / "compute-projects-a"), principal=NET_RUNNER))
+    tools = {t["name"]: t for t in net.tools()}
+    assert set(tools) == EXPECTED_TOOLS and len(tools) == 20, sorted(tools)
+    assert tools["list_projects"].get("annotations", {}).get("readOnlyHint") is True, tools["list_projects"]
+    assert tools["set_project"].get("annotations", {}).get("readOnlyHint") is not True, tools["set_project"]
+    assert _projects(net.call("list_projects")) == {}
+    net.call("list_projects", deny=True, name="web")
+    net.call("list_projects", deny=True, request_id=secrets.token_hex(16))
+
+    # 2. Two confirmed Cells for the opted-in runner and one for its peer.
+    cell_a = net.call("create_cell", request_id=secrets.token_hex(16), ttl=300)
+    cell_b = net.call("create_cell", request_id=secrets.token_hex(16), ttl=300, network="isolated")
+    _cell_core(cell_a, network="internet")
+    _cell_core(cell_b)
+    a, b = cell_a["id"], cell_b["id"]
+    peer = _Client(*open_mcp(compute=_mkdir_private(tmp / "compute-peer-a"), principal=PEER_RUNNER))
+    assert {t["name"] for t in peer.tools()} == EXPECTED_TOOLS
+    assert _projects(peer.call("list_projects")) == {}
+    cell_p = peer.call("create_cell", request_id=secrets.token_hex(16), ttl=300)
+    _cell_core(cell_p)
+    p = cell_p["id"]
+    assert net.run(a, 1, "projects-mark-a", "echo alpha > /work/marker.txt && cat /work/marker.txt") == "alpha"
+    calm = untouched()
+    check_ledger()
+
+    # 3. Malformed changes are refused before any ledger row.
+    good = _project_args("web", 0, {"api": a})
+    for bad in (
+        {k: v for k, v in good.items() if k != "request_id"},
+        dict(good, request_id="not-hex"),
+        dict(good, request_id="A" * 32),
+        dict(good, request_id="a" * 31),
+        {k: v for k, v in good.items() if k != "delete"},
+        {k: v for k, v in good.items() if k != "members"},
+        dict(good, extra=True),
+        dict(good, name=""),
+        dict(good, name="Web"),
+        dict(good, name="1web"),
+        dict(good, name="web-"),
+        dict(good, name="-web"),
+        dict(good, name="w" * 32),
+        dict(good, name="web_app"),
+        dict(good, revision=-1),
+        dict(good, revision=2**53),
+        dict(good, revision="0"),
+        dict(good, delete=True),  # Delete needs a positive revision and no members.
+        dict(good, revision=1, delete=True),
+        dict(good, members=[dict(name="api", cell_id=a), dict(name="api", cell_id=b)]),
+        dict(good, members=[dict(name="api", cell_id=a), dict(name="web", cell_id=a)]),
+        dict(good, members=[dict(name="api", cell_id=a.upper())]),
+        dict(good, members=[dict(name="api", cell_id="c-../escape")]),
+        dict(good, members=[dict(name="Api", cell_id=a)]),
+        dict(good, members=[dict(name="api", cell_id=a, role="db")]),
+        dict(good, members=[dict(name=f"m{i}", cell_id="c-" + secrets.token_hex(16)) for i in range(9)]),
+    ):
+        net.call("set_project", deny=True, **bad)
+    # Well formed but not this runner's confirmed Cell: never-seen, the peer's.
+    refuse(net, "web", 0, {"api": "c-" + secrets.token_hex(16)})
+    refuse(net, "web", 0, {"api": p})
+    refuse(net, "web", 0, {"api": a, "other": p})
+    refuse(net, "web", 1, {"api": a})  # Unknown project at a positive revision.
+    refuse(net, "web", 1, delete=True)
+    assert _projects(net.call("list_projects")) == {}
+    check_ledger()
+    assert untouched() == calm
+
+    # 4. Create at revision 0 yields revision 1; replay of the key is refused.
+    key_web = secrets.token_hex(16)
+    assert change(net, "web", 0, {"api": a}, key=key_web) == {"web": (1, {"api": a})}
+    refuse(net, "web", 0, {"api": a}, key=key_web)
+    refuse(net, "other", 0, key=key_web)
+    refuse(net, "web", 0)  # The name exists.
+
+    # 5. A Cell joins one project at a time; a refused change creates nothing.
+    refuse(net, "db", 0, {"main": a})
+    assert set(_projects(net.call("list_projects"))) == {"web"}
+    assert change(net, "db", 0, {"main": b}) == {"web": (1, {"api": a}), "db": (1, {"main": b})}
+
+    # 6. Update needs the exact current revision and replaces membership.
+    refuse(net, "web", 1, {"api": a, "back": b})  # b already in db.
+    assert change(net, "web", 1, {"front": a})["web"] == (2, {"front": a})
+    refuse(net, "web", 1, {"api": a})  # Stale.
+    refuse(net, "web", 3, {"api": a})  # Not yet.
+    refuse(net, "web", 0, {"api": a})
+    assert change(net, "db", 1)["db"] == (2, {})
+    moved = change(net, "web", 2, {"front": a, "back": b})
+    assert moved == {"web": (3, {"front": a, "back": b}), "db": (2, {})}, moved
+    check_ledger()
+    assert untouched() == calm
+
+    # 7. A fresh client with an empty compute dir sees the same inventory;
+    #    replayed keys and stale revisions stay refused.
+    net.close()
+    net = _Client(*open_mcp(compute=_mkdir_private(tmp / "compute-projects-b"), principal=NET_RUNNER))
+    assert _projects(net.call("list_projects")) == moved
+    refuse(net, "web", 0, {"api": a}, key=key_web)
+    refuse(net, "web", 2, {"front": a})
+    check_ledger()
+
+    # 8. Cross identity. The peer shares the owner but not the namespace.
+    assert _projects(peer.call("list_projects")) == {}
+    peer.call("set_project", deny=True, **_project_args("web", 3, {"front": a}))
+    peer.call("set_project", deny=True, **_project_args("db", 2, delete=True))
+    peer.call("set_project", deny=True, **_project_args("mine", 0, {"stolen": a}))
+    peer.call("set_project", deny=True, **_project_args("mine", 0, {"own": p, "stolen": b}))
+    # Each runner derives its own key from the same MCP request ID.
+    assert change(peer, "web", 0, {"own": p}, key=key_web, actor=PEER_RUNNER) == {"web": (1, {"own": p})}
+    refuse(net, "web", 3, {"front": a, "back": b, "peer": p})
+    assert _projects(net.call("list_projects")) == moved
+    # Runners without a compute owner get the tools but no projects.
+    for runner in unlinked:
+        if runner == "compute-task":
+            continue  # A task-granted runner never opens compute mode at all.
+        other = _Client(*open_mcp(compute=_mkdir_private(tmp / f"{runner}-projects"), principal=runner))
+        assert set(t["name"] for t in other.tools()) == EXPECTED_TOOLS
+        other.call("list_projects", deny=True)
+        other.call("set_project", deny=True, **_project_args("web", 0))
+        other.call("set_project", deny=True, **_project_args("web", 3, {"front": a}))
+        other.call("set_project", deny=True, **_project_args("db", 2, delete=True))
+        other.close()
+    # Runners linked to another owner have their own, empty namespace.
+    for runner in linked_others:
+        other = _Client(*open_mcp(compute=_mkdir_private(tmp / f"{runner}-projects"), principal=runner))
+        assert _projects(other.call("list_projects")) == {}
+        other.call("set_project", deny=True, **_project_args("web", 3, {"front": a}))
+        other.call("set_project", deny=True, **_project_args("mine", 0, {"stolen": a}))
+        assert _projects(other.call("list_projects")) == {}
+        other.close()
+    check_ledger()
+    assert untouched() == calm
+
+    # 9. A released member disappears at once, revision unchanged, and cannot return.
+    assert net.call("delete_cell", cell_id=b, generation=1)["cell_id"] == b
+    released = _projects(net.call("list_projects"))
+    assert released == {"web": (3, {"front": a}), "db": (2, {})}, released
+    refuse(net, "web", 3, {"front": a, "back": b})
+    refuse(net, "db", 2, {"main": b})
+    cell_c = net.call("create_cell", request_id=secrets.token_hex(16), ttl=300, network="isolated")
+    c = cell_c["id"]
+    assert c not in (a, b)
+    calm = untouched()
+    assert change(net, "web", 3, {"front": a, "back": c})["web"] == (4, {"front": a, "back": c})
+
+    # 10. Deleting a group releases the name and leaves its Cells alone.
+    refuse(net, "web", 4, {"front": a}, delete=True)
+    refuse(net, "web", 3, delete=True)
+    refuse(net, "web", 0, delete=True)
+    key_delete = secrets.token_hex(16)
+    assert change(net, "web", 4, delete=True, key=key_delete) == {"db": (2, {})}
+    refuse(net, "web", 4, delete=True, key=key_delete)
+    refuse(net, "web", 5, delete=True)
+    refuse(net, "web", 0, key=key_web)
+    refuse(net, "web", 5, {"front": a})
+    # Former members are free to join another project.
+    assert change(net, "db", 2, {"main": a, "aux": c})["db"] == (3, {"main": a, "aux": c})
+    # The peer's same-named project is a different namespace and survives.
+    assert _projects(peer.call("list_projects")) == {"web": (1, {"own": p})}
+    check_ledger()
+    assert untouched() == calm
+    assert set(_parse_inventory(net.call("list_cells"))) == {a, c}
+    _assert_cells_match(net.call("sandbox_status", cell_id=a), cell_a)
+    assert net.run(a, 1, "projects-after-a", "cat /work/marker.txt") == "alpha"
+    assert net.run(c, 1, "projects-after-c", "network-probe") == "none"
+    calm = untouched()
+
+    # 11. Only active groups use slots. Old updates cannot edit a recreated group.
+    current = {"db": (3, {"main": a, "aux": c}), "web": (6, {})}
+    assert change(net, "web", 0) == current
+    refuse(net, "web", 1)
+    refuse(net, "web", 4, delete=True)
+    for n in range(3, 9):
+        current[f"p{n}"] = (1, {})
+        assert change(net, f"p{n}", 0) == current
+    refuse(net, "p9", 0)
+    del current["p8"]
+    assert change(net, "p8", 1, delete=True) == current
+    current["p9"] = (1, {})
+    assert change(net, "p9", 0) == current
+    refuse(net, "p8", 0)
+    refuse(net, "web", 0)
+    # Another namespace under the same owner keeps its own allowance.
+    assert change(peer, "p9", 0, actor=PEER_RUNNER) == {"web": (1, {"own": p}), "p9": (1, {})}
+    check_ledger()
+    assert untouched() == calm
+
+    # 12. Direct hybrid HTTPS returns the same inventory and enforces body, key and identity.
+    if curl:
+        path = "/v1/compute/projects"
+
+        def me(role):
+            status, body = _hybrid(curl, tmp, api, role, "GET", "/v1/me")
+            assert status == 200, (role, status)
+            return body
+
+        assert me(NET_RUNNER).get("compute_projects") is True
+        assert me(PEER_RUNNER).get("compute_projects") is True
+        for role in linked_others:
+            assert me(role).get("compute_projects") is True, role
+        for role in ("alice", NET_OWNER, *unlinked):
+            assert not me(role).get("compute_projects"), role
+
+        status, seen = _hybrid(curl, tmp, api, NET_RUNNER, "GET", path)
+        assert status == 200 and _projects(seen) == current, (status, seen)
+        assert _projects(net.call("list_projects")) == _projects(seen)
+        status, seen = _hybrid(curl, tmp, api, PEER_RUNNER, "GET", path)
+        assert status == 200 and _projects(seen) == {"web": (1, {"own": p}), "p9": (1, {})}, seen
+
+        body = {"name": "db", "revision": 3, "members": [{"name": "main", "cell_id": a}], "delete": False}
+        before = sql("select count(*) from operations")
+        for method, payload, extra in (
+            ("GET", {}, {}),  # A key on a read.
+            ("GET", {"name": "db"}, {"idempotency": False}),
+            ("POST", body, {"idempotency": False}),  # No key.
+            ("POST", body, {"key": "A" * 32}),
+            ("POST", body, {"key": "a" * 31}),
+            ("POST", dict(body, request_id=secrets.token_hex(16)), {}),
+            ("POST", {k: v for k, v in body.items() if k != "delete"}, {}),
+            ("POST", dict(body, name="Db"), {}),
+            ("POST", dict(body, revision=0, delete=True), {}),
+            ("POST", {}, {}),
+        ):
+            status, _ = _hybrid(curl, tmp, api, NET_RUNNER, method, path, payload, **extra)
+            assert status == 400, (method, payload, extra, status)
+        for role in ("alice", NET_OWNER, *unlinked):
+            status, _ = _hybrid(curl, tmp, api, role, "GET", path)
+            assert status == 403, (role, status)
+            status, _ = _hybrid(curl, tmp, api, role, "POST", path, body)
+            assert status == 403, (role, status)
+        # Linked, but the Cell or project belongs to another namespace.
+        for role, payload in ((PEER_RUNNER, body), (PEER_RUNNER, dict(body, name="mine", revision=0)),
+                              (NET_RUNNER, dict(body, members=[{"name": "peer", "cell_id": p}]))):
+            status, _ = _hybrid(curl, tmp, api, role, "POST", path, payload)
+            assert 400 <= status < 500, (role, payload, status)
+        assert sql("select count(*) from operations") == before
+
+        key = secrets.token_hex(16)
+        status, posted = _hybrid(curl, tmp, api, NET_RUNNER, "POST", path, body, key)
+        current["db"] = (4, {"main": a})
+        assert status == 200 and _projects(posted) == current, (status, posted)
+        expected[NET_RUNNER][0] += 1
+        status, _ = _hybrid(curl, tmp, api, NET_RUNNER, "POST", path, dict(body, revision=4), key)
+        assert 400 <= status < 500, status  # Replayed key.
+        status, _ = _hybrid(curl, tmp, api, NET_RUNNER, "POST", path, body)
+        assert 400 <= status < 500, status  # Stale revision.
+        status, seen = _hybrid(curl, tmp, api, NET_RUNNER, "GET", path)
+        assert status == 200 and _projects(seen) == current
+        assert _projects(net.call("list_projects")) == current
+        # Direct requests supply the ledger key. MCP requests derive it.
+        # Prove a raw replay of an MCP key conflicts even for a valid new edit.
+        mcp_key = hashlib.sha256(f"cells/compute/v1/{NET_RUNNER}/project/{key_web}".encode()).hexdigest()[:32]
+        status, err = _hybrid(curl, tmp, api, NET_RUNNER, "POST", path, dict(body, revision=4), mcp_key)
+        assert status == 409 and err == {"error": "request already recorded"}, (status, err)
+        check_ledger()
+        assert untouched() == calm
+
+    # 13. Teardown: Cells deleted normally; projects keep their names but no members.
+    for client, cell in ((net, a), (net, c), (peer, p)):
+        assert client.call("delete_cell", cell_id=cell, generation=1)["cell_id"] == cell
+    for name in list(current):
+        current[name] = (current[name][0], {})
+    assert _projects(net.call("list_projects")) == current
+    assert _projects(peer.call("list_projects")) == {"web": (1, {}), "p9": (1, {})}
+    assert _parse_inventory(net.call("list_cells")) == {} == _parse_inventory(peer.call("list_cells"))
+    net.close()
+    peer.close()
+    check_ledger()
+    assert sql(owner_ops) == owner_ops_before
+    assert sql("select count(*) from operations where verb in ('project-set','project-delete') and state<>'ok'") == "0"
+    assert sql("select count(*) from operations where verb in ('project-set','project-delete') "
+               "and (cell_id is not null or host is not null)") == "0"
+    assert sql("select count(*) from assignments") == "0"
+    assert sql("select count(*) from ownership where released_at is null") == "0"
+    assert len(worker.launches) == 4 and not worker.guests
+    assert not any(f["--network"] == "internet" and f["id"] != a for f in worker.launches)
+    print(
+        "PASS: RC25 compute projects: 20 tools, create/update/replay/stale/reconnect/delete, "
+        "one project per Cell, released members dropped, name reuse and 8 active groups, "
+        "peer namespace and unlinked denial"
+        + (", direct hybrid 400/403 and shared inventory" if curl else "")
+        + "; no guest, worker or connectivity effect."
     )
