@@ -461,6 +461,12 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         if durable:
             for person in ("one", "two"):
                 accounts["compute-" + person]["compute_owner"] = "member-" + person
+    with_relay = os.environ.get("CELLS_TEST_RELAY") == "1"
+    if with_relay:
+        assert with_mcp, "CELLS_TEST_RELAY needs MCP enabled"
+        from relay_fixture import prepare_relay
+
+        prepare_relay(accounts, provision)
     (ctrl / "accounts.json").write_text(json.dumps(accounts))
     (tmp / "sites").write_text(
         json.dumps(
@@ -488,7 +494,7 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
     sock.bind(str(path))
     sock.listen()
 
-    def launch_controller():
+    def launch_controller(**extra):
         controller = sp.Popen(
             [stack_binary(root, "cells-controller", "cells-controller")],
             cwd=d,
@@ -502,6 +508,7 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
                 CELLS_SITES=str(tmp / "sites"),
                 CELLS_PG_HOST="127.0.0.1",
                 CELLS_PG_DIR=d,
+                **extra,
             ),
         )
         cleanup.callback(stop, controller)
@@ -862,3 +869,14 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         verify_network_withdrawal(
             tmp, api, sql, open_mcp, project_worker, restart_controller, curl
         )
+
+    if with_relay:
+        from relay_fixture import PROJECT_RUNNER, RelayWorker, enroll, verify_relay
+
+        # Last phase: the same controller, restarted with a second pinned host
+        # and the data protocol on its worker gateway for this one runner.
+        stop(controller)
+        second_home = enroll(tmp, ctrl, ca, issuer, now, gateway)
+        controller = launch_controller(CELLS_RELAY_RUNNER=PROJECT_RUNNER)
+        project_worker = RelayWorker("worker", path.parent)
+        verify_relay(tmp, root, env, cleanup, stop, open_mcp, sql, project_worker, second_home)
