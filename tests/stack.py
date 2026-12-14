@@ -452,7 +452,8 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
                 provision(name)
                 accounts[name] = dict(kind="user", role="manager", quota=1)
                 (tmp / (name + "-journal")).mkdir(mode=0o700)
-    terminal_guest = os.environ.get("CELLS_TEST_TERMINAL_GUEST")
+    firecracker = os.environ.get("CELLS_TEST_FIRECRACKER")
+    terminal_guest = os.environ.get("CELLS_TEST_TERMINAL_GUEST") or firecracker
     if terminal_guest:
         assert with_mcp and not with_compute and not durable
     if with_compute or terminal_guest:
@@ -843,7 +844,7 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
     if terminal_guest:
         from terminal_worker import TerminalWorker
         from terminal_fixture import verify_terminal
-        project_worker = TerminalWorker(docker, image, cleanup, terminal_guest)
+        project_worker = TerminalWorker(docker, image, cleanup, terminal_guest, firecracker=bool(firecracker))
         verify_terminal(tmp, open_mcp, sql, project_worker, api,
                         os.environ["CELLS_TEST_HYBRID_CURL"], restart_controller)
         assert not project_worker.processes

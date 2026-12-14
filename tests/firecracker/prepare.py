@@ -1,0 +1,214 @@
+"""Prepare an offline ARM64 Firecracker terminal test on Apple silicon."""
+import argparse
+import gzip
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import platform
+import plistlib
+import shutil
+import stat
+import subprocess
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+RUST = "rust@sha256:4cd829461bd5c4d511c32e269da9cb8929223b666519d8004e35fc8d1d771ab7"
+ASSETS = "opt/bitop-cells/arm64"
+
+
+def sources():
+    """Identify the fixture and the exact sibling sources it builds."""
+    paths = [HERE / name for name in ("init", "host.rs", "runner.m", "prepare.py")]
+    paths.append(ROOT / "cells-runtime/managed/init")
+    for name in ("cells-core", "cells-runtime"):
+        repo = ROOT / name
+        paths.extend([repo / "Cargo.toml", repo / "Cargo.lock"])
+        paths.extend(p for p in (repo / "src").rglob("*") if p.is_file())
+    return {str(p.relative_to(ROOT)): digest(p) for p in paths}
+
+
+def digest(path):
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("expected a regular input")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def fingerprint(out, expected=None):
+    """Detect stale local builds. The local fixture directory itself must be trusted."""
+    current = sources()
+    if expected is not None and current != expected:
+        raise ValueError("sources changed during the Firecracker build")
+    return {**current, **{name: digest(out / name)
+                          for name in ("runner", "boot/vmlinux", "lab.cpio")}}
+
+
+def verify(out):
+    info = out.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("the disposable lab must be private to this user")
+    receipt = out / "checksums.json"
+    if (not stat.S_ISREG(receipt.lstat().st_mode)
+            or json.loads(receipt.read_bytes()) != fingerprint(out)):
+        raise ValueError("rebuild the Firecracker lab for these sources")
+
+
+def run(*argv, **opts):
+    return subprocess.run(argv, check=True, stdout=subprocess.PIPE, **opts).stdout
+
+
+def signed_assets(stage, receipt, public, boot):
+    """Verify both signatures, the stage and each actual input before unpacking."""
+    module = importlib.util.spec_from_file_location(
+        "arm_release", ROOT / "cells-agent/deploy/arm64/release.py")
+    release = importlib.util.module_from_spec(module)
+    module.loader.exec_module(release)
+    proof = json.loads(receipt.read_bytes())
+    manifest = release.describe(stage, **proof["manifest"]["commits"])
+    release.verify(public, manifest, proof)
+    hashes = (stage / "boot.sha256").read_bytes()
+    if hashlib.sha256(hashes).hexdigest() != manifest["sha256"]["boot.sha256"]:
+        raise ValueError("boot manifest changed")
+    data = {}
+    for line in hashes.decode("ascii").splitlines():
+        digest, name = line.split()
+        path = boot / name
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError("expected a regular boot asset")
+        data[name] = path.read_bytes()
+        if hashlib.sha256(data[name]).hexdigest() != digest:
+            raise ValueError("boot hash mismatch for " + name)
+    return data
+
+
+def archive(files):
+    """Linux newc, only fixed paths and regular files. Normalize owner and time."""
+    out = bytearray()
+    def member(mode, path, data=b""):
+        name = path.encode("ascii") + b"\0"
+        fields = (len(out) // 4 + 1, mode, 0, 0, 2 if stat.S_ISDIR(mode) else 1,
+                  0, len(data), 0, 1, 0, 0, len(name), 0)
+        out.extend(b"070701" + b"".join(b"%08x" % n for n in fields))
+        for part in (name, data):
+            out.extend(part)
+            out.extend(bytes(-len(out) % 4))
+    dirs = {"bin", "dev", "proc", "sys", "tmp", "etc", "work"}
+    for name in files:
+        if (not name or name in (".", "TRAILER!!!") or "\0" in name
+                or Path(name).is_absolute() or ".." in Path(name).parts
+                or str(Path(name)) != name):
+            raise ValueError("invalid initramfs path")
+        dirs.update(str(parent) for parent in Path(name).parents if parent != Path("."))
+    if dirs.intersection(files):
+        raise ValueError("initramfs path is both file and directory")
+    for directory in sorted(dirs):
+        member(0o40755, directory)
+    for path, (executable, data) in sorted(files.items()):
+        member(0o100755 if executable else 0o100444, path, data)
+    member(0, "TRAILER!!!")
+    out.extend(bytes(-len(out) % 512))
+    return bytes(out)
+
+
+BUILD = r"""
+export CARGO_NET_OFFLINE=true CARGO_HOME=/output/cargo CARGO_TARGET_DIR=/output/target
+export RUSTFLAGS='-C target-feature=+crt-static -D warnings'
+cargo build --frozen --release --target aarch64-unknown-linux-gnu --bin cells-guest --bin host
+for name in cells-guest host; do
+    cp /output/target/aarch64-unknown-linux-gnu/release/$name /output/$name
+    readelf -h /output/$name | grep AArch64
+    readelf -ld /output/$name > /tmp/headers
+    if grep -E 'INTERP|NEEDED' /tmp/headers; then exit 1; fi
+done
+# Format a regular file with the signed Ubuntu tools. No device or mount access.
+cd /tmp
+tar --no-same-owner -xzf /ubuntu.gz usr/sbin/mke2fs usr/lib/aarch64-linux-gnu etc/mke2fs.conf
+lib=/tmp/usr/lib/aarch64-linux-gnu
+MKE2FS_CONFIG=/tmp/etc/mke2fs.conf "$lib/ld-linux-aarch64.so.1" --library-path "$lib" \
+    /tmp/usr/sbin/mke2fs -q -t ext4 -F -m 0 /tmp/work.ext4 1G
+gzip -1c /tmp/work.ext4 > /output/empty.gz
+"""
+
+
+def build(tmp, registry, ubuntu):
+    source, output = tmp / "source", tmp / "output"
+    for repo in ("cells-core", "cells-runtime"):
+        shutil.copytree(ROOT / repo / "src", source / repo / "src")
+        for path in ("Cargo.lock", "Cargo.toml"):
+            shutil.copyfile(ROOT / repo / path, source / repo / path)
+    src = source / "cells-runtime/src"
+    # Expose the real config builder only in the test copy.
+    with (src / "pilot/managed.rs").open("a") as f:
+        f.write("\npub fn fixture_config(base:&Path,id:&str)->Result<Value>{Ok(load(base,id)?.config())}\n")
+    shutil.copyfile(HERE / "host.rs", src / "bin/host.rs")
+    # A registry cache is sufficient. Never mount $HOME or Cargo credentials.
+    for part in ("cache", "index", "src"):
+        shutil.copytree(registry / part, output / "cargo/registry" / part)
+    (tmp / "ubuntu.gz").write_bytes(ubuntu)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CELLS_", "DOCKER_", "BUILDKIT_", "BUILDX_"))}
+    docker = ["docker", "--context", "desktop-linux"]
+    endpoint = run(*docker, "context", "inspect", "desktop-linux",
+                   "--format", "{{.Endpoints.docker.Host}}", env=env)
+    if not endpoint.startswith(b"unix:///"):
+        raise ValueError("local Docker Desktop socket required")
+    run(*docker, "run", "--rm", "--platform=linux/arm64", "--pull=never",
+        "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+        "--pids-limit=128", "--tmpfs=/tmp:rw,nosuid,nodev,exec,mode=1777,size=1536m",
+        "--user", f"{os.getuid()}:{os.getgid()}", "-v", f"{source}:/build:ro",
+        "-v", f"{tmp}/ubuntu.gz:/ubuntu.gz:ro", "-v", f"{output}:/output",
+        "-w", "/build/cells-runtime", RUST, "sh", "-ec", BUILD, env=env, timeout=600)
+    return output
+
+
+def prepare(args):
+    if platform.system() != "Darwin" or platform.machine() != "arm64" or not os.getuid():
+        raise ValueError("use a non-root account on Apple silicon")
+    start = sources()
+    inputs = signed_assets(args.stage, args.receipt, args.public, args.boot)
+    out = args.output.resolve()
+    out.mkdir(mode=0o700)
+    (out / "boot").mkdir()
+    (out / "boot/vmlinux").write_bytes(inputs["vmlinux"])
+    with tempfile.TemporaryDirectory(dir=out) as temp:
+        tmp = Path(temp)
+        binary = build(tmp, args.registry, inputs["ubuntu.gz"])
+        guest = {}
+        for name in ("bin/busybox", "bin/vsock.ko", "bin/vmw_vsock_virtio_transport_common.ko",
+                     "bin/vmw_vsock_virtio_transport.ko", "etc/ssl/certs/ca-certificates.crt"):
+            blob = run("/usr/bin/tar", "-xOzf", "-", name, input=inputs["initrd.gz"])
+            if not blob:
+                raise ValueError("empty guest dependency")
+            guest[name] = (name == "bin/busybox", blob)
+        guest["init"] = (True, (ROOT / "cells-runtime/managed/init").read_bytes())
+        guest["bin/cells-guest"] = (True, (binary / "cells-guest").read_bytes())
+        initrd = gzip.compress(archive(guest), mtime=0)
+        host = {
+            "bin/busybox": guest["bin/busybox"],
+            "init": (True, (HERE / "init").read_bytes()),
+            "assets/host": (True, (binary / "host").read_bytes()),
+            "assets/empty.gz": (False, (binary / "empty.gz").read_bytes()),
+            ASSETS + "/initrd.gz": (False, initrd),
+        }
+        for asset in ("firecracker", "vmlinux", "ubuntu.gz"):
+            host[ASSETS + "/" + asset] = (asset == "firecracker", inputs[asset])
+        (out / "lab.cpio").write_bytes(archive(host))
+        entitlements = tmp / "entitlements.plist"
+        entitlements.write_bytes(plistlib.dumps({"com.apple.security.virtualization": True}))
+        run("clang", "-fobjc-arc", "-fblocks", "-Wall", "-Werror", "-framework", "Foundation",
+            "-framework", "Virtualization", HERE / "runner.m", "-o", out / "runner")
+        run("codesign", "--force", "--sign", "-", "--entitlements", entitlements, out / "runner")
+        built = fingerprint(out, expected=start)
+        (out / "checksums.json").write_text(json.dumps(built, sort_keys=True))
+        print("Verified both signatures and four base hashes. Test guest SHA-256",
+              hashlib.sha256(guest["bin/cells-guest"][1]).hexdigest())
+        print("Test initrd SHA-256", hashlib.sha256(initrd).hexdigest())
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    for option in ("stage", "receipt", "public", "boot", "registry", "output"):
+        parser.add_argument("--" + option, type=Path, required=True)
+    prepare(parser.parse_args())

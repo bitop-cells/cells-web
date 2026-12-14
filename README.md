@@ -232,6 +232,46 @@ It also withdraws approval in its disposable roster and checks that the
 runner can still stop and delete the Cell. The normal stack continues
 to test the 24-tool pilot build.
 
+### Verify agent terminals in Firecracker
+
+Use a Mac with nested virtualization support, the macOS SDK, local Docker
+Desktop and the PostgreSQL and hybrid curl prerequisites above. This lab
+boots a private Linux KVM host in memory. Firecracker runs as an
+unprivileged user inside it. Neither machine has an external network
+interface, shared directory or persistent disk. Run only one stack at a
+time. Use a private working directory outside the checkouts.
+
+Start with a trusted ARM64 worker release directory, its signed receipt,
+the separately pinned **public** keys, and the four boot files named in
+`boot.sha256`. The preparation script verifies both signatures and all
+four hashes. It uses the release kernel, Firecracker, BusyBox, guest
+modules, CA bundle and Ubuntu disk. It replaces init and the guest helper
+in a disposable initrd built from the current sibling sources. The test
+supervisor uses the actual managed configuration builder and dispatcher.
+Keep the lab private. Its derived artifacts are unsuitable for installation.
+
+Cache the pinned ARM64 Rust image from `tests/firecracker/prepare.py`
+and a matching Linux Cargo registry with `cache`, `index` and `src`
+before preparation. Builds have networking disabled. Supply only the
+registry directory. Run the following from cells-web with the paths set.
+
+```sh
+python3 -B tests/firecracker/prepare.py --stage "$worker" --receipt "$receipt" \
+  --public "$public" --boot "$boot" --registry "$registry" --output "$lab"
+CELLS_TEST_FIRECRACKER="$lab" ./check terminal
+python3 -B tests/terminal_idle.py "$lab"
+```
+
+Choose a new absolute path for `lab` and leave `CELLS_TEST_TERMINAL_GUEST`
+unset. Rebuild after a source change. The first test passes terminal
+requests over real vsock, checks Ctrl-C against a plain foreground job,
+restarts on the same scratch disk and verifies its removal. The second
+waits 128 seconds without sending a terminal request, checks job cleanup
+and reopens the operator terminal. Allow about three minutes for it.
+Both tests use fixture scheduling, membership and unit management.
+They do not enroll a worker, open a project connection or test fleet
+deployment. Remove the private lab directory after the runs.
+
 ### Verify the combined compute stack
 
 For one repeatable run, set `CELLS_TEST_PG_IMAGE` as above and

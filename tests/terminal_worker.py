@@ -1,4 +1,4 @@
-"""Simulated supervisor backed by a real, networkless Linux guest PTY per Cell."""
+"""Controlled test worker with a Linux PTY or a disposable Firecracker guest."""
 import json
 import os
 from pathlib import Path
@@ -23,18 +23,43 @@ def _exact(pipe, size, deadline):
     return data
 
 
+def _exchange(proc, args, timeout=6):
+    deadline = time.monotonic() + timeout
+    if args:
+        packet = json.dumps(args, separators=(",", ":")).encode()
+        assert len(packet) <= 8192
+        proc.stdin.write(len(packet).to_bytes(4, "big") + packet)
+        proc.stdin.flush()
+    size = int.from_bytes(_exact(proc.stdout, 4, deadline), "big")
+    assert 0 < size <= 98304
+    return json.loads(_exact(proc.stdout, size, deadline))
+
+
 class TerminalWorker(ComputeWorker):
-    def __init__(self, docker, image, cleanup, binary):
+    def __init__(self, docker, image, cleanup, binary, *, firecracker=False):
         super().__init__()
         self.docker, self.image = docker, image
         self.binary = Path(binary).resolve(strict=True)
-        assert self.binary.is_file() and os.access(self.binary, os.X_OK)
+        self.host = None
         self.tty_calls = []
         self.lose_next = False
         self.processes = {}
         cleanup.callback(self.close)
+        if firecracker:
+            from firecracker.prepare import verify
+            verify(self.binary)
+            self.host = subprocess.Popen(
+                [self.binary / "runner", self.binary / "boot/vmlinux", self.binary / "lab.cpio"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, env={}, cwd="/",
+            )
+            if _exchange(self.host, []) != "ready":
+                raise RuntimeError("Firecracker test host did not start")
+        else:
+            assert self.binary.is_file() and os.access(self.binary, os.X_OK)
 
     def _guest(self, cid):
+        if self.host:
+            return self.processes[cid][0]
         if cid not in self.processes:
             name = "cells-tty-test-" + secrets.token_hex(10)
             record = self.guests[cid]["record"]
@@ -71,13 +96,47 @@ class TerminalWorker(ComputeWorker):
             proc.stdout.close()
 
     def close(self):
+        if self.host:
+            proc = self.host
+            self.host = None
+            try:
+                if not self.processes and proc.poll() is None:
+                    if _exchange(proc, ["exit"]) != "finished" or proc.wait(timeout=6):
+                        raise RuntimeError("Firecracker test host did not stop")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                proc.stdin.close()
+                proc.stdout.close()
+            return
         for cid in list(self.processes):
             self._stop(cid)
+
+    def _lifecycle(self, op, args, record):
+        cid = record["id"]
+        if op in ("run", "start"):
+            assert not self.processes
+            assert (record["memory_mib"], record["disk_mib"], record["vcpu"]) == (512, 1024, 1)
+            command = (["run", cid, record["name"], record["network"], str(record["expires_at"])]
+                       if op == "run" else ["start", args[1]])
+            if _exchange(self.host, command, 35) != "booted":
+                raise RuntimeError("Firecracker guest did not boot")
+            self.processes[cid] = self.host, None
+        elif op in ("stop", "delete"):
+            if cid in self.processes:
+                if _exchange(self.host, ["stop", args[1]], 8) != "halted":
+                    raise RuntimeError("Firecracker guest did not halt")
+                self.processes.pop(cid)
+            if op == "delete" and _exchange(self.host, ["delete", args[1]]) != "removed":
+                raise RuntimeError("Firecracker scratch disk survived deletion")
 
     def handle(self, op, args, cells):
         if op != "tty":
             value, error = super().handle(op, args, cells)
-            if op in ("stop", "delete") and error is None:
+            if self.host and op in ("run", "start", "stop", "delete") and error is None:
+                self._lifecycle(op, args, value)
+            elif op in ("stop", "delete") and error is None:
                 self._stop(args[1].split("@")[0])
             return value, error
         self.tty_calls.append(tuple(args))
@@ -89,15 +148,7 @@ class TerminalWorker(ComputeWorker):
                 or args[2] not in {"agent-open", "agent-read", "agent-input",
                                    "agent-resize", "agent-close"}):
             return None, "invalid terminal target"
-        packet = json.dumps(args, separators=(",", ":")).encode()
-        assert len(packet) <= 8192
-        proc = self._guest(cid)
-        proc.stdin.write(len(packet).to_bytes(4, "big") + packet)
-        proc.stdin.flush()
-        deadline = time.monotonic() + 6
-        size = int.from_bytes(_exact(proc.stdout, 4, deadline), "big")
-        assert 0 < size <= 98304
-        result = json.loads(_exact(proc.stdout, size, deadline))
+        result = _exchange(self._guest(cid), args)
         if "error" in result:
             return None, "guest rejected terminal action"
         if self.lose_next:

@@ -16,12 +16,17 @@ case "${1:-full}" in
     controller_features=pg
     mcp_features=sandbox,probe
     if [[ $1 == terminal ]]; then
-      : "${CELLS_TEST_TERMINAL_GUEST:?Provide the disposable Linux tty-lab binary}"
-      [[ "$CELLS_TEST_TERMINAL_GUEST" = /* && -x "$CELLS_TEST_TERMINAL_GUEST" ]] || exit 2
+      if [[ -n ${CELLS_TEST_FIRECRACKER:-} ]]; then
+        [[ -z ${CELLS_TEST_TERMINAL_GUEST:-} && "$CELLS_TEST_FIRECRACKER" = /* &&
+           -x "$CELLS_TEST_FIRECRACKER/runner" ]] || exit 2
+      else
+        : "${CELLS_TEST_TERMINAL_GUEST:?Provide the disposable Linux tty-lab binary or set CELLS_TEST_FIRECRACKER}"
+        [[ "$CELLS_TEST_TERMINAL_GUEST" = /* && -x "$CELLS_TEST_TERMINAL_GUEST" ]] || exit 2
+      fi
       controller_features=terminal
       mcp_features=terminal,probe
     else
-      unset CELLS_TEST_TERMINAL_GUEST
+      unset CELLS_TEST_TERMINAL_GUEST CELLS_TEST_FIRECRACKER
     fi
     unset CELLS_TEST_FORWARD CELLS_TEST_RELAY
     unset CELLS_TEST_PLANNER CELLS_TEST_LARGE_PROJECT CELLS_TEST_PROJECT
@@ -66,6 +71,7 @@ cargo test --locked --quiet
 npm test
 node tests/boundaries.mjs
 python3 -B tests/test_compute_fixture.py
+python3 -B tests/test_firecracker.py
 if [[ ${1:-full} == fast ]]; then
   node_modules/.bin/tsc --noEmit
   exit 0

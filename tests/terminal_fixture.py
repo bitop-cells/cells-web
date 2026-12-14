@@ -192,11 +192,11 @@ def _direct_denials(tmp, api, curl, sql, worker, cell, terminal):
 
 
 def _withdraw(tmp, open_mcp, sql, worker, api, curl, restart):
-    # Only the disposable ledger models project approval. The shell container
-    # has no network and no project route is created.
+    # The project approval belongs to this disposable roster. Neither
+    # backend has an external NIC and no project route is created.
     with _client(tmp, open_mcp, "network", PROJECT_RUNNER) as client:
         created = client.call("create_cell", request_id=secrets.token_hex(16),
-                              ttl=300, network="project")
+                              ttl=300, network="project", **{"class": "nano"})
         _cell_core(created, network="project")
         cid = created["id"]
         cell = dict(cell_id=cid, generation=1)
@@ -232,6 +232,22 @@ def _withdraw(tmp, open_mcp, sql, worker, api, curl, restart):
           "denied direct and launcher calls, stop without guest exec and deletion.")
 
 
+def _ubuntu_interrupt(tty, client):
+    # The init shell starts the helper as a background job. Prove that a
+    # plain foreground process did not inherit ignored SIGINT. Observe the
+    # foreground group in /proc instead of racing sleep with a fixed delay.
+    wait_for_sleep = (
+        b"PROMPT_COMMAND='printf \"\\nexit-status:%s!\\n\" \"$?\"'; "
+        b"(for i in {1..200}; do read -r _ _ _ _ _ _ _ p _ </proc/self/stat; "
+        b"if [[ $(<\"/proc/$p/stat\") == \"$p (sleep) S \"* ]]; then "
+        b"printf 'running:%s!\\n' sleep; break; fi; sleep .01; done) & sleep 60\n"
+    )
+    tty.mutate(client, "input", data=_b64(wait_for_sleep))
+    tty.until(client, b"running:sleep!")
+    tty.mutate(client, "input", data=_b64(b"\x03"))
+    tty.until(client, b"exit-status:130!")
+
+
 def verify_terminal(tmp, open_mcp, sql, worker, api, curl, restart):
     """Run alone against an empty stack with a real offline guest shell."""
     started = time.monotonic()
@@ -244,7 +260,7 @@ def verify_terminal(tmp, open_mcp, sql, worker, api, curl, restart):
         while first.call("preview_cell", **spec)["decision"] != "fits":
             assert time.monotonic() < deadline, "terminal worker did not register"
             time.sleep(0.2)
-        created = first.call("create_cell", request_id=secrets.token_hex(16), ttl=300)
+        created = first.call("create_cell", request_id=secrets.token_hex(16), **spec)
         _cell_core(created)
         assert created["state"] == "running" and created["generation"] == 1
         cid = created["id"]
@@ -311,6 +327,8 @@ def verify_terminal(tmp, open_mcp, sql, worker, api, curl, restart):
         tty.until(fresh, b"waiting-42")
         tty.mutate(fresh, "input", data=_b64(b"\x03"))
         tty.until(fresh, b"caught-42")
+        if worker.host:
+            _ubuntu_interrupt(tty, fresh)
 
         # A command in the original shell spans at least two reads and
         # includes NUL and a non-UTF-8 byte. Check the entire byte stream.
@@ -319,6 +337,10 @@ def verify_terminal(tmp, open_mcp, sql, worker, api, curl, restart):
         ))
         stream = tty.until(fresh, b"\x00\xff:end")
         assert b"back:41:" + b"0" * 17000 + b"\x00\xff:end" in stream
+        if worker.host:
+            tty.mutate(fresh, "input", data=_b64(
+                b"printf 'retained:%s!\\n' \"$count\" > /work/check && cat /work/check\n"))
+            tty.until(fresh, b"retained:41!")
         # The guest wrote the close reply successfully. Lose it on the next hop.
         tty.mutate(fresh, "close", lose=True)
         assert tty.read(fresh) == (b"", True)
@@ -336,6 +358,9 @@ def verify_terminal(tmp, open_mcp, sql, worker, api, curl, restart):
         current = dict(cell_id=cid, generation=2)
         new = _Terminal(current, worker)
         new.mutate(fresh, "open", rows=24, cols=80)
+        if worker.host:
+            new.mutate(fresh, "input", data=_b64(b"cat /work/check\n"))
+            new.until(fresh, b"retained:41!")
         new.mutate(fresh, "input", data=_b64(b"printf 'generation:%s\\n' 2; exit 0\n"))
         new.until(fresh, b"generation:2", finish=True)
         assert new.read(fresh) == (b"", True)
@@ -357,6 +382,9 @@ def verify_terminal(tmp, open_mcp, sql, worker, api, curl, restart):
     for path in tmp.iterdir():
         if path.suffix in (".log", ".err", ".stderr") and not path.is_symlink() and path.is_file():
             _check_private(path.read_bytes(), path.name)
+    if worker.host:
+        print("PASS: Ubuntu Firecracker guest, vsock, SIGINT exit status 130, retained "
+              "scratch across boot, clean unmount and disposable disk removal.")
     print(
         "PASS: RC35 terminal reconnect, lost input, read and close replies, replay protection, "
         "resize, Ctrl-C, binary output, direct API, runner and generation isolation, private MCP logs and "
