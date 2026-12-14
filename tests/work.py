@@ -79,6 +79,8 @@ response = 200
 details = 200
 errors = []
 requests = []
+history_pages = {}
+session_csrf = "fixture"
 
 
 def intercept(route):
@@ -100,13 +102,18 @@ def intercept(route):
     if path == "/api/session":
         if not signed_in:
             return route.fulfill(status=401)
-        return route.fulfill(json=dict(name="Alex Morgan", csrf="fixture", admin=False))
+        return route.fulfill(json=dict(name="Alex Morgan", csrf=session_csrf, admin=False))
     if path == "/auth/logout":
         assert req.method == "POST" and req.headers["x-cells-csrf"] == "fixture"
         assert req.headers["origin"] == ORIGIN
         return route.fulfill(status=204)
     assert signed_in and req.method == "GET"
     assert req.headers["x-cells-csrf"] == "fixture"
+    if path in history_pages:
+        data = history_pages[path]
+        if data is None:
+            return route.fulfill(status=403)
+        return route.fulfill(json=data)
     if path == "/api/tasks":
         if response != 200:
             return route.fulfill(status=response)
@@ -466,6 +473,93 @@ with sync_playwright() as pw:
     page.clock.fast_forward(5100)
     expect(page.get_by_text("Cell released", exact=True)).to_be_visible()
     expect(output).to_have_count(0)
+    # Small pages keep the five-page history boundary visible in the fixture.
+    cursor = TASKS[-1]["task_id"]
+    for n in range(2, 7):
+        run = dict(
+            TASKS[2],
+            task_id=f"{n:032x}",
+            project="Nightly checks",
+            agent="Archive runner",
+            state="failed" if n == 3 else "succeeded",
+            created_at=NOW - n * 86400 - 10,
+            updated_at=NOW - n * 86400,
+        )
+        batch = {"tasks": [run]}
+        history_pages["/api/tasks/before/" + cursor] = batch
+        cursor = run["task_id"]
+        if n < 6:
+            batch["next_before"] = cursor
+
+    def task_reads():
+        return [p for p in requests if p.startswith("/api/tasks")]
+
+    paths = list(history_pages)
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.reload()
+    expect(rows).to_have_count(6)
+    page.get_by_role("button", name="Older tasks", exact=True).click()
+    nightly = project_list.get_by_role("button", name="Nightly checks")
+    nightly.click()
+    views.filter(has_text="Finished").click()
+    search.fill("Archive")
+    expect(rows).to_have_count(1)
+    history = page.get_by_role("button", name="Search history", exact=True)
+    more = page.get_by_role("button", name="Load older tasks", exact=True)
+    back = page.get_by_role("button", name="Back to page", exact=True)
+    requests.clear()
+    history.focus()
+    history.press("Enter")
+    expect(rows).to_have_count(3)
+    expect(nightly).to_have_text("Nightly checks 3")
+    expect(views).to_have_text(["All 4", "Needs attention 1", "In progress 0", "Finished 3"])
+    expect(more).to_be_enabled()
+    # No reports, no speculative sixth page and no polling of the snapshot.
+    page.clock.fast_forward(15100)
+    assert task_reads() == ["/api/tasks", *paths[:4]]
+    widths("history")
+    page.set_viewport_size({"width": 320, "height": 850})
+    expect(picker).to_have_value("Nightly checks")
+    more.press("Enter")
+    expect(rows).to_have_count(4)
+    expect(more).to_have_count(0)
+    assert task_reads() == ["/api/tasks", *paths]
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    # A fresh snapshot starts at the newest page and reflects changed data.
+    history_pages[paths[3]]["tasks"][0]["state"] = "failed"
+    requests.clear()
+    page.get_by_role("button", name="Refresh history", exact=True).click()
+    expect(rows).to_have_count(2)
+    expect(more).to_be_enabled()
+    assert task_reads() == ["/api/tasks", *paths[:4]]
+    back.press("Enter")
+    expect(page.get_by_text("Page 2", exact=True)).to_be_visible()
+    expect(rows).to_have_count(1)
+    expect(picker).to_have_value("Nightly checks")
+    expect(search).to_have_value("Archive")
+    expect(views.filter(has_text="Finished")).to_have_attribute("aria-pressed", "true")
+    history.click()
+    expect(rows).to_have_count(2)
+    history_pages[paths[4]] = None
+    more.click()
+    expect(login).to_be_visible()
+    expect(page.get_by_role("alert")).to_contain_text("Access to your workspace was denied")
+    expect(rows).to_have_count(0)
+    expect(picker).to_have_count(0)
+    # Replacing a session in another tab must revoke an idle snapshot too.
+    page.reload()
+    expect(rows).to_have_count(6)
+    history.click()
+    expect(rows).to_have_count(10)
+    session_csrf = "another-session"
+    requests.clear()
+    page.clock.fast_forward(15100)
+    expect(login).to_be_visible()
+    expect(rows).to_have_count(0)
+    assert "/api/session" in requests and not task_reads()
+    session_csrf = "fixture"
+    history_pages.clear()
+    print("PASS: bounded history, cross-page filters, refresh and denial")
     TASKS.clear()
     page.reload()
     expect(page.get_by_text("No tasks yet")).to_be_visible()

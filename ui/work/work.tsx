@@ -1,6 +1,7 @@
 import { Spaces } from "../space";
-import { useState, useEffect } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { portalRequest } from "../session";
+import { useState, useEffect, useRef } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Bot,
   ArrowLeft,
@@ -10,6 +11,7 @@ import {
   CircleDashed,
   Clock3,
   FolderOpen,
+  History,
   GitCommitHorizontal,
   LogOut,
   RefreshCw,
@@ -26,6 +28,7 @@ import {
   Unavailable,
   type Filter,
   type Session,
+  session,
   group,
   groups,
   states,
@@ -38,6 +41,15 @@ import {
   facets,
   submissionLabel,
 } from "./tasks";
+import { type Snapshot, describe, extend, snapshotTime } from "./snapshot";
+
+// A history snapshot replaces the live page until the reader goes back.
+type Archive = {
+  snapshot?: Snapshot;
+  busy: boolean;
+  failed: boolean;
+  restore: { filter: Filter; search: string; project: string | null };
+};
 
 const glyphs = {
   queued: Clock3,
@@ -54,7 +66,7 @@ const emptyTitles = {
   finished: "No finished tasks",
 };
 
-function Summary({ tasks, paged }: { tasks: Task[]; paged: boolean }) {
+function Summary({ tasks, scope }: { tasks: Task[]; scope: string }) {
   const attention = tasks.filter((t) => group(t) === "attention").length;
   const active = tasks.filter((t) => group(t) === "active").length;
   if (!tasks.length) return <>Tasks from your agents will appear here.</>;
@@ -70,15 +82,13 @@ function Summary({ tasks, paged }: { tasks: Task[]; paged: boolean }) {
   if (!parts.length)
     return (
       <>
-        {paged
-          ? "Nothing needs attention on this page."
-          : "You’re all caught up."}
+        {scope ? `Nothing needs attention${scope}.` : "You’re all caught up."}
       </>
     );
   return (
     <>
       {parts.join(" and ")}
-      {paged ? " on this page." : "."}
+      {scope}.
     </>
   );
 }
@@ -88,12 +98,14 @@ function Row({
   open,
   solo,
   csrf,
+  frozen,
   toggle,
 }: {
   task: Task;
   open: boolean;
   solo: boolean;
   csrf: string;
+  frozen?: string;
   toggle: () => void;
 }) {
   const Icon = glyphs[t.state];
@@ -155,6 +167,11 @@ function Row({
         </span>
         <ChevronDown className="chevron" size={18} />
       </button>
+      {open && frozen && (
+        <p className="liveNote">
+          Live details below. The row above is from the {frozen} snapshot.
+        </p>
+      )}
       {open && <TaskDetails id={t.task_id} summary={t} csrf={csrf} />}
     </li>
   );
@@ -172,10 +189,28 @@ export function Work({ me, signOut }: { me: Session; signOut: () => void }) {
   }, []);
   const [history, setHistory] = useState<string[]>([]);
   const before = history.at(-1);
+  const [archive, setArchive] = useState<Archive | null>(null);
   const tasks = useQuery({
-    enabled: !linked,
+    // History replaces the live list, but session expiry still applies.
+    enabled: !linked && !archive,
     queryKey: ["tasks", before],
     queryFn: ({ signal }) => loadTasks(me.csrf, signal, before),
+  });
+  useQuery({
+    enabled: Boolean(archive),
+    queryKey: ["history-session"],
+    queryFn: async ({ signal }) => {
+      const response = await portalRequest("session", signal);
+      if (!response.ok) throw new Unavailable(response.status);
+      const current = session.safeParse(await response.json());
+      if (
+        !current.success ||
+        current.data.csrf !== me.csrf ||
+        current.data.name !== me.name
+      )
+        throw new Unavailable(403);
+      return true;
+    },
   });
   const [filter, setFilter] = useState<Filter>("all");
   const [search, setSearch] = useState("");
@@ -186,14 +221,82 @@ export function Work({ me, signOut }: { me: Session; signOut: () => void }) {
     tasks.data !== undefined &&
     tasks.error instanceof Unavailable &&
     tasks.error.status >= 500;
-  const data = !tasks.isError || stale ? tasks.data?.tasks : undefined;
+  const snapshot = archive?.snapshot;
+  const data = archive
+    ? snapshot?.tasks
+    : !tasks.isError || stale
+      ? tasks.data?.tasks
+      : undefined;
   const older = tasks.data?.next_before;
   function changePage(cursors: string[]) {
     setOpen(null);
     setHistory(cursors);
     window.scrollTo(0, 0);
   }
-  // Every count below describes the loaded page, never the whole history.
+  const client = useQueryClient();
+  const run = useRef(0);
+  // History loads run through the query cache so a lost session ends the
+  // page the same way as any other request, and leaving aborts the request.
+  async function loadHistory(from?: Snapshot) {
+    const id = ++run.current;
+    if (!from) setOpen(null);
+    setArchive((a) => ({
+      restore: a?.restore ?? { filter, search, project },
+      snapshot: from,
+      busy: true,
+      failed: false,
+    }));
+    try {
+      await client.cancelQueries({ queryKey: ["history"] });
+      const loaded = await client.fetchQuery({
+        queryKey: ["history", id],
+        retry: false,
+        gcTime: 0,
+        queryFn: ({ signal }) =>
+          extend((cursor) => loadTasks(me.csrf, signal, cursor), from),
+      });
+      if (run.current === id)
+        setArchive((a) => a && { ...a, snapshot: loaded, busy: false });
+    } catch {
+      // Never keep summaries the session may no longer be allowed to see.
+      if (run.current === id) {
+        setOpen(null);
+        setArchive(
+          (a) => a && { ...a, snapshot: undefined, busy: false, failed: true },
+        );
+      }
+    }
+  }
+  function leaveHistory() {
+    run.current++;
+    void client.cancelQueries({ queryKey: ["history"] });
+    if (archive) {
+      setFilter(archive.restore.filter);
+      setSearch(archive.restore.search);
+      setProject(archive.restore.project);
+    }
+    setOpen(null);
+    setArchive(null);
+    window.scrollTo(0, 0);
+  }
+  useEffect(
+    () => () => {
+      run.current++;
+      void client.cancelQueries({ queryKey: ["history"] });
+    },
+    [client],
+  );
+  const banner = useRef<HTMLElement>(null);
+  const entry = useRef<HTMLButtonElement>(null);
+  const inHistory = Boolean(archive);
+  const wasInHistory = useRef(false);
+  useEffect(() => {
+    if (inHistory) banner.current?.focus();
+    else if (wasInHistory.current) entry.current?.focus();
+    wasInHistory.current = inHistory;
+  }, [inHistory]);
+  // Every count below describes the loaded page or snapshot, never the
+  // whole history.
   const paged = Boolean(before || older);
   const found = (data ?? []).filter((t) => matches(t, search));
   const counts = facets(found, filter, project);
@@ -202,6 +305,7 @@ export function Work({ me, signOut }: { me: Session; signOut: () => void }) {
     .filter((t) => filter === "all" || group(t) === filter)
     .sort((a, b) => b.updated_at - a.updated_at);
   const narrowed = Boolean(search || project || filter !== "all");
+  const scope = archive ? " in loaded history" : paged ? " on this page" : "";
   function reset() {
     setSearch("");
     setFilter("all");
@@ -251,29 +355,52 @@ export function Work({ me, signOut }: { me: Session; signOut: () => void }) {
               <div>
                 <h1>My work</h1>
                 <p>
-                  {data && narrowed && !shown.length ? (
+                  {archive && !snapshot ? (
+                    "Task history"
+                  ) : data && narrowed && !shown.length ? (
                     "No tasks match these filters."
                   ) : (
-                    <Summary tasks={shown} paged={paged || narrowed} />
+                    <Summary
+                      tasks={shown}
+                      scope={scope || (narrowed ? " on this page" : "")}
+                    />
                   )}
                 </p>
               </div>
-              <div className="search">
-                <Search size={17} />
-                <input
-                  type="search"
-                  name="search"
-                  aria-label="Search tasks"
-                  placeholder={paged ? "Search this page" : "Search tasks"}
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                />
-                {search && (
+              <div className="find">
+                <div className="search">
+                  <Search size={17} />
+                  <input
+                    type="search"
+                    name="search"
+                    aria-label="Search tasks"
+                    placeholder={
+                      archive
+                        ? "Search loaded history"
+                        : paged
+                          ? "Search this page"
+                          : "Search tasks"
+                    }
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                  />
+                  {search && (
+                    <button
+                      aria-label="Clear search"
+                      onClick={() => setSearch("")}
+                    >
+                      <X size={16} />
+                    </button>
+                  )}
+                </div>
+                {paged && data && !archive && (
                   <button
-                    aria-label="Clear search"
-                    onClick={() => setSearch("")}
+                    ref={entry}
+                    className="deeper"
+                    onClick={() => void loadHistory()}
                   >
-                    <X size={16} />
+                    <History size={15} aria-hidden="true" />
+                    Search history
                   </button>
                 )}
               </div>
@@ -291,16 +418,66 @@ export function Work({ me, signOut }: { me: Session; signOut: () => void }) {
                 </aside>
               )}
               <div className="list">
-                {stale && (
+                {archive && (
+                  <section
+                    className="snapshot"
+                    aria-label="Task history"
+                    tabIndex={-1}
+                    ref={banner}
+                  >
+                    {archive.failed ? (
+                      <p role="alert" className="warning">
+                        We couldn’t load your history. Nothing from it is shown.
+                      </p>
+                    ) : (
+                      <p role="status">
+                        {archive.busy
+                          ? snapshot
+                            ? "Loading older tasks…"
+                            : "Loading history…"
+                          : snapshot && (
+                              <>
+                                {describe(snapshot)} Rows here don’t update.
+                                Open a task for its live details.
+                              </>
+                            )}
+                      </p>
+                    )}
+                    <div className="snapshotActions">
+                      {snapshot?.next && !snapshot.capped && (
+                        <button
+                          disabled={archive.busy}
+                          onClick={() => void loadHistory(snapshot)}
+                        >
+                          Load older tasks
+                        </button>
+                      )}
+                      {(snapshot || archive.failed) && (
+                        <button
+                          disabled={archive.busy}
+                          onClick={() => void loadHistory()}
+                        >
+                          <RefreshCw size={14} aria-hidden="true" />
+                          Refresh history
+                        </button>
+                      )}
+                      <button onClick={leaveHistory}>
+                        <ArrowLeft size={14} aria-hidden="true" />
+                        Back to page
+                      </button>
+                    </div>
+                  </section>
+                )}
+                {!archive && stale && (
                   <p role="alert" className="warning">
                     Update failed. Showing the last known task status.
                   </p>
                 )}
-                {tasks.isPending ? (
+                {archive && !snapshot ? null : !archive && tasks.isPending ? (
                   <div className="empty" role="status">
                     Loading your tasks…
                   </div>
-                ) : tasks.isError && !stale ? (
+                ) : !archive && tasks.isError && !stale ? (
                   <div className="empty">
                     <p role="alert">We couldn’t load your tasks.</p>
                     <button onClick={() => tasks.refetch()}>Try again</button>
@@ -312,7 +489,7 @@ export function Work({ me, signOut }: { me: Session; signOut: () => void }) {
                         {shown.length} {shown.length === 1 ? "task" : "tasks"}
                         {project && ` in ${project}`}
                         {search.trim() && ` matching “${search.trim()}”`}
-                        {paged && " on this page"}
+                        {scope}
                       </p>
                       {narrowed && (
                         <button onClick={reset}>
@@ -341,6 +518,7 @@ export function Work({ me, signOut }: { me: Session; signOut: () => void }) {
                                   task={t}
                                   csrf={me.csrf}
                                   solo={project !== null}
+                                  frozen={snapshot && snapshotTime(snapshot)}
                                   open={open === t.task_id}
                                   toggle={() =>
                                     setOpen(
@@ -364,14 +542,18 @@ export function Work({ me, signOut }: { me: Session; signOut: () => void }) {
                         : filter !== "all"
                           ? emptyTitles[filter]
                           : project
-                            ? paged
-                              ? "No tasks from this project on this page"
-                              : "No tasks from this project"
+                            ? "No tasks from this project" + scope
                             : "No tasks yet"}
                     </h2>
                     {narrowed ? (
                       <>
-                        {paged && <p>Other pages may hold tasks that match.</p>}
+                        {archive
+                          ? snapshot?.next && (
+                              <p>Older tasks that aren’t loaded may match.</p>
+                            )
+                          : paged && (
+                              <p>Other pages may hold tasks that match.</p>
+                            )}
                         <button onClick={reset}>Show all tasks</button>
                       </>
                     ) : (
@@ -379,7 +561,7 @@ export function Work({ me, signOut }: { me: Session; signOut: () => void }) {
                     )}
                   </section>
                 )}
-                {data && (
+                {data && !archive && (
                   <footer>
                     {paged && <span>Page {history.length + 1}</span>}
                     {before && (

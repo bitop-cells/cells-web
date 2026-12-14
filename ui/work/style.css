@@ -271,6 +271,57 @@ footer button:hover {
   background: var(--surface);
   font-size: 14px;
 }
+.find {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  width: min(340px, 100%);
+  align-self: flex-end;
+}
+.find .search {
+  width: 100%;
+}
+.deeper {
+  min-height: 32px;
+  font-size: 13px;
+}
+.snapshot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 20px;
+  margin-bottom: 14px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--blue);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--soft);
+  font-size: 13px;
+}
+.snapshot:focus {
+  outline: 0;
+}
+.snapshot p {
+  flex: 1 1 320px;
+  min-height: 20px;
+}
+.snapshotActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 18px;
+}
+.snapshotActions button {
+  min-height: 36px;
+  font-size: 13px;
+}
+.liveNote {
+  margin: 0 16px 12px 60px;
+  color: var(--soft);
+  font-size: 13px;
+}
 .search input {
   width: 100%;
   min-width: 0;
@@ -892,9 +943,21 @@ footer button {
     align-items: stretch;
     flex-direction: column;
   }
+  .find {
+    width: 100%;
+    align-self: stretch;
+    align-items: flex-start;
+  }
   .search {
     width: 100%;
     font-size: 16px;
+  }
+  .deeper,
+  .snapshotActions button {
+    min-height: 44px;
+  }
+  .liveNote {
+    margin: 0 14px 10px;
   }
   .rail {
     border: 0;

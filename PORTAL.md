@@ -12,9 +12,19 @@ an upstream identity. Files in the web distribution must be public assets.
 
 **My work** groups the current page by what needs attention, what is in
 progress and what finished. Choose a project in the sidebar or the phone
-picker. Search, project names and counts use the loaded page only.
+picker. By default search, project names and counts use the current page.
 Filters persist while paging and reset on reload. Submission time includes
 queueing. A successful result can still need attention if cleanup is uncertain.
+
+**Search history** starts at the newest page and reads up to five
+pages of summaries at a time. It uses the same owner-scoped task list
+and opaque cursors. **Load older tasks** extends the search through
+at most 20 pages or 2,000 summaries. Counts refer to loaded tasks.
+The snapshot is collected across separate requests. Changes between
+reads can make its rows differ in age. **Refresh history** starts over.
+**Back to page** restores the original filters and live page.
+While summaries stay fixed, session checks continue every 15 seconds.
+Task detail still requires a separate authorized request.
 
 ## Identity contract
 

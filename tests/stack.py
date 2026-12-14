@@ -641,7 +641,7 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         if os.environ.get("CELLS_TEST_PORTAL") == "1":
             from portal_fixture import verify_portal
 
-            verify_portal(tmp, root, env, api, task_id, other, cleanup, stop, port)
+            verify_portal(tmp, root, env, api, task_id, other, cleanup, stop, port, sql)
             for name in ["fleet-one", "fleet-two"]:
                 assert (
                     sql(

@@ -90,7 +90,38 @@ class Silent(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def verify_portal(tmp, root, env, api, task_id, other, cleanup, stop, port):
+def verify_history(page, sql):
+    # Seed only the isolated ledger. Cross the 100-row API and five-page
+    # browser boundaries without launching hundreds of fixture guests.
+    assert sql("""
+        INSERT INTO tasks(task_id,owner_id,agent,runner,project,revision,
+            plan_sha256,resources,expires_at,created_at,updated_at,
+            finished_at,state,cleanup)
+        SELECT md5('history-'||i),'member-one','archive-agent','archive-runner',
+            CASE WHEN i=501 THEN 'history-tail' ELSE 'archive' END,
+            repeat('a',40),repeat('b',64),'{"class":"nano","image":"busybox","ttl":60}',
+            now()-interval '1 day',at_time,at_time,at_time,'cancelled','not_needed'
+        FROM (SELECT i, now()-interval '2 days'-i*interval '1 second' AS at_time
+              FROM generate_series(1,501) i) archived
+    """) == "INSERT 0 501"
+    page.reload()
+    rows = page.locator("li.row")
+    expect(rows).to_have_count(100)
+    page.get_by_role("searchbox").fill("history-tail")
+    expect(rows).to_have_count(0)
+    page.get_by_role("button", name="Search history", exact=True).click()
+    more = page.get_by_role("button", name="Load older tasks", exact=True)
+    expect(more).to_be_enabled()
+    expect(rows).to_have_count(0)
+    more.click()
+    expect(rows).to_have_count(1)
+    expect(rows.first).to_contain_text("history-tail")
+    page.get_by_role("button", name="Back to page", exact=True).click()
+    expect(rows).to_have_count(0)
+    print("PASS: owner-scoped search reaches page six through the personal portal and real ledger.")
+
+
+def verify_portal(tmp, root, env, api, task_id, other, cleanup, stop, port, sql):
     ctx, pin = certificates(tmp)
     backend = port()
     signing = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -309,8 +340,11 @@ def verify_portal(tmp, root, env, api, task_id, other, cleanup, stop, port):
                 rows.filter(has_text="test.sh").first.get_by_role("button").click()
                 page.locator("summary").filter(has_text="report.txt").click()
                 expect(page.get_by_text("All checks passed")).to_be_visible()
+                if "cells-admins" in groups:
+                    verify_history(page, sql)
             else:
                 expect(page.get_by_text("No tasks yet")).to_be_visible()
+                expect(page.get_by_role("button", name="Search history")).to_have_count(0)
                 codes = page.evaluate(
                     """async ids=>{
                   const s=await (await fetch('/api/session')).json();
