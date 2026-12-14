@@ -8,7 +8,17 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from compute_fixture import CELL_ID_RE, CHUNK, ComputeWorker, GuestComputeWorker, prepare_compute
+from compute_fixture import (
+    CELL_ID_RE,
+    CHUNK,
+    NET_OWNER,
+    NET_RUNNER,
+    ComputeWorker,
+    GuestComputeWorker,
+    _assert_cells_match,
+    _cell_core,
+    prepare_compute,
+)
 
 
 class ComputeFixtureTests(unittest.TestCase):
@@ -95,6 +105,53 @@ class ComputeFixtureTests(unittest.TestCase):
         self.assertEqual(err, "cell not found")
         self.assertIn(rec2["id"], cells)
 
+    def test_worker_simulated_internet_network(self):
+        worker = ComputeWorker()
+        cells = {}
+
+        def run(*flags):
+            return worker.handle("run", ["run", "sandbox-" + secrets.token_hex(6), "--ttl", "300", *flags], cells)
+
+        online, err = run("--class", "micro", "--image", "ubuntu:24.04", "--network", "internet")
+        self.assertIsNone(err)
+        self.assertEqual(online["network"], "internet")
+        isolated, err = run("--image", "ubuntu:24.04", "--network", "none")
+        self.assertIsNone(err)
+        # Only Ubuntu gets internet; unknown wire values never launch.
+        for flags in (
+            ("--image", "busybox", "--network", "internet"),
+            ("--image", "ubuntu:24.04", "--network", "private"),
+            ("--image", "ubuntu:24.04", "--network", "isolated"),
+            ("--image", "ubuntu:24.04", "--network", "Internet"),
+        ):
+            self.assertEqual(run(*flags), (None, "launch policy rejected"), flags)
+        self.assertEqual([f["--network"] for f in worker.launches], ["internet", "none"])
+
+        def probe(cell, gen=1):
+            r, err = worker.handle("exec", ["exec", f"{cell['id']}@{gen}", "network-probe"], cells)
+            self.assertIsNone(err)
+            return r["output"].strip()
+
+        self.assertEqual((probe(online), probe(isolated)), ("internet", "none"))
+        worker.handle("stop", ["stop", f"{online['id']}@1"], cells)
+        restarted, err = worker.handle("start", ["start", f"{online['id']}@1"], cells)
+        self.assertEqual((err, restarted["network"], probe(online, 2)), (None, "internet", "internet"))
+        _cell_core(restarted, network="internet")
+        _assert_cells_match(restarted, online, generation=2)
+        with self.assertRaises(AssertionError):
+            _cell_core(restarted)  # Default expectation stays offline.
+        with self.assertRaises(AssertionError):
+            _assert_cells_match(dict(restarted, network="none"), online, generation=2)
+
+        # A real fixture container has no network: refuse before Docker is touched.
+        guest = GuestComputeWorker(["false"], "unused", None)
+        self.assertEqual(
+            ComputeWorker._run(guest, ["run", "sandbox-444444444444", "--image", "ubuntu:24.04",
+                                       "--ttl", "300", "--network", "internet"], {}),
+            (None, "launch policy rejected"),
+        )
+        self.assertFalse(guest.launches or guest.guests)
+
     def test_guest_worker_chunked_put_get_and_split_exec(self):
         with tempfile.TemporaryDirectory() as d:
             worker = GuestComputeWorker(["true"], "unused", None)
@@ -155,6 +212,7 @@ class ComputeFixtureTests(unittest.TestCase):
             self.assertEqual(accounts["compute-one"], {"kind": "service", "role": "runner", "quota": 2})
             self.assertEqual(accounts["compute-two"], {"kind": "service", "role": "runner", "quota": 2})
             self.assertEqual(accounts["compute-task"], {"kind": "service", "role": "runner", "quota": 1})
+            self.assert_network_runner(accounts, grant_owners={"compute-owner"})
             grants = json.loads(Path(env["CELLS_TASK_GRANTS"]).read_text())
             self.assertEqual(len(grants), 1)
             plan = grants[0]["plan"]
@@ -176,6 +234,23 @@ class ComputeFixtureTests(unittest.TestCase):
             self.assertEqual(task_worker, "builder")
             self.assertEqual(env["CELLS_TASK_GRANTS"], "/existing/grants.json")
             self.assertNotIn("compute-task", accounts)
+            self.assert_network_runner(accounts, grant_owners=set())
+
+    def assert_network_runner(self, accounts, *, grant_owners):
+        # One extra dedicated runner opts in; its member is new and passive.
+        self.assertEqual(
+            accounts[NET_RUNNER],
+            {"kind": "service", "role": "runner", "quota": 2,
+             "compute_owner": NET_OWNER, "compute_network": "internet"},
+        )
+        self.assertEqual(accounts[NET_OWNER], {"kind": "user", "role": "member", "quota": 0})
+        self.assertNotEqual(NET_OWNER, NET_RUNNER)
+        self.assertNotIn(NET_OWNER, grant_owners)
+        opted = sorted(n for n, a in accounts.items() if "compute_network" in a)
+        self.assertEqual(opted, [NET_RUNNER])
+        for name in ("compute-one", "compute-two"):
+            self.assertNotIn("compute_network", accounts[name])
+            self.assertNotEqual(accounts[name].get("compute_owner"), NET_OWNER)
 
 
 if __name__ == "__main__":

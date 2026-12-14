@@ -68,7 +68,13 @@ def _parse_mib(raw, suffix, scale):
 
 
 class ComputeWorker:
-    """In-memory multi-guest worker substitute for simultaneous Cells."""
+    """In-memory multi-guest worker substitute for simultaneous Cells.
+
+    Networking is simulated: an "internet" guest only records the wire value
+    and answers the `network-probe` command. Nothing is ever connected.
+    """
+
+    NETWORKS = ("none", "internet")
 
     def __init__(self):
         self.launches = []
@@ -136,7 +142,8 @@ class ComputeWorker:
         if (
             cell_class not in ("nano", "micro")
             or image not in ("ubuntu:24.04", "busybox")
-            or network != "none"
+            or network not in self.NETWORKS
+            or (network == "internet" and image != "ubuntu:24.04")
             or not (15 <= ttl <= 3600)
         ):
             return None, "launch policy rejected"
@@ -182,6 +189,9 @@ class ComputeWorker:
                 break
             if part in ("hostname", "cell-id"):
                 out.append(cid + "\n")
+                continue
+            if part == "network-probe":
+                out.append(guest["record"]["network"] + "\n")
                 continue
             if part == "ls":
                 names = sorted(guest["files"])
@@ -274,6 +284,8 @@ class GuestComputeWorker(ComputeWorker):
     48 KiB chunks appended to .cells-upload-<sha256>, verified, then linked.
     """
 
+    NETWORKS = ("none",)  # Real fixture containers never get a network.
+
     def __init__(self, docker, image, cleanup):
         super().__init__()
         self.docker, self.image, self.cleanup = docker, image, cleanup
@@ -362,11 +374,29 @@ class GuestComputeWorker(ComputeWorker):
         ), None
 
 
+NET_RUNNER = "compute-net"
+NET_OWNER = "compute-net-owner"
+
+
 def prepare_compute(tmp, env, accounts, provision, *, durable):
-    """Provision dedicated multi-Cell compute runners and a task-granted runner for denial tests."""
+    """Provision dedicated multi-Cell compute runners and a task-granted runner for denial tests.
+
+    RC24: one extra dedicated runner opts into internet egress. It names its own
+    member so existing member workspaces and portal expectations stay unchanged.
+    """
     for name in ("compute-one", "compute-two"):
         provision(name)
         accounts[name] = dict(kind="service", role="runner", quota=2)
+    provision(NET_OWNER)
+    accounts[NET_OWNER] = dict(kind="user", role="member", quota=0)
+    provision(NET_RUNNER)
+    accounts[NET_RUNNER] = dict(
+        kind="service",
+        role="runner",
+        quota=2,
+        compute_owner=NET_OWNER,
+        compute_network="internet",
+    )
     if durable:
         return "builder"
     provision("compute-owner")
@@ -401,26 +431,27 @@ def prepare_compute(tmp, env, accounts, provision, *, durable):
     return "compute-task"
 
 
-def _cell_core(cell):
+def _cell_core(cell, *, network="none", image="ubuntu:24.04"):
     for field in CORE_CELL_FIELDS:
         assert field in cell, (field, cell)
     assert CELL_ID_RE.match(cell["id"]), cell
     assert isinstance(cell["generation"], int) and cell["generation"] >= 1, cell
     assert cell["state"] in ("running", "stopped"), cell
-    assert cell["image"] == "ubuntu:24.04", cell
-    assert cell["network"] == "none", cell
+    assert cell["image"] == image, cell
+    assert cell["network"] == network, cell
     assert isinstance(cell["expires_at"], int) and cell["expires_at"] > 0, cell
     assert isinstance(cell["max_run_seconds"], int) and cell["max_run_seconds"] > 0, cell
     return {field: cell[field] for field in CORE_CELL_FIELDS}
 
 
 def _assert_cells_match(observed, expected, *, state=None, generation=None):
-    expected_core = _cell_core(expected)
+    shape = dict(network=expected.get("network"), image=expected.get("image"))
+    expected_core = _cell_core(expected, **shape)
     if state is not None:
         expected_core["state"] = state
     if generation is not None:
         expected_core["generation"] = generation
-    observed_core = _cell_core(observed)
+    observed_core = _cell_core(observed, **shape)
     assert observed_core == expected_core, (observed_core, expected_core)
     if "name" in observed and "name" in expected:
         assert observed["name"] == expected["name"], (observed, expected)
@@ -985,6 +1016,147 @@ def verify_compute(tmp, open_mcp, sql, worker, task_worker):
     )
 
 
+def _launched(worker, cell):
+    """The wire flags the simulated worker received for one Cell."""
+    (flags,) = [f for f in worker.launches if f["id"] == cell["id"]]
+    return flags
+
+
+def verify_compute_network(tmp, open_mcp, sql, worker):
+    """RC24: controller-authorized internet egress for one opted-in dedicated runner.
+
+    The worker is simulated. Wire values are checked on the launch flags and the
+    guest only reports its recorded network through `network-probe`.
+    """
+    owner_ops = f"select count(*) from operations where actor='{NET_OWNER}'"
+    owner_ops_before = sql(owner_ops)
+    runs = (
+        "select count(*) from operations where actor='{}' and verb='run' and state='ok'"
+    )
+    net_runs_before = int(sql(runs.format(NET_RUNNER)))
+    one_runs_before = int(sql(runs.format("compute-one")))
+    assert not worker.launches and not worker.guests
+
+    # 1. The opted-in runner launches with the full multi-Cell tool set.
+    net = _Client(*open_mcp(compute=_mkdir_private(tmp / "compute-net-a"), principal=NET_RUNNER))
+    assert {t["name"] for t in net.tools()} >= EXPECTED_TOOLS
+    assert _parse_inventory(net.call("list_cells")) == {}
+
+    # 2. Refusals before any claim or worker launch: unknown wire values,
+    #    BusyBox and arm64 never get internet.
+    for value in ("private", "packages", "INTERNET", "", "bridge"):
+        net.call("create_cell", deny=True, request_id=secrets.token_hex(16), ttl=300, network=value)
+    net.call("create_cell", deny=True, request_id=secrets.token_hex(16), ttl=300,
+             network="internet", image="busybox")
+    net.call("create_cell", deny=True, request_id=secrets.token_hex(16), ttl=300,
+             network="internet", arch="arm64")
+    assert not worker.launches, worker.launches
+    assert int(sql(runs.format(NET_RUNNER))) == net_runs_before
+
+    # 3. Default for amd64 Ubuntu on the enabled runner is internet.
+    req_online = secrets.token_hex(16)
+    online = net.call("create_cell", request_id=req_online, ttl=300)
+    _cell_core(online, network="internet")
+    assert online["state"] == "running" and online["generation"] == 1, online
+    assert _launched(worker, online)["--network"] == "internet"
+    assert _launched(worker, online)["--image"] == "ubuntu:24.04"
+    assert net.run(online["id"], 1, "probe-online", "network-probe") == "internet"
+    _assert_cells_match(net.call("sandbox_status", cell_id=online["id"]), online)
+
+    # 4. Explicit isolation maps to the wire value none on the same runner.
+    req_isolated = secrets.token_hex(16)
+    isolated = net.call("create_cell", request_id=req_isolated, ttl=300, network="isolated")
+    _cell_core(isolated, network="none")
+    assert _launched(worker, isolated)["--network"] == "none"
+    assert net.run(isolated["id"], 1, "probe-isolated", "network-probe") == "none"
+    # Quota two is full; a third launch and a replayed request are refused.
+    net.call("create_cell", deny=True, request_id=secrets.token_hex(16), ttl=300)
+    net.call("create_cell", deny=True, request_id=req_online, ttl=300, network="internet")
+    assert len(worker.launches) == 2
+    assert set(_parse_inventory(net.call("list_cells"))) == {online["id"], isolated["id"]}
+
+    # 5. Stop and restart keep the recorded network and fence the old generation.
+    stopped = net.call("stop_cell", cell_id=online["id"], generation=1)
+    _assert_cells_match(stopped, online, state="stopped", generation=1)
+    net.call("exec_cell", deny=True, cell_id=online["id"], generation=1,
+             command_id="probe-stopped", command="network-probe")
+    restarted = net.call("start_cell", cell_id=online["id"], generation=1)
+    _assert_cells_match(restarted, online, state="running", generation=2)
+    assert net.run(online["id"], 2, "probe-restarted", "network-probe") == "internet"
+    net.call("exec_cell", deny=True, cell_id=online["id"], generation=1,
+             command_id="probe-stale", command="network-probe")
+    assert len(worker.launches) == 2  # Restart is not a new launch.
+    net.close()
+
+    # 6. A fresh client with an empty compute dir rediscovers both networks.
+    net = _Client(*open_mcp(compute=_mkdir_private(tmp / "compute-net-b"), principal=NET_RUNNER))
+    assert set(_parse_inventory(net.call("list_cells"))) == {online["id"], isolated["id"]}
+    assert set(_parse_inventory(net.call("list_cells", request_id=req_online))) == {online["id"]}
+    _assert_cells_match(net.call("sandbox_status", cell_id=online["id"]), online,
+                        state="running", generation=2)
+    _assert_cells_match(net.call("sandbox_status", cell_id=isolated["id"]), isolated)
+    assert net.run(online["id"], 2, "probe-fresh", "network-probe") == "internet"
+    assert net.run(isolated["id"], 1, "probe-fresh-isolated", "network-probe") == "none"
+    net.call("create_cell", deny=True, request_id=req_isolated, ttl=300, network="isolated")
+
+    # 7. Other runners cannot see or touch the internet Cell.
+    other = _Client(*open_mcp(compute=_mkdir_private(tmp / "compute-one-net"), principal="compute-one"))
+    assert online["id"] not in _parse_inventory(other.call("list_cells"))
+    other.call("sandbox_status", deny=True, cell_id=online["id"])
+    other.call("exec_cell", deny=True, cell_id=online["id"], generation=2,
+               command_id="steal-net", command="network-probe")
+    other.call("delete_cell", deny=True, cell_id=online["id"], generation=2)
+
+    # 8. Delete both, then the remaining defaults: BusyBox falls back to none.
+    for cell, gen in ((online, 2), (isolated, 1)):
+        receipt = net.call("delete_cell", cell_id=cell["id"], generation=gen)
+        assert receipt["cell_id"] == cell["id"], receipt
+        assert receipt["disk_removed"] and receipt["unit_removed"], receipt
+    assert _parse_inventory(net.call("list_cells")) == {}
+    net.call("sandbox_status", deny=True, cell_id=online["id"])
+    small = net.call("create_cell", request_id=secrets.token_hex(16), ttl=120, image="busybox")
+    _cell_core(small, network="none", image="busybox")
+    assert _launched(worker, small)["--network"] == "none"
+    assert net.run(small["id"], 1, "probe-busybox", "network-probe") == "none"
+    assert net.call("delete_cell", cell_id=small["id"], generation=1)["cell_id"] == small["id"]
+    assert _parse_inventory(net.call("list_cells")) == {}
+    net.close()
+
+    # 9. Ordinary compute is unaffected: default none, isolated accepted,
+    #    internet refused before any worker launch.
+    launches = len(worker.launches)
+    for value in ("internet", "private"):
+        other.call("create_cell", deny=True, request_id=secrets.token_hex(16), ttl=300, network=value)
+    assert len(worker.launches) == launches
+    plain = other.call("create_cell", request_id=secrets.token_hex(16), ttl=300)
+    _cell_core(plain)
+    assert _launched(worker, plain)["--network"] == "none"
+    assert other.run(plain["id"], 1, "probe-plain", "network-probe") == "none"
+    explicit = other.call("create_cell", request_id=secrets.token_hex(16), ttl=300, network="isolated")
+    _cell_core(explicit)
+    assert _launched(worker, explicit)["--network"] == "none"
+    for cell in (plain, explicit):
+        assert other.call("delete_cell", cell_id=cell["id"], generation=1)["cell_id"] == cell["id"]
+    assert _parse_inventory(other.call("list_cells")) == {}
+    other.close()
+
+    # 10. Ledger: only the opted-in runner ever produced an internet launch,
+    #     its member stayed passive, and nothing is left assigned.
+    internet = [f for f in worker.launches if f["--network"] != "none"]
+    assert [f["id"] for f in internet] == [online["id"]], worker.launches
+    assert int(sql(runs.format(NET_RUNNER))) == net_runs_before + 3
+    assert int(sql(runs.format("compute-one"))) == one_runs_before + 2
+    assert sql(owner_ops) == owner_ops_before
+    assert sql("select count(*) from assignments") == "0"
+    assert sql("select count(*) from ownership where released_at is null") == "0"
+    assert not worker.guests
+    print(
+        "PASS: RC24 compute networking: opted-in runner defaults amd64 Ubuntu to internet, "
+        "isolated maps to none, BusyBox/arm64/unknown values refused, stop/restart/fresh "
+        "client keep the network, ordinary runners stay offline, verified teardown."
+    )
+
+
 def _drain(client, cell, pid, until=None, offsets=(0, 0)):
     """Poll read_process with both cursors until `until` (default: final and drained)."""
     until = until or (lambda out, err, f: f["state"] in ("exited", "stopped") and not f["more"])
@@ -1114,3 +1286,138 @@ def verify_compute_processes(tmp, open_mcp, sql, worker):
     c.close()
     assert sql("select count(*) from ownership where released_at is null") == "0"
     print("PASS: RC22 compute processes (split cursors, reconnected shell, stopped PostgreSQL) and two-chunk binary round trip in a network-none container.")
+
+
+def verify_network_api(tmp, api, sql, curl):
+    """Exercise the real mTLS launch policy independently of MCP validation."""
+    def request(role, overrides=None):
+        if overrides is None:
+            status, result = _hybrid(curl, tmp, api, role, "GET", "/v1/me")
+            assert status == 200, (role, status)
+            return result
+        key = secrets.token_hex(16)
+        spec = {
+            "name": "sandbox-" + key[:12], "start": True,
+            "image": "ubuntu", "network": "internet", "ttl": 300,
+            "class": "nano", "arch": "amd64", "trust": "private",
+        }
+        status, _ = _hybrid(curl, tmp, api, role, "POST", "/v1/cells", spec | overrides, key)
+        assert status == 403, (role, overrides, status)
+
+    before = sql("SELECT count(*) FROM operations")
+    assert request("compute-net")["compute_network"] == "internet"
+    for role in ("compute-one", "compute-net-owner", "alice"):
+        assert "compute_network" not in request(role)
+        request(role, {})
+    for change in ({"name": "other"}, {"arch": "arm64"}, {"trust": "shared"},
+                   {"start": False}, {"ttl": 3601}):
+        request("compute-net", change)
+    assert sql("SELECT count(*) FROM operations") == before
+    print("PASS: direct hybrid HTTPS network identity and pre-dispatch launch refusals")
+
+
+def _hybrid(curl, tmp, api, role, method, path, body=None, key=None):
+    """One direct mTLS request as `role`; returns (status, parsed body or None)."""
+    host = "controller.cells.internal:7446"
+    folder = tmp / role
+    cmd = [
+        curl, "-q", "--silent", "--show-error", "--noproxy", "*",
+        "--proto", "=https", "--tlsv1.3", "--curves", "X25519MLKEM768",
+        "--http1.1", "--cacert", tmp / "ca.crt",
+        "--cert-type", "DER", "--cert", folder / "cert.der",
+        "--key-type", "DER", "--key", folder / "key.der",
+        "--connect-to", f"{host}:{api}", "--max-time", "8",
+        "--write-out", "\n%{http_code}", "-X", method,
+    ]
+    if body is not None:
+        cmd += ["-H", "Idempotency-Key: " + (key or secrets.token_hex(16)), "--json", json.dumps(body)]
+    raw, status = sp.check_output(cmd + [f"https://{host}{path}"]).rsplit(b"\n", 1)
+    try:
+        return int(status), json.loads(raw)
+    except ValueError:
+        return int(status), None
+
+
+def verify_network_withdrawal(tmp, api, sql, open_mcp, worker, restart_controller, curl=None):
+    """RC24: a running internet Cell survives a controller restart that withdraws
+    the runner's compute_network. Use is refused (exec, put, start), cleanup is
+    not (status, stop, delete), and new launches default offline."""
+    assert not worker.launches and not worker.guests
+    net = _Client(*open_mcp(compute=_mkdir_private(tmp / "compute-net-w1"), principal=NET_RUNNER))
+    online = net.call("create_cell", request_id=secrets.token_hex(16), ttl=300)
+    _cell_core(online, network="internet")
+    assert _launched(worker, online)["--network"] == "internet"
+    assert net.run(online["id"], 1, "probe-before", "network-probe") == "internet"
+    guest = worker.guests[online["id"]]
+    commands = list(guest["commands"])
+    if curl:
+        assert _hybrid(curl, tmp, api, NET_RUNNER, "GET", "/v1/me")[1]["compute_network"] == "internet"
+
+    # 1. Disposable controller restart with the roster opt-in withdrawn.
+    restart_controller(lambda roster: roster[NET_RUNNER].pop("compute_network"))
+    deadline = time.monotonic() + 45
+    while True:
+        try:
+            status = net.call("sandbox_status", cell_id=online["id"])
+            break
+        except AssertionError:
+            assert time.monotonic() < deadline, "link did not reconnect"
+            time.sleep(0.5)
+    # 2. The guest survived unchanged and stays recorded as internet.
+    _assert_cells_match(status, online, state="running", generation=1)
+    assert set(_parse_inventory(net.call("list_cells"))) == {online["id"]}
+    assert guest["record"]["state"] == "running" and len(worker.launches) == 1
+    if curl:
+        assert "compute_network" not in _hybrid(curl, tmp, api, NET_RUNNER, "GET", "/v1/me")[1]
+
+    # 3. Use is refused: exec and put, on the existing and a fresh client.
+    fresh = _Client(*open_mcp(compute=_mkdir_private(tmp / "compute-net-w2"), principal=NET_RUNNER))
+    for client in (net, fresh):
+        client.call("exec_cell", deny=True, cell_id=online["id"], generation=1,
+                    command_id="probe-" + secrets.token_hex(4), command="network-probe")
+        client.call("upload_file", deny=True, cell_id=online["id"], generation=1,
+                    command_id="up-" + secrets.token_hex(4), name="w.txt", data="no")
+    assert guest["commands"] == commands and not guest["files"]
+
+    # 4. Stop is allowed; restart is refused by MCP and, directly, for the manager.
+    stopped = fresh.call("stop_cell", cell_id=online["id"], generation=1)
+    _assert_cells_match(stopped, online, state="stopped", generation=1)
+    for client in (net, fresh):
+        client.call("start_cell", deny=True, cell_id=online["id"], generation=1)
+    if curl:
+        before = sql("SELECT count(*) FROM operations")
+        code, _ = _hybrid(curl, tmp, api, "alice", "POST",
+                          f"/v1/cells/{online['id']}/start", {"generation": 1})
+        assert code == 403, code
+        code, seen = _hybrid(curl, tmp, api, "alice", "GET", f"/v1/cells/{online['id']}")
+        assert code == 200 and seen["state"] == "stopped" and seen["generation"] == 1, (code, seen)
+        assert sql("SELECT count(*) FROM operations") == before
+    assert guest["record"]["state"] == "stopped" and guest["record"]["generation"] == 1
+    _assert_cells_match(fresh.call("sandbox_status", cell_id=online["id"]), online,
+                        state="stopped", generation=1)
+
+    # 5. Delete is allowed and verified.
+    receipt = fresh.call("delete_cell", cell_id=online["id"], generation=1)
+    assert receipt["cell_id"] == online["id"], receipt
+    assert receipt["disk_removed"] and receipt["unit_removed"], receipt
+    assert _parse_inventory(fresh.call("list_cells")) == {} and not worker.guests
+    net.close()
+
+    # 6. New launches default offline; explicit internet is refused before the worker.
+    fresh.call("create_cell", deny=True, request_id=secrets.token_hex(16), ttl=300, network="internet")
+    assert len(worker.launches) == 1
+    plain = fresh.call("create_cell", request_id=secrets.token_hex(16), ttl=300)
+    _cell_core(plain)
+    assert _launched(worker, plain)["--network"] == "none"
+    assert fresh.run(plain["id"], 1, "probe-after", "network-probe") == "none"
+    assert fresh.call("delete_cell", cell_id=plain["id"], generation=1)["cell_id"] == plain["id"]
+    assert _parse_inventory(fresh.call("list_cells")) == {}
+    fresh.close()
+    assert sql("select count(*) from assignments") == "0"
+    assert sql("select count(*) from ownership where released_at is null") == "0"
+    print(
+        "PASS: RC24 withdrawal: running internet Cell survived controller restart; "
+        "exec/put/start refused, status/stop/delete allowed, "
+        + ("manager start denied directly, " if curl else "")
+        + "new launches default offline."
+    )

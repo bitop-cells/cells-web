@@ -474,31 +474,36 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
     path.parent.mkdir(parents=True)
     sock.bind(str(path))
     sock.listen()
-    controller = sp.Popen(
-        [root / "cells-controller/target/debug/cells-controller"],
-        cwd=d,
-        env=dict(
-            env,
-            CELLS_LISTEN=address,
-            CELLS_GATEWAY=gateway,
-            CELLS_API=api,
-            CREDENTIALS_DIRECTORY=str(ctrl),
-            STATE_DIRECTORY=str(tmp / "state"),
-            CELLS_SITES=str(tmp / "sites"),
-            CELLS_PG_HOST="127.0.0.1",
-            CELLS_PG_DIR=d,
-        ),
-    )
-    cleanup.callback(stop, controller)
-    deadline = time.monotonic() + 6
-    while controller.poll() is None and time.monotonic() < deadline:
-        with socket.socket() as probe:
-            if probe.connect_ex(("127.0.0.1", int(api.split(":")[1]))) == 0:
-                break
-        time.sleep(0.05)
-    else:
-        print(inside("tail", "/tmp/pg.log").decode()[-380:])
-        raise RuntimeError("disposable controller unavailable")
+
+    def launch_controller():
+        controller = sp.Popen(
+            [root / "cells-controller/target/debug/cells-controller"],
+            cwd=d,
+            env=dict(
+                env,
+                CELLS_LISTEN=address,
+                CELLS_GATEWAY=gateway,
+                CELLS_API=api,
+                CREDENTIALS_DIRECTORY=str(ctrl),
+                STATE_DIRECTORY=str(tmp / "state"),
+                CELLS_SITES=str(tmp / "sites"),
+                CELLS_PG_HOST="127.0.0.1",
+                CELLS_PG_DIR=d,
+            ),
+        )
+        cleanup.callback(stop, controller)
+        deadline = time.monotonic() + 6
+        while controller.poll() is None and time.monotonic() < deadline:
+            with socket.socket() as probe:
+                if probe.connect_ex(("127.0.0.1", int(api.split(":")[1]))) == 0:
+                    break
+            time.sleep(0.05)
+        else:
+            print(inside("tail", "/tmp/pg.log").decode()[-380:])
+            raise RuntimeError("disposable controller unavailable")
+        return controller
+
+    controller = launch_controller()
     child = sp.Popen([root / "cells-agent/target/debug/cells-link"], env=env, cwd=d)
     cleanup.callback(stop, child)
     master, slave = pty.openpty()
@@ -804,10 +809,29 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             ComputeWorker,
             GuestComputeWorker,
             verify_compute,
+            verify_compute_network,
+            verify_network_api,
+            verify_network_withdrawal,
             verify_compute_processes,
         )
 
         project_worker = ComputeWorker()
         verify_compute(tmp, open_mcp, sql, project_worker, compute_task_worker)
+        project_worker = ComputeWorker()
+        if curl := os.environ.get("CELLS_TEST_HYBRID_CURL"):
+            verify_network_api(tmp, api, sql, curl)
+        verify_compute_network(tmp, open_mcp, sql, project_worker)
         project_worker = GuestComputeWorker(docker, image, cleanup)
         verify_compute_processes(tmp, open_mcp, sql, project_worker)
+
+        def restart_controller(change):
+            global controller
+            stop(controller)
+            roster = json.loads((ctrl / "accounts.json").read_text())
+            change(roster)
+            (ctrl / "accounts.json").write_text(json.dumps(roster))
+            controller = launch_controller()
+
+        project_worker = ComputeWorker()
+        verify_network_withdrawal(tmp, api, sql, open_mcp, project_worker, restart_controller,
+                                  os.environ.get("CELLS_TEST_HYBRID_CURL"))
