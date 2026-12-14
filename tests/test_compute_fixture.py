@@ -37,6 +37,8 @@ from compute_fixture import (
     _project_args,
     _projects,
     _rule,
+    _stream_rows,
+    _streams,
     _wait_for_status,
     prepare_compute,
     verify_project_network_withdrawal,
@@ -313,9 +315,9 @@ class ComputeFixtureTests(unittest.TestCase):
         self.assertEqual(worker.ops, ["run", "status", "exec", "delete"])
 
     def test_project_tools_and_inventory_shape(self):
-        self.assertEqual(len(EXPECTED_TOOLS), 23)
+        self.assertEqual(len(EXPECTED_TOOLS), 24)
         self.assertLessEqual({"list_projects", "set_project", "connect_project", "disconnect_project",
-                              "list_project_connections"},
+                              "list_project_connections", "list_project_streams"},
                              EXPECTED_TOOLS)
         self.assertEqual(PROJECT_VERBS, ("project-set", "project-delete"))
         a, b = ("c-" + secrets.token_hex(16) for _ in range(2))
@@ -512,6 +514,83 @@ class ComputeFixtureTests(unittest.TestCase):
                                        "--ttl", "300", "--network", "project"], {}),
             (None, "launch policy rejected"),
         )
+
+    def test_worker_project_streams(self):
+        worker = ComputeWorker()
+        cells = {}
+        now = int(time.time())
+        keys, raws = [], {}
+        for i in range(9):
+            pair = [worker.handle("run", ["run", f"sandbox-{i:012x}", "--ttl", "300", "--network", "project"],
+                                  cells)[0] for _ in range(2)]
+            value = {
+                "owner": NET_OWNER, "runner": PROJECT_RUNNER, "issued_at": now, "expires_at": now + 60,
+                "project": {"name": f"app{i}", "revision": 1,
+                            "members": [{"name": n, "cell_id": r["id"]} for n, r in zip(("web", "api"), pair)]},
+                "endpoints": [{"cell_id": r["id"], "host": WORKER_HOST, "generation": 1,
+                               "expires_at": r["expires_at"]} for r in pair],
+                "rules": [_rule("web", "api", 8000), _rule("api", "web", 9000)],
+            }
+            key = secrets.token_hex(16)
+            # Rust compact serialization: the digest covers these exact bytes.
+            raws[key] = json.dumps(value, separators=(",", ":"))
+            self.assertEqual(worker.handle("project-open", ["project-open", key, raws[key]], cells)[1], None)
+            keys.append(key)
+        calls = list(worker.project_calls)
+
+        def ask(*batch):
+            return worker.handle("project-streams", ["project-streams", *batch], cells)
+
+        def sample(key, counts=(0, 0)):
+            return {"key": key, "digest": hashlib.sha256(raws[key].encode()).hexdigest(), "counts": list(counts)}
+
+        self.assertEqual(ask(keys[0]), ({"streams": [sample(keys[0])]}, None))
+        self.assertRegex(ask(keys[0])[0]["streams"][0]["digest"], r"^[0-9a-f]{64}$")
+        worker.stream_counts[keys[1]] = [2, 0]
+        self.assertEqual(ask(*keys[:8]), ({"streams": [sample(keys[0]), sample(keys[1], (2, 0)),
+                                                       *map(sample, keys[2:8])]}, None))
+        for bad in ((), tuple(keys), (keys[0], keys[0]), ("A" * 32,), (keys[0], 7)):
+            self.assertEqual(ask(*bad), (None, "invalid project request"), bad)
+        self.assertEqual(ask(secrets.token_hex(16)), (None, "project connection not active"))
+        worker.stream_fault = "error"
+        self.assertEqual(ask(keys[0]), (None, "project streams unavailable"))
+        worker.stream_fault = "missing"
+        self.assertEqual(ask(keys[0]), ({"streams": []}, None))
+        worker.stream_fault = "digest"
+        self.assertNotEqual(ask(keys[0])[0]["streams"][0]["digest"], sample(keys[0])["digest"])
+        worker.stream_fault = "counts"
+        self.assertEqual(ask(keys[0])[0]["streams"][0]["counts"], [0, 0, 0])
+        worker.stream_fault = None
+        self.assertEqual(worker.handle("project-close", ["project-close", keys[0]], cells)[1], None)
+        self.assertEqual(ask(keys[0]), (None, "project connection not active"))
+        self.assertEqual(ask(keys[0], keys[1]), (None, "project connection not active"))
+        # Read-only: recorded apart from the grant calls, no connection changed.
+        self.assertEqual(worker.project_calls, calls + [("project-close", keys[0])])
+        self.assertEqual(worker.ops.count("project-streams"), len(worker.stream_calls))
+        self.assertEqual(worker.stream_calls[0], (keys[0],))
+        self.assertTrue(all(worker.connections[k]["active"] for k in keys[1:]))
+
+    def test_stream_listing_shape(self):
+        now = int(time.time())
+        held = [dict(name="hold", revision=1, rules=[_rule("web", "api", 8000), _rule("api", "web", 9000)],
+                     expires_at=now + 60, state="confirmed")]
+        for opens in ([0, 0], [3, 0], None):
+            rows = _stream_rows(held, opens)
+            self.assertEqual(_streams({"observed_at": now, "projects": rows}), rows)
+            self.assertEqual([r["open"] for r in rows[0]["rules"]], opens or [None, None])
+        self.assertEqual(_streams({"observed_at": now, "projects": []}), [])
+        good = _stream_rows(held, [1, 2])[0]
+        mixed = dict(good, rules=[dict(good["rules"][0], open=None), good["rules"][1]])
+        for bad in (
+            {"observed_at": now, "connections": []},
+            {"observed_at": now, "projects": [dict(good, state="confirmed")]},
+            {"observed_at": now, "projects": [mixed]},
+            {"observed_at": now, "projects": [dict(good, rules=[dict(good["rules"][0], open=-1)])]},
+            {"observed_at": now, "projects": [dict(good, rules=[dict(good["rules"][0], open=True)])]},
+            {"observed_at": now, "projects": [dict(good, rules=[_rule("web", "api", 8000)])]},
+        ):
+            with self.assertRaises(AssertionError):
+                _streams(bad)
 
     def test_connection_arguments_and_reply_shape(self):
         rules = [_rule("web", "api", 8000), _rule("api", "db", 5432)]
@@ -749,6 +828,35 @@ class ComputeFixtureTests(unittest.TestCase):
                         key=lambda r: r["name"],
                     )
                     return {"observed_at": now, "connections": rows}
+
+                def streams(actor):
+                    """The controller rule: sample only with live project approval."""
+                    now = int(time.time())
+                    live = sorted(
+                        ((k, c) for k, c in conns.items()
+                         if c["actor"] == actor and c["closed_by"] is None and c["expires_at"] > now),
+                        key=lambda kc: kc[1]["name"],
+                    )
+                    samples = {}
+                    if live and roster[actor].get("compute_network") == "project":
+                        for at in range(0, len(live), 8):
+                            reply, err = worker.handle(
+                                "project-streams", ["project-streams", *(k for k, _ in live[at:at + 8])], cells)
+                            if err is None:
+                                samples.update((s["key"], s) for s in reply["streams"])
+                    rows = []
+                    for key, c in live:
+                        s = samples.get(key)
+                        ok = (
+                            s is not None
+                            and s["digest"] == hashlib.sha256(c["raw"].encode()).hexdigest()
+                            and len(s["counts"]) == len(c["rules"])
+                        )
+                        rows.append(dict(
+                            name=c["name"], revision=c["revision"], expires_at=c["expires_at"],
+                            rules=[dict(r, open=s["counts"][i] if ok else None) for i, r in enumerate(c["rules"])],
+                        ))
+                    return {"observed_at": now, "projects": rows}
 
                 def restart_controller(change):
                     state["restarts"] += 1
@@ -991,7 +1099,8 @@ class ComputeFixtureTests(unittest.TestCase):
                                 ],
                                 "rules": args["rules"],
                             }
-                            _, err = worker.handle("project-open", ["project-open", wire_key, json.dumps(policy)], cells)
+                            raw = json.dumps(policy, separators=(",", ":"))
+                            _, err = worker.handle("project-open", ["project-open", wire_key, raw], cells)
                             if err:
                                 return err_reply(number, err)
                             used_keys.add(wire_key)
@@ -1002,6 +1111,7 @@ class ComputeFixtureTests(unittest.TestCase):
                                 "revision": rev,
                                 "rules": args["rules"],
                                 "expires_at": expires,
+                                "raw": raw,
                                 "closed_by": None,
                             }
                             record_op(principal, "project-open")
@@ -1011,6 +1121,11 @@ class ComputeFixtureTests(unittest.TestCase):
                             if args or not owner:
                                 return err_reply(number, "denied")
                             return ok_reply(number, listing(principal))
+
+                        if tool == "list_project_streams":
+                            if args or not owner:
+                                return err_reply(number, "denied")
+                            return ok_reply(number, streams(principal))
 
                         if tool == "disconnect_project":
                             if not owner:
@@ -1050,6 +1165,10 @@ class ComputeFixtureTests(unittest.TestCase):
                         if acct["role"] != "runner" or not acct.get("compute_owner"):
                             return 403, {"error": "denied"}
                         return (400, {"error": "unexpected body"}) if body is not None else (200, listing(role))
+                    if method == "GET" and path == "/v1/compute/streams":
+                        if acct["role"] != "runner" or not acct.get("compute_owner"):
+                            return 403, {"error": "denied"}
+                        return (400, {"error": "unexpected body"}) if body is not None else (200, streams(role))
                     if method == "POST" and path == "/v1/compute/connections":
                         if acct["role"] != "runner" or not acct.get("compute_owner"):
                             return 403, {"error": "denied"}
@@ -1093,6 +1212,11 @@ class ComputeFixtureTests(unittest.TestCase):
                 self.assertEqual(accounts[PROJECT_RUNNER]["compute_network"], "project")
                 self.assertTrue(clients and all(c.closed for c in clients))
                 self.assertIn("PASS: RC26 project withdrawal:", stdout.getvalue())
+                self.assertIn("RC32 stream counts", stdout.getvalue())
+                # 7 sampled reads (0, positive, 4 faults, fresh client), each MCP plus GET with curl.
+                self.assertEqual(len(worker.stream_calls), 14 if with_curl else 7)
+                self.assertEqual(worker.ops.count("project-streams"), len(worker.stream_calls))
+                self.assertNotIn("project-streams", {o["verb"] for o in operations})
                 if with_curl:
                     self.assertIn((PROJECT_RUNNER, "POST", "/v1/compute/connections"), hybrid_calls)
                     self.assertIn(("alice", "POST", "/v1/compute/connections"), hybrid_calls)

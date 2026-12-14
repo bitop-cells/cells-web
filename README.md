@@ -214,7 +214,15 @@ direct HTTPS checks. The test restarts its own controller to withdraw
 internet and project approvals. It checks that a linked runner can still
 disconnect an existing project after withdrawal. It exercises real
 PostgreSQL and container processes, with simulated VM networking.
+The stream checks compare idle, active, missing and mismatched worker
+readings, including a fresh agent after project approval is removed.
 The pinned archive and large-transfer fixtures remain separate.
+
+Run `./check relay` separately with the same local PostgreSQL image.
+It starts two real encrypted worker links with simulated supervisors.
+It verifies that a split stream is counted once and that a missing,
+mismatched or contradictory reply cannot become a zero count. The stack
+and relay suites share ports and each needs its own database lifetime.
 
 Set `CELLS_TEST_COMPUTE=1` with the sandbox build to exercise two
 dedicated runners and three simultaneous Cells. This option runs on its

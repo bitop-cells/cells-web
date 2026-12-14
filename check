@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 case "${1:-full}" in
   fast|full) ;;
-  stack|forward)
+  stack|forward|relay)
     # Require the direct API probes. A missing dependency must never turn
     # a release run into the smaller simulator-only suite.
     : "${CELLS_TEST_PG_IMAGE:?Set a trusted local PostgreSQL 18 image ID}"
@@ -13,7 +13,7 @@ case "${1:-full}" in
         echo 'CELLS_TEST_HYBRID_CURL must point to an executable' >&2; exit 2;
       }
     fi
-    unset CELLS_TEST_FORWARD
+    unset CELLS_TEST_FORWARD CELLS_TEST_RELAY
     unset CELLS_TEST_PLANNER CELLS_TEST_LARGE_PROJECT CELLS_TEST_PROJECT
     export CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$PWD/target/stack" CELLS_TEST_STACK_BUILD=1
     (cd ../cells-controller && cargo build --locked --features pg --bin cells-controller)
@@ -32,11 +32,16 @@ case "${1:-full}" in
       CELLS_TEST_MCP=0 CELLS_TEST_FORWARD=1 CELLS_TEST_DIST="$dist" python3 -Bu tests/stack.py
       exit 0
     fi
+    if [[ $1 == relay ]]; then
+      unset CELLS_TEST_TASKS CELLS_TEST_PORTAL CELLS_TEST_SANDBOX CELLS_TEST_COMPUTE
+      CELLS_TEST_MCP=1 CELLS_TEST_RELAY=1 CELLS_TEST_DIST="$dist" python3 -Bu tests/stack.py
+      exit 0
+    fi
     export CELLS_TEST_MCP=1 CELLS_TEST_SANDBOX=1 CELLS_TEST_COMPUTE=1
     export CELLS_TEST_TASKS=1 CELLS_TEST_PORTAL=1 CELLS_TEST_DIST="$dist"
     python3 -Bu tests/stack.py
     exit 0 ;;
-  *) echo 'usage: ./check [fast|full|stack|forward]' >&2; exit 2 ;;
+  *) echo 'usage: ./check [fast|full|stack|forward|relay]' >&2; exit 2 ;;
 esac
 for dep in cells-core; do
   [[ -f "../$dep/Cargo.toml" ]] || { echo "Missing sibling ../$dep" >&2; exit 1; }

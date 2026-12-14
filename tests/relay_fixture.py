@@ -32,6 +32,8 @@ from compute_fixture import (
     _project_args,
     _projects,
     _rule,
+    _stream_rows,
+    _streams,
 )
 from stack_binary import stack_binary
 
@@ -157,7 +159,7 @@ class RelayWorker(ComputeWorker):
         members = {m["name"]: m["cell_id"] for m in policy["project"]["members"]}
         source = members[policy["rules"][0]["from"]] == mine["cell_id"]
         self.endpoints[key] = _Endpoint(self.store / f"r-{key}", b"S" if source else b"D")
-        self.connections[key] = dict(policy=policy, active=True)
+        self.connections[key] = dict(policy=policy, active=True, raw=args[2])
         return {"key": key, "active": True}, None
 
 
@@ -356,6 +358,31 @@ def verify_relay(tmp, root, env, cleanup, stop, open_mcp, sql, one, home):
     assert sql(live) == "1"
     grp.call("connect_project", deny=True, **_connect_args("relay", 1, rules))
 
+    # RC32: both hosts sample the split grant. Agreeing counts report one
+    # stream once, not the sum; disagreement or one bad sample reports null.
+    assert one.connections[key]["raw"] == two.connections[key]["raw"]
+    ledger = sql("select count(*) from operations")
+    for first, second, fault, expect in (
+        ([0], [0], None, [0]),
+        ([1], [1], None, [1]),
+        ([1], [2], None, None),
+        ([1], [0], None, None),
+        ([1], [1], "missing", None),
+        ([1], [1], "digest", None),
+        ([1], [1], None, [1]),
+    ):
+        one.stream_counts[key], two.stream_counts[key], two.stream_fault = first, second, fault
+        asked = len(one.stream_calls), len(two.stream_calls)
+        got = _streams(grp.call("list_project_streams"))
+        assert got == _stream_rows(held, expect), (first, second, fault, got)
+        for worker, before in zip((one, two), asked):
+            assert worker.stream_calls[before:] == [(key,)], (worker.host, worker.stream_calls)
+    two.stream_fault = None
+    grp.call("list_project_streams", deny=True, name="relay")
+    assert one.project_calls == two.project_calls == [("project-split", key)]
+    assert sql("select count(*) from operations") == ledger and sql(live) == "1"
+    assert _connections(grp.call("list_project_connections")) == held
+
     # 3. Guest bytes cross source link -> controller data protocol -> destination link.
     source, destination = one.endpoints[key], two.endpoints[key]
     standby = _transfer(source, destination)
@@ -372,6 +399,9 @@ def verify_relay(tmp, root, env, cleanup, stop, open_mcp, sql, one, home):
     standby.close()
     assert source.peers.empty() and destination.peers.empty()
     assert _connections(grp.call("list_project_connections")) == []
+    sampled = len(one.stream_calls), len(two.stream_calls)
+    assert _streams(grp.call("list_project_streams")) == []
+    assert (len(one.stream_calls), len(two.stream_calls)) == sampled
     assert sql(live) == "0"
     assert sql(f"select count(*) from project_connections where request_id='{key}' and closed_by is not null") == "1"
     grp.call("disconnect_project", deny=True, **_disconnect_args("relay", 1))
@@ -392,6 +422,6 @@ def verify_relay(tmp, root, env, cleanup, stop, open_mcp, sql, one, home):
     assert sql("select count(*) from ownership where released_at is null") == "0"
     print(
         "PASS: two-host project dispatch: one Cell per pinned host, one-rule project-split on "
-        "both links, confirmed listing, 40 kB each way over the controller data protocol, "
+        "both links, confirmed listing, agreeing stream counts reported once and disagreement null, 40 kB each way over the controller data protocol, "
         "project-close on both, standby ended, 0 live holds, 0 assignments."
     )
