@@ -37,7 +37,7 @@ def prepare(tmp, root, env, accounts, provision):
         (repo / script).write_bytes((root / "cells-mcp" / script).read_bytes())
     # The guest process and HTTP client share only container loopback.
     (repo / "service.sh").write_text(r"""exec perl -MIO::Socket::INET -e '
-        alarm 25;
+        alarm 50;
         my $s = IO::Socket::INET->new(LocalAddr=>"127.0.0.1", LocalPort=>3001,
             Proto=>"tcp", Listen=>1) or die;
         $|=1; print "fixture ready\n";
@@ -46,7 +46,7 @@ def prepare(tmp, root, env, accounts, provision):
         die unless <$client> eq "GET / HTTP/1.0\r\n\r\n";
         print $client "HTTP/1.0 200 OK\r\nContent-Length: 15\r\n\r\nfixture service";
         close $client;
-        sleep 20;
+        sleep 40;
     '
 """)
     (repo / "extended.sh").write_text(
@@ -415,19 +415,28 @@ def verify_tasks(tmp, root, env, plan, api, open_mcp, sql, cleanup, stop, simula
     print("PASS: same-owner sibling denied active output and stop, original agent stopped before verification.")
     return task, other
 
-def verify_service(tmp, root, env, api, open_mcp, sql, stop, other, simulation, inventory):
+def verify_service(tmp, root, env, api, open_mcp, sql, stop, other, simulation, inventory, check_console):
     """Real HTTP inside an isolated container, with a simulated worker and no TAP."""
     send, proc = open_mcp(submitter="agent-four")
     number = 2
 
     def call(name, args, refused=False):
         nonlocal number
-        number += 1
-        r = send("tools/call", {"name": name, "arguments": args}, number)
-        if refused:
-            assert "error" in r or r["result"].get("isError"), r
-            return
-        return r["result"]["structuredContent"]
+        for attempt in range(4):
+            number += 1
+            r = send("tools/call", {"name": name, "arguments": args}, number)
+            if refused:
+                assert "error" in r or r["result"].get("isError"), r
+                return
+            result = r["result"]
+            if not result.get("isError"):
+                return result["structuredContent"]
+            # Only this explicit pre-dispatch refusal leaves the GET unused.
+            busy = "Worker busy before dispatch. The request was unused. Try again after a short delay."
+            assert name == "fetch_task_service" and result["content"] == [
+                {"type": "text", "text": busy}
+            ] and attempt < 3
+            time.sleep(0.35)
 
     def check_inventory(query, access=None):
         snapshot = inventory()
@@ -450,6 +459,7 @@ def verify_service(tmp, root, env, api, open_mcp, sql, stop, other, simulation, 
         hint = dict(port=3001, access=access, expires_at=int(expiry))
         assert snapshot["services"] == [dict(hint, cell_id=cid, host="worker")]
         assert detail["service"] == metadata["service"] == hint
+        return cid
 
     worker = None
     simulation.expect_service = True
@@ -481,7 +491,7 @@ def verify_service(tmp, root, env, api, open_mcp, sql, stop, other, simulation, 
             CELLS_RUNNER_PRINCIPAL="builder-four",
             CELLS_PROJECT_DIR=str(tmp / "plan-four"),
             CELLS_TASK_STATE_DIR=str(tmp / "journal-four"),
-            CELLS_TASK_STEP_SECONDS="30",
+            CELLS_TASK_STEP_SECONDS="60",
         )
         worker = sp.Popen(
             [root / "cells-mcp/target/debug/cells-mcp", "task-worker"],
@@ -530,9 +540,11 @@ def verify_service(tmp, root, env, api, open_mcp, sql, stop, other, simulation, 
             port=3001,
             untrusted_text="fixture service",
         )
-        check_inventory(query, "consumed")
+        cid = check_inventory(query, "consumed")
         call(fetch, query, True)
+        check_console(task, cid, revoked=False)
         cancel(query)
+        check_console(task, cid, revoked=True)
 
         # This task still has an unused request at the point of revocation.
         second = dict(task_id=secrets.token_hex(16))
@@ -561,6 +573,7 @@ def verify_service(tmp, root, env, api, open_mcp, sql, stop, other, simulation, 
         worker.terminate()
         assert worker.wait(timeout=6) == 0
         print("PASS: scoped task status discovers the same service window and withdraws it on cancel.")
+        print("PASS: paired Chromium Services shows port 3001 consumed then revoked, with one recorded Agent GET and no body, owner or task ID.")
         print("PASS: manager inventory tracks unused, consumed and revoked access without a guest probe.")
         print(
             "PASS: private task, one audited container HTTP GET / on port 3001, denied overrides, sibling, replay and unused access after cancellation, both deletions verified."

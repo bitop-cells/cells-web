@@ -3,6 +3,7 @@
 import contextlib
 import datetime as dt
 import fcntl
+import hashlib
 import http.client
 import io
 import ipaddress
@@ -170,13 +171,78 @@ def service_inventory(web, master):
             if status == 200:
                 return json.load(response)
 
-    session = request("POST", "session", "Pair " + code[1].decode(), 200)
-    token = "Bearer " + session["token"]
-    try:
-        yield lambda: request("GET", "services", token, 200)
-    finally:
-        request("DELETE", "session", token, 204)
-        request("GET", "services", token, 401)
+    origin = "http://" + web
+    with sync_playwright() as pw, pw.chromium.launch() as browser:
+        page = browser.new_page(service_workers="block")
+        page.set_default_timeout(6000)
+        page.route(re.compile("^(?!" + re.escape(origin + "/") + ")"), lambda r: r.abort())
+        page.goto(origin + "/#services")
+        page.get_by_label("Pairing code").fill(code[1].decode())
+        with page.expect_response(origin + "/api/session") as paired:
+            page.get_by_role("button", name="Connect", exact=True).click()
+        assert paired.value.status == 200
+        assert paired.value.headers["cache-control"] == "no-store"
+        token = "Bearer " + paired.value.json()["token"]
+
+        def check_console(task, cid, *, revoked):
+            # A worker step probe can cause an advisory overview to return
+            # incomplete. Retry only the paired console's two read-only GETs.
+            refresh = page.get_by_role("button", name="Refresh services")
+            for _ in range(5):
+                expect(refresh).to_be_enabled()
+                with (
+                    page.expect_response(origin + "/api/overview") as overview,
+                    page.expect_response(origin + "/api/services") as services,
+                ):
+                    refresh.click()
+                for response in [overview.value, services.value]:
+                    assert response.request.method == "GET" and response.status == 200
+                    assert response.headers["cache-control"] == "no-store"
+                fleet = overview.value.json()
+                if fleet["cells"] is not None and not any(h.get("error") for h in fleet["hosts"]):
+                    break
+                page.wait_for_timeout(220)
+            else:
+                raise AssertionError("no complete service activity snapshot")
+
+            snapshot = services.value.json()
+            assert set(snapshot) == {"observed_at", "services"}
+            rows = snapshot["services"]
+            if revoked:
+                assert rows == []
+            else:
+                assert len(rows) == 1
+                assert (rows[0]["cell_id"], rows[0]["port"], rows[0]["access"]) == (cid, 3001, "consumed")
+            event, = [e for e in fleet["events"] if e["verb"] in ("task-service", "fetch")]
+            assert set(event) == {
+                "seq", "request_id", "actor", "verb", "host", "id", "state", "started_at", "finished_at",
+            }
+            key = hashlib.sha256(f"cells/task-service/v1/{task}".encode()).hexdigest()[:32]
+            assert (event["request_id"], event["verb"], event["actor"], event["id"],
+                    event["host"], event["state"]) == (key, "task-service", "agent-four", cid, "worker", "ok")
+
+            listing = page.get_by_role("table", name="Authorized services")
+            if revoked:
+                expect(listing).to_contain_text("No services are authorized.")
+            else:
+                expect(listing).to_contain_text("GET / · 3001")
+                expect(listing).to_contain_text("Consumed")
+                expect(listing.locator("a").first).to_have_attribute("href", "#cells/" + cid)
+            recent = page.get_by_role("table", name="Recent private requests")
+            expect(recent.locator("tbody tr")).to_have_count(1)
+            expect(recent.get_by_role("link", name="Agent GET")).to_have_attribute("href", "#activity/" + key)
+            expect(recent).to_contain_text("Completed")
+            expect(page.locator(".requestCounts strong")).to_have_text(["1", "0", "0"])
+            for value in [json.dumps(fleet), json.dumps(snapshot), page.content()]:
+                assert all(secret not in value for secret in ("fixture service", "member-one", task))
+
+        try:
+            expect(page.get_by_role("table", name="Authorized services")).to_contain_text("No services are authorized.")
+            yield (lambda: request("GET", "services", token, 200)), check_console
+        finally:
+            page.close()
+            request("DELETE", "session", token, 204)
+            request("GET", "services", token, 401)
 
 
 with tempfile.TemporaryDirectory(dir="/tmp") as d, contextlib.ExitStack() as cleanup:
@@ -653,8 +719,8 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             assert (
                 sql("select count(*) from ownership where released_at is null") == "0"
             )
-        with service_inventory(web, master) as inventory:
-            verify_service(tmp, root, env, api, open_mcp, sql, stop, other, project_worker, inventory)
+        with service_inventory(web, master) as (inventory, check_console):
+            verify_service(tmp, root, env, api, open_mcp, sql, stop, other, project_worker, inventory, check_console)
         verify_extended_lease(tmp, root, env, api, open_mcp, sql, stop, other, project_worker)
         from executor_faults import verify_faults
 

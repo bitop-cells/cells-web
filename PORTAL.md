@@ -163,6 +163,25 @@ may have reached the guest. The console hides these counts and records
 if either read fails, fleet inventory is incomplete or either snapshot
 is stale. Refresh services reads both sources again.
 
+The existing fleet overview already includes these operation summaries
+for fleet operators, administrators and local viewers and managers. A
+summary can identify the submitting agent, host, Cell and operation.
+It excludes the task ID, task owner and response body. Only portal
+administrators and paired local managers see the Services page, including
+the approved port, remaining access and expiry. My work keeps its separate
+member scope.
+
+### Upgrading service ports
+
+Keep current grants on port 8080 during the rollout. Upgrade the controller
+first, then the portal, local consoles and MCP submitters and executors.
+Verify the existing inventory before enabling any plan on a different
+port. Earlier consoles reject the whole inventory if a single row has
+another port. Earlier controllers reject a grant file containing such a
+plan. Before rolling back, stop new submissions, let affected tasks finish
+or cancel them, confirm cleanup and report delivery, and remove those
+grants before reverting any component.
+
 Before enabling remote ingress, verify an isolated role matrix, a
 dedicated writable journal, a signed portal image and role-specific
 Authentik mappings. Keep the local listeners private. Allow only the
