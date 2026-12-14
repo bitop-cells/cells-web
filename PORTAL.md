@@ -24,6 +24,8 @@ The snapshot is collected across separate requests. Changes between
 reads can make its rows differ in age. **Refresh history** starts over.
 **Back to page** restores the original filters and live page.
 While summaries stay fixed, session checks continue every 15 seconds.
+An unsuccessful session check closes the history view. A local timer
+also clears My work at the original session deadline, including offline.
 Task detail still requires a separate authorized request.
 
 ## Identity contract
@@ -205,8 +207,9 @@ target/release/cells-portal
 - `GET /api/session` returns a principal, session CSRF token and
   `expires_in` in seconds, `fleet_role` (null, operator or admin), and an
   `admin` flag true only for an administrator. Personal reads use `GET /api/tasks`, `GET /api/tasks/before/{cursor}`
-  and `GET /api/tasks/{task_id}`. Search and counts apply to the current
-  page. A direct link uses `/work#task/{task_id}`. Task IDs are 32 lowercase hex characters.
+  and `GET /api/tasks/{task_id}`. Search and counts cover the current
+  page or the loaded history. A direct link uses `/work#task/{task_id}`.
+  Task IDs are 32 lowercase hex characters.
   The UI sends `X-Cells-CSRF` on reads to detect an account change in a
   different tab. Sign-out uses `POST /auth/logout` with a same-origin
   Origin header and the matching CSRF token. It revokes the portal session.

@@ -4,6 +4,7 @@ import { portalRequest } from "../session";
 export const session = z.object({
   name: z.string().min(1),
   csrf: z.string().min(1),
+  expires_in: z.int().positive().max(1800),
   admin: z.boolean(),
   fleet_role: z.enum(["operator", "admin"]).nullish(),
 });
@@ -136,7 +137,7 @@ export function matches(t: Task, search: string) {
     v?.toLowerCase().includes(search.trim().toLowerCase()),
   );
 }
-// Counts describe only the tasks handed in, which is one loaded page. Each
+// Counts describe the current page or loaded history snapshot. Each
 // facet ignores its own selection so a count is what choosing it would show.
 export function facets(tasks: Task[], filter: Filter, project: string | null) {
   const views: Record<Filter, number> = {

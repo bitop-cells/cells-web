@@ -352,9 +352,9 @@ def verify_portal(tmp, root, env, api, task_id, other, cleanup, stop, port, sql)
                   const older = await (await fetch('/api/tasks/before/'+ids[1],{headers})).json();
                   return [older.tasks, ...await Promise.all(ids.map(async id=>(await fetch('/api/tasks/'+id,{headers})).status))];
                 }""",
-                    [task_id, other],
+                    [task_id, other, hashlib.md5(b"history-501").hexdigest()],
                 )
-                assert codes == [[], 404, 404], codes
+                assert codes == [[], 404, 404, 404], codes
             switch = page.get_by_role("button", name="Switch workspace")
             status = page.evaluate("""async () => {
               const me=await (await fetch('/api/session')).json();

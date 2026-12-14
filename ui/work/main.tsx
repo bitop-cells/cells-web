@@ -13,18 +13,20 @@ import { Work } from "./work";
 import { session, type Session, Unavailable, restoreLink } from "./tasks";
 import "./style.css";
 
+type LocalSession = Session & { deadline: number };
+
 function MyWork({
   me,
   end,
 }: {
-  me: Session;
+  me: LocalSession;
   end: (message: string | null) => void;
 }) {
   const [client] = useState(
     () =>
       new QueryClient({
         queryCache: new QueryCache({
-          onError: (error) => {
+          onError: (error, query) => {
             if (
               error instanceof Unavailable &&
               (error.status === 401 || error.status === 403)
@@ -33,6 +35,10 @@ function MyWork({
                 error.status === 403
                   ? "Access to your workspace was denied."
                   : "Your session expired. Sign in again to view your tasks.",
+              );
+            } else if (query.queryKey[0] === "history-session") {
+              end(
+                "We couldn’t verify your session. Sign in again to view your tasks.",
               );
             }
           },
@@ -54,13 +60,27 @@ function MyWork({
   const [closing, setClosing] = useState(false);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
+    const expire = () =>
+      end("Your session expired. Sign in again to view your tasks.");
+    const checkClock = () => {
+      if (Date.now() >= me.deadline) expire();
+    };
+    const timer = window.setTimeout(
+      expire,
+      Math.min(me.deadline - Date.now(), me.expires_in * 1000),
+    );
+    window.addEventListener("focus", checkClock);
+    document.addEventListener("visibilitychange", checkClock);
     const events = new BroadcastChannel("cells-session");
     events.onmessage = () => end(null);
     return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("focus", checkClock);
+      document.removeEventListener("visibilitychange", checkClock);
       events.close();
       client.clear();
     };
-  }, [client, end]);
+  }, [client, end, me]);
 
   async function signOut() {
     setClosing(true);
@@ -102,7 +122,7 @@ function MyWork({
 }
 
 function App() {
-  const [me, setMe] = useState<Session | null>();
+  const [me, setMe] = useState<LocalSession | null>();
   const [error, setError] = useState(false);
   const [message, setMessage] = useState<string | null>(loginError);
   const end = useCallback((reason: string | null) => {
@@ -114,14 +134,20 @@ function App() {
     const abort = new AbortController();
     async function load() {
       try {
+        const started = Date.now();
         const r = await portalRequest("session", abort.signal);
         if (r.status === 401) return setMe(null);
         if (r.status === 403)
           return end("Your account doesn’t have access to this workspace.");
         if (!r.ok) throw new Error();
         const identity = session.parse(await r.json());
+        // The server session has a fixed end. Polling cannot extend it.
+        if (abort.signal.aborted) return;
+        const deadline = started + identity.expires_in * 1000;
+        if (deadline <= Date.now())
+          return end("Your session expired. Sign in again to view your tasks.");
         restoreLink();
-        setMe(identity);
+        setMe({ ...identity, deadline });
       } catch {
         if (!abort.signal.aborted) setError(true);
       }

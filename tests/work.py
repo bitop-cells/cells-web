@@ -81,6 +81,8 @@ errors = []
 requests = []
 history_pages = {}
 session_csrf = "fixture"
+session_ttl = 1800
+session_fault = None
 
 
 def intercept(route):
@@ -102,7 +104,15 @@ def intercept(route):
     if path == "/api/session":
         if not signed_in:
             return route.fulfill(status=401)
-        return route.fulfill(json=dict(name="Alex Morgan", csrf=session_csrf, admin=False))
+        if session_fault == "offline":
+            return route.abort("internetdisconnected")
+        if session_fault == "unavailable":
+            return route.fulfill(status=503)
+        if session_fault == "invalid":
+            return route.fulfill(body="not json")
+        return route.fulfill(json=dict(
+            name="Alex Morgan", csrf=session_csrf, admin=False, expires_in=session_ttl
+        ))
     if path == "/auth/logout":
         assert req.method == "POST" and req.headers["x-cells-csrf"] == "fixture"
         assert req.headers["origin"] == ORIGIN
@@ -557,7 +567,34 @@ with sync_playwright() as pw:
     expect(login).to_be_visible()
     expect(rows).to_have_count(0)
     assert "/api/session" in requests and not task_reads()
+    expect(page.get_by_role("alert")).to_contain_text("session expired")
     session_csrf = "fixture"
+    for fault in ("invalid", "unavailable", "offline"):
+        page.reload()
+        history.click()
+        expect(rows).to_have_count(10)
+        session_fault = fault
+        page.clock.fast_forward(15100)
+        expect(login).to_be_visible()
+        expect(page.get_by_role("alert")).to_contain_text("verify your session")
+        expect(rows).to_have_count(0)
+        session_fault = None
+    # A later check reporting more time cannot extend this login.
+    session_ttl = 22
+    page.reload()
+    expect(rows).to_have_count(6)
+    session_ttl = 1800
+    history.click()
+    expect(rows).to_have_count(10)
+    page.clock.fast_forward(15100)
+    expect(rows).to_have_count(10)
+    requests.clear()
+    page.clock.fast_forward(7100)
+    expect(login).to_be_visible()
+    expect(page.get_by_role("alert")).to_contain_text("session expired")
+    expect(rows).to_have_count(0)
+    assert not requests
+    print("PASS: personal session deadline, changed identity and failed history checks")
     history_pages.clear()
     print("PASS: bounded history, cross-page filters, refresh and denial")
     TASKS.clear()

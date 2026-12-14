@@ -199,6 +199,8 @@ export function Work({ me, signOut }: { me: Session; signOut: () => void }) {
   useQuery({
     enabled: Boolean(archive),
     queryKey: ["history-session"],
+    retry: false,
+    networkMode: "always",
     queryFn: async ({ signal }) => {
       const response = await portalRequest("session", signal);
       if (!response.ok) throw new Unavailable(response.status);
@@ -208,7 +210,7 @@ export function Work({ me, signOut }: { me: Session; signOut: () => void }) {
         current.data.csrf !== me.csrf ||
         current.data.name !== me.name
       )
-        throw new Unavailable(403);
+        throw new Unavailable(401);
       return true;
     },
   });
