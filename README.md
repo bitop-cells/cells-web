@@ -160,6 +160,29 @@ By default it also exercises MCP discovery, identity rejection, read-only
 placement, quota and a drained worker. Set `CELLS_TEST_MCP=0` to run the
 console portion without the cells-mcp sibling.
 
+### Exercise a reusable MCP sandbox
+
+After building the management integration dependencies, run the following
+with a trusted local PostgreSQL image. The fixture supplies a dedicated
+temporary quota-one runner and private journal.
+
+```sh
+(cd ../cells-mcp && cargo build --locked --features sandbox)
+CELLS_TEST_PG_IMAGE=your-local-image-id CELLS_TEST_SANDBOX=1 python3 -B tests/stack.py
+(cd ../cells-mcp && cargo build --locked)
+```
+
+A scripted MCP client starts PostgreSQL inside a network-disabled container,
+transfers SQL and a small Perl app, and starts a frontend and API on
+loopback. The PostgreSQL image needs Perl and IO::Socket::INET. After
+reconnecting through a new MCP process the client chooses the next insert
+from a query result and checks the rendered order count changes from one
+to two. It handles a failed insert and tests stop/start,
+stale-generation rejection and deletion. The controller, ledger, encrypted
+link and SQL are real. VM lifecycle and disk receipts are simulated.
+The fixture can run alongside the task and portal tests below using the
+sandbox build, which includes the workspace feature.
+
 ### Include a pinned project
 
 After the builds above, use a workspace-enabled MCP binary for this run.

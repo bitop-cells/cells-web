@@ -409,6 +409,11 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
     if with_mcp:
         runner = provision("builder")
         accounts["builder"] = {"kind": "service", "role": "runner", "quota": 1}
+    with_sandbox = os.environ.get("CELLS_TEST_SANDBOX") == "1"
+    if with_sandbox:
+        assert with_mcp, "CELLS_TEST_SANDBOX needs MCP enabled"
+        sandbox_runner = provision("interactive")
+        accounts["interactive"] = dict(kind="service", role="runner", quota=1)
     durable = os.environ.get("CELLS_TEST_TASKS") == "1"
     planner = os.environ.get("CELLS_TEST_PLANNER")
     if planner and not durable:
@@ -512,7 +517,7 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             .strip()
         )
 
-    def open_mcp(project=None, submitter=None, address=api):
+    def open_mcp(project=None, submitter=None, address=api, *, sandbox=None):
         binary = root / "cells-mcp/target/debug/cells-mcp"
         settings = dict(
             env,
@@ -525,6 +530,17 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
                 CELLS_TASK_MODE="submit",
                 CELLS_RUNNER_PRINCIPAL=submitter,
                 CELLS_RUNNER_DIR=str(tmp / submitter),
+            )
+        elif sandbox:
+            settings["CELLS_SANDBOX_DIR"] = str(sandbox)
+            if durable:
+                denied = sp.run(
+                    [binary], env=settings, cwd=d, input=b"", capture_output=True, timeout=10
+                )
+                assert denied.returncode and b"without a task grant" in denied.stderr
+            settings.update(
+                CELLS_RUNNER_PRINCIPAL="interactive",
+                CELLS_RUNNER_DIR=str(sandbox_runner),
             )
         elif project:
             settings["CELLS_PROJECT_DIR"] = str(project)
@@ -728,3 +744,9 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         if planner:
             project_worker = Worker(docker, image, cleanup, planner=True)
             planner_fixture.verify(root, tmp, env, api, open_mcp, sql, stop, planner_plan)
+
+    if with_sandbox:
+        from sandbox_fixture import SandboxWorker, verify_sandbox
+
+        project_worker = SandboxWorker(docker, image, cleanup)
+        verify_sandbox(tmp, open_mcp, sql, project_worker)
