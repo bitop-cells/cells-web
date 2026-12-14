@@ -82,7 +82,7 @@ class Worker:
             expires_at=int(time.time()) + ttl,
         )
 
-    def fetch(self):
+    def fetch(self, port):
         self.fetches += 1
         response = sp.check_output(
             [
@@ -92,11 +92,12 @@ class Worker:
                 "-e",
                 r"""
                 alarm 3;
-                my $c = IO::Socket::INET->new(PeerAddr=>"127.0.0.1",PeerPort=>8080,
+                my $c = IO::Socket::INET->new(PeerAddr=>"127.0.0.1",PeerPort=>$ARGV[0],
                     Proto=>"tcp") or die;
                 print $c "GET / HTTP/1.0\r\n\r\n";
                 print while <$c>;
             """,
+                port,
             ],
             timeout=5,
         )

@@ -5,6 +5,7 @@ import { z } from "zod";
 import { api } from "./session";
 import { lease, validName, type Account, type Fleet } from "./model";
 import { Status } from "./fleet";
+import { ServiceActivity, type RequestActivity } from "./serviceActivity";
 
 const epoch = z.int().positive().max(253402300799);
 // Reject anything beyond the documented shape so new fields are never shown
@@ -18,7 +19,7 @@ export const listing = z
           cell_id: z.string().regex(/^c-[0-9a-f]{32}$/),
           // Worker aliases follow the same label rule as Cell names.
           host: z.string().refine(validName),
-          port: z.literal(8080),
+          port: z.int().min(1024).max(65535),
           expires_at: epoch,
           access: z.enum(["unused", "consumed"]),
         }),
@@ -106,14 +107,21 @@ export function useServices(open: boolean) {
   const view =
     !open || unsupported || denied
       ? null
-      : snapshot(query.data, query.dataUpdatedAt, query.isError, Date.now());
+      : snapshot(
+          query.data,
+          query.dataUpdatedAt,
+          query.isError || query.isPaused,
+          Date.now(),
+        );
   return {
     view,
     unsupported,
     denied,
     failed: query.isError && !unsupported,
     fetching: query.isFetching,
-    refresh: () => void query.refetch(),
+    refresh: (): void => {
+      void query.refetch();
+    },
     label: denied
       ? "Access denied"
       : unsupported
@@ -134,9 +142,11 @@ const time = (seconds: number) => new Date(seconds * 1000).toLocaleTimeString();
 export function Services({
   state: { view, unsupported, denied, failed, refresh },
   fleet,
+  activity,
 }: {
   state: ServicesState;
   fleet?: Fleet;
+  activity: RequestActivity;
 }) {
   if (denied) return <p role="alert">This session cannot read services.</p>;
   if (unsupported)
@@ -148,8 +158,8 @@ export function Services({
   return (
     <>
       <p className="caption">
-        Each Cell listed here allows its agent one private request. Viewing this
-        list never contacts the service.
+        Each task allows one private GET on the port approved by its plan.
+        Viewing this list never contacts the service.
       </p>
       {failed && (
         <div role="alert">
@@ -255,6 +265,7 @@ export function Services({
               </tbody>
             </table>
           </div>
+          <ServiceActivity activity={activity} />
         </>
       )}
     </>

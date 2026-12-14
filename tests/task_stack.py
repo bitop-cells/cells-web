@@ -38,7 +38,7 @@ def prepare(tmp, root, env, accounts, provision):
     # The guest process and HTTP client share only container loopback.
     (repo / "service.sh").write_text(r"""exec perl -MIO::Socket::INET -e '
         alarm 25;
-        my $s = IO::Socket::INET->new(LocalAddr=>"127.0.0.1", LocalPort=>8080,
+        my $s = IO::Socket::INET->new(LocalAddr=>"127.0.0.1", LocalPort=>3001,
             Proto=>"tcp", Listen=>1) or die;
         $|=1; print "fixture ready\n";
         my $client = $s->accept() or die;
@@ -81,7 +81,7 @@ def prepare(tmp, root, env, accounts, provision):
         [
             sys.executable, "-B", root / "cells-mcp/tools/prepare_project.py",
             "--repo", repo, "--revision", "HEAD", "--runner", "builder-five",
-            "--service-port", "8080", "--max-lease-seconds", "7200",
+            "--service-port", "3001", "--max-lease-seconds", "7200",
             "--out", conflict, "--step", "extended.sh", "--include", "extended.sh",
             "--artifact", "report.txt",
         ],
@@ -114,7 +114,7 @@ def prepare(tmp, root, env, accounts, provision):
                 "HEAD" if secondary or suffix in ("four", "five") else "HEAD~1",
                 "--runner",
                 runner,
-                *(["--service-port", "8080"] if suffix == "four" else []),
+                *(["--service-port", "3001"] if suffix == "four" else []),
                 *(["--max-lease-seconds", "7200"] if extended else []),
                 "--out",
                 directory,
@@ -447,7 +447,7 @@ def verify_service(tmp, root, env, api, open_mcp, sql, stop, other, simulation, 
             "SELECT cell_id, floor(extract(epoch FROM started_at))::bigint + 300 "
             "FROM operations WHERE verb='run' AND actor='builder-four' ORDER BY seq DESC LIMIT 1"
         ).split("|")
-        hint = dict(port=8080, access=access, expires_at=int(expiry))
+        hint = dict(port=3001, access=access, expires_at=int(expiry))
         assert snapshot["services"] == [dict(hint, cell_id=cid, host="worker")]
         assert detail["service"] == metadata["service"] == hint
 
@@ -457,7 +457,7 @@ def verify_service(tmp, root, env, api, open_mcp, sql, stop, other, simulation, 
         tools = send("tools/list", {}, 2)["result"]["tools"]
         assert "fetch_task_service" in [t["name"] for t in tools]
         plan = call("cell_task_info", {})
-        assert plan["service_port"] == 8080
+        assert plan["service_port"] == 3001
         task = secrets.token_hex(16)
         query = {"task_id": task}
         fetch = "fetch_task_service"
@@ -515,12 +515,19 @@ def verify_service(tmp, root, env, api, open_mcp, sql, stop, other, simulation, 
         ready(query)
         check_inventory(query, "unused")
         assert simulation.fetches == 0
-        call(fetch, dict(query, port=8081), True)
+        # Only the task ID is caller-supplied, even for the approved port.
+        for override in (
+            {"port": 8080}, {"port": 8081}, {"port": 3001},
+            {"path": "/other"}, {"method": "POST"}, {"host": "other"},
+        ):
+            call(fetch, {**query, **override}, True)
+        check_inventory(query, "unused")
+        assert simulation.fetches == 0
         response = call(fetch, query)
         assert response == dict(
             query,
             plan_sha256=plan["plan_sha256"],
-            port=8080,
+            port=3001,
             untrusted_text="fixture service",
         )
         check_inventory(query, "consumed")
@@ -556,7 +563,7 @@ def verify_service(tmp, root, env, api, open_mcp, sql, stop, other, simulation, 
         print("PASS: scoped task status discovers the same service window and withdraws it on cancel.")
         print("PASS: manager inventory tracks unused, consumed and revoked access without a guest probe.")
         print(
-            "PASS: private task, one audited container HTTP GET, denied override, sibling, replay and unused access after cancellation, both deletions verified."
+            "PASS: private task, one audited container HTTP GET / on port 3001, denied overrides, sibling, replay and unused access after cancellation, both deletions verified."
         )
     finally:
         if worker:

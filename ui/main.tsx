@@ -24,6 +24,7 @@ import "./style.css";
 
 import { pages, Sidebar, Tabs } from "./navigation";
 import { Tasks } from "./activity";
+import { recentRequests } from "./serviceActivity";
 import { Charts, useHistory } from "./history";
 import { api, signOut, minutesLeft, remoteFleet, beginFleet } from "./session";
 import {
@@ -167,7 +168,19 @@ function App({ me }: { me: Account }) {
       ? actionsFor(detail, page, id)
       : [];
   const locked = !data || info.isError || blocked;
-  const busy = listed ? service.fetching : info.isFetching;
+  const busy = info.isFetching || (listed && service.fetching);
+  const activity = listed
+    ? recentRequests(
+        info.isError || info.isPaused || incomplete ? undefined : data?.events,
+        info.dataUpdatedAt,
+        !!service.view?.fresh,
+        Date.now(),
+      )
+    : null;
+  const refreshServices = () => {
+    service.refresh();
+    refresh();
+  };
   const snapshot = action?.verb === "create" ? data : detail;
   const stale = !!(action && snapshot && !current(action, snapshot));
   const back = () => (action?.verb === "create" ? open("plan") : close());
@@ -261,13 +274,13 @@ function App({ me }: { me: Account }) {
                 <h1>{heading}</h1>
                 <Status
                   good={
-                    listed
-                      ? !!service.view?.fresh
-                      : !!data && !info.isError && !incomplete
+                    listed ? !!activity : !!data && !info.isError && !incomplete
                   }
                   label={
                     listed
-                      ? service.label
+                      ? service.view?.fresh && !activity
+                        ? "Partial"
+                        : service.label
                       : info.isError
                         ? "Offline"
                         : !data
@@ -299,7 +312,7 @@ function App({ me }: { me: Account }) {
                   title={listed ? "Refresh services" : "Refresh inventory"}
                   aria-label={listed ? "Refresh services" : "Refresh inventory"}
                   disabled={busy}
-                  onClick={listed ? service.refresh : refresh}
+                  onClick={listed ? refreshServices : refresh}
                 >
                   <RefreshCw className={busy ? "spin" : ""} />
                 </button>
@@ -337,7 +350,13 @@ function App({ me }: { me: Account }) {
             {!listed && info.isPending && (
               <p className="empty">Reading fleet inventory…</p>
             )}
-            {listed && <Services state={service} fleet={data} />}
+            {listed && (
+              <Services
+                state={{ ...service, refresh: refreshServices }}
+                fleet={activity ? data : undefined}
+                activity={activity}
+              />
+            )}
             {!listed &&
               data &&
               (id ? (
@@ -354,7 +373,7 @@ function App({ me }: { me: Account }) {
                 <Inventory page={page} key={page} data={data} />
               ))}
           </main>
-          {data && <Tasks events={data.events} />}
+          {!listed && data && <Tasks events={data.events} />}
         </div>
       </div>
       {panel && (
@@ -390,7 +409,7 @@ function App({ me }: { me: Account }) {
           )}
           {panel === "search" && data && (
             <Finder
-              fleet={data}
+              fleet={listed && !activity ? { ...data, events: [] } : data}
               close={close}
               manager={manager}
               services={services}

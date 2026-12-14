@@ -102,9 +102,11 @@ No shared login or identity provider is configured.
 
 - **Services** lists private task service permissions for paired managers
   and portal fleet administrators. The console checks every five seconds
-  while open. It shows the Cell, host, fixed request, remaining permission
-  and expiry. A consumed request may have failed. Refreshing never probes
-  a guest. A failed refresh hides access state and a denial clears the list.
+  while open. It shows the Cell, host, approved port, remaining permission
+  and expiry. Each service plan pins a single port from 1024 to 65535
+  for one `GET /` per task. The caller cannot change the port or path.
+  A consumed request may have failed. Refreshing never probes a guest.
+  A failed refresh hides access state and a denial clears the list.
 - Available capacity across accepting hosts vs. the configured pool, not
   CPU utilization. Resource views show unreserved resources and admission
   state separately. Incomplete inventory is not an empty result.
@@ -201,11 +203,12 @@ CELLS_TEST_PG_IMAGE=your-local-image-id CELLS_TEST_TASKS=1 CELLS_TEST_PORTAL=1 p
 
 Use the sibling cells-mcp checkout containing `observe-offline.sh` and
 `verify-offline.sh`. This test creates disposable identities for two
-owners and four agents. The first owner has three pinned projects with
+owners and five agents. The first owner has four pinned projects with
 separate submitters, runners and private journals. The service fixture
 requires Perl with IO::Socket::INET in the PostgreSQL image. It performs
-one HTTP GET over loopback inside a network-disabled container, checks
-the audit transitions, then cancels a fresh task with unused access.
+one HTTP GET over loopback on the approved port 3001 inside a
+network-disabled container. It rejects port overrides (including 8080),
+checks the audit transitions, then cancels a fresh task with unused access.
 The manager checks unused, consumed and withdrawn permissions throughout.
 The worker and private TAP are simulated.
 Submission exits before the executor starts. The fixture checks queued

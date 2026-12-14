@@ -152,6 +152,16 @@ same-origin POST to `actions` with a 4096-byte limit. The server checks
 the target and session again before dispatch. Host admission and service
 inventory require the admin role even on direct API calls. Viewing
 services neither fetches guest content nor spends an agent's request.
+The Services table shows the port approved for each task's single
+`GET /`. It accepts ports from 1024 to 65535 and has no port controls.
+
+Recent requests filters the newest 20 fleet operations available in the
+overview. It counts agent GETs (`task-service`) and operator fetches
+(`fetch`) separately, including operations for Cells that have since
+expired. Counts describe recorded attempts. An unconfirmed operation
+may have reached the guest. The console hides these counts and records
+if either read fails, fleet inventory is incomplete or either snapshot
+is stale. Refresh services reads both sources again.
 
 Before enabling remote ingress, verify an isolated role matrix, a
 dedicated writable journal, a signed portal image and role-specific

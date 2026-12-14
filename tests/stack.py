@@ -80,10 +80,10 @@ def agent(sock):
                 assert (
                     project_worker.expect_service
                     and gen == "1"
-                    and args[2:] == ["8080"]
+                    and args[2:] == ["3001"]
                 )
                 assert cells[cid]["network"] == "private"
-                value = dict(id=cid, body=project_worker.fetch())
+                value = dict(id=cid, body=project_worker.fetch(args[2]))
             elif project_worker and op in ("exec", "put", "get"):
                 cid, gen = args[1].split("@")
                 assert cells[cid]["generation"] == int(gen)

@@ -208,7 +208,7 @@ fn now() -> u64 {
 fn inventory(observed_at: u64) -> Value {
     json!({"observed_at":observed_at,"services":[
         {"cell_id":format!("c-{}","0".repeat(32)),"host":"worker","port":8080,"expires_at":observed_at+600,"access":"unused"},
-        {"cell_id":format!("c-{}","1".repeat(32)),"host":"other","port":8080,"expires_at":observed_at+60,"access":"consumed"},
+        {"cell_id":format!("c-{}","1".repeat(32)),"host":"other","port":3001,"expires_at":observed_at+60,"access":"consumed"},
     ]})
 }
 struct Registry {
@@ -411,6 +411,8 @@ async fn service_inventory_fails_closed_on_identity_session_and_data() {
     extra["services"][0]["token"] = json!("private");
     let mut address = inventory(now());
     address["services"][1]["host"] = json!("10.0.0.7");
+    let mut privileged = inventory(now());
+    privileged["services"][1]["port"] = json!(1023);
     let mut many = inventory(now());
     many["services"] = json!(vec![many["services"][0].clone(); 257]);
     for reply in [
@@ -418,6 +420,7 @@ async fn service_inventory_fails_closed_on_identity_session_and_data() {
         inventory(now() + 3600),
         extra,
         address,
+        privileged,
         many,
         json!({"error":"offline"}),
         json!([]),

@@ -48,7 +48,7 @@ fn checked(reply: Value, now: u64) -> Option<Value> {
     let valid = |s: &Service| {
         cell_id(&s.cell_id)
             && label(&s.host)
-            && s.port == 8080
+            && s.port >= 1024
             && s.expires_at > inventory.observed_at
             && s.expires_at <= MAX_EPOCH
             && cells.insert(s.cell_id.clone())
@@ -96,6 +96,16 @@ mod tests {
             listing(vec![service(), consumed]),
             full_page(LIMIT),
         ] {
+            assert_eq!(checked(reply.clone(), NOW), Some(reply));
+        }
+    }
+
+    #[test]
+    fn approved_nonprivileged_ports_pass_unchanged() {
+        for port in [1024, 3001, 8080, 65535] {
+            let mut entry = service();
+            entry["port"] = json!(port);
+            let reply = listing(vec![entry]);
             assert_eq!(checked(reply.clone(), NOW), Some(reply));
         }
     }
@@ -178,7 +188,7 @@ mod tests {
             (
                 "port",
                 vec![
-                    json!(8081),
+                    json!(1023),
                     json!(0),
                     json!(65536),
                     json!(-1),

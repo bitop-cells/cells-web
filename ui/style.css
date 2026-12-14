@@ -1217,3 +1217,55 @@ code svg {
     color: var(--dim);
   }
 }
+
+.serviceActivity {
+  margin-top: 26px;
+}
+.requestCounts {
+  display: flex;
+  gap: 8px 20px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  margin-block: 12px;
+}
+.requestCounts strong {
+  font-variant-numeric: tabular-nums;
+  margin-left: 4px;
+}
+@media (max-width: 740px) {
+  .serviceActivity table,
+  .serviceActivity tbody {
+    display: block;
+  }
+  .serviceActivity thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .serviceActivity tr {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 8px;
+    padding: 12px 6px;
+    border-top: 1px solid var(--rule);
+  }
+  .serviceActivity .scroll td,
+  .serviceActivity .scroll td:first-child {
+    position: static;
+    padding: 0;
+    height: auto;
+    border: 0;
+    background: transparent;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .serviceActivity td:nth-child(even) {
+    text-align: right;
+  }
+  .serviceActivity td:nth-child(n + 3) {
+    color: var(--dim);
+    font-size: 11px;
+  }
+}

@@ -1,5 +1,6 @@
 import { it, expect, vi, afterEach } from "vitest";
-import { account } from "./model";
+import { recentRequests } from "./serviceActivity";
+import { account, type Operation } from "./model";
 import { pagesFor } from "./navigation";
 import {
   listing,
@@ -50,6 +51,15 @@ it("guards deep links and has no detail view", () => {
       expect(route(path, allowed)).toBe(path);
 });
 
+it("preserves each plan’s approved port in a mixed inventory", () => {
+  const services = [1024, 3001, 8080, 65535].map((port, index) => ({
+    ...service,
+    cell_id: id(String(index)),
+    port,
+  }));
+  expect(listing.parse({ ...reply, services }).services).toEqual(services);
+});
+
 it("accepts only the exact response", () => {
   expect(listing.parse(reply)).toEqual(reply);
   expect(listing.parse({ observed_at: 1, services: [] }).services).toEqual([]);
@@ -66,6 +76,9 @@ it("accepts only the exact response", () => {
     { host: "worker.example" },
     { host: "w".repeat(33) },
     { port: 80 },
+    { port: 1023 },
+    { port: 65536 },
+    { port: 3001.5 },
     { port: "8080" },
     { expires_at: 1060.5 },
     { expires_at: "1060" },
@@ -165,4 +178,43 @@ it("only reads the services path and fails closed", async () => {
   await expect(fetchServices(signal)).rejects.toThrow();
   respond(200, "<html>");
   await expect(fetchServices(signal)).rejects.toThrow();
+});
+
+it("counts request records only inside the newest 20 fleet operations", () => {
+  const events: Operation[] = Array.from({ length: 21 }, (_, index) => ({
+    seq: 21 - index,
+    request_id: (21 - index).toString(16).padStart(32, "0"),
+    actor: "operator",
+    verb: "get",
+    state: "ok",
+    id: null,
+    host: null,
+    started_at: 1000,
+    finished_at: 1001,
+  }));
+  events[0].verb = "task-service";
+  events[1].verb = "fetch";
+  events[1].state = "unconfirmed";
+  events[2].state = "unconfirmed";
+  events[19].verb = "task-service";
+  events[20].verb = "fetch";
+  expect(recentRequests(events, 1000, true, 21000)).toEqual({
+    received: 1000,
+    sampled: 20,
+    rows: [events[0], events[1], events[19]],
+    task: 2,
+    operator: 1,
+    uncertain: 1,
+  });
+});
+
+it("distinguishes a fresh empty sample from missing or stale activity", () => {
+  expect(recentRequests([], 1000, true, 1000)).toMatchObject({
+    sampled: 0,
+    rows: [],
+  });
+  expect(recentRequests(undefined, 1000, true, 1000)).toBeNull();
+  expect(recentRequests([], 1000, false, 1000)).toBeNull();
+  expect(recentRequests([], 1000, true, 21001)).toBeNull();
+  expect(recentRequests([], 1000, true, 999)).toBeNull();
 });
