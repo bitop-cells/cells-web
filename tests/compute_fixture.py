@@ -35,6 +35,7 @@ EXPECTED_TOOLS = {
     "set_project",
     "connect_project",
     "disconnect_project",
+    "list_project_connections",
 }
 PROJECT_LABEL_RE = re.compile(r"^[a-z](?:[a-z0-9-]{0,29}[a-z0-9])?$")
 PROJECT_VERBS = ("project-set", "project-delete")
@@ -1704,10 +1705,10 @@ def verify_compute_projects(tmp, open_mcp, sql, worker, accounts, api=None, curl
                     **_project_args(name, revision, members, delete=delete, key=key))
         assert _projects(client.call("list_projects")) == before
 
-    # 1. Every compute client lists 22 tools; list_projects is read-only and strict.
+    # 1. Every compute client lists 23 tools; list_projects is read-only and strict.
     net = _Client(*open_mcp(compute=_mkdir_private(tmp / "compute-projects-a"), principal=NET_RUNNER))
     tools = {t["name"]: t for t in net.tools()}
-    assert set(tools) == EXPECTED_TOOLS and len(tools) == 22, sorted(tools)
+    assert set(tools) == EXPECTED_TOOLS and len(tools) == 23, sorted(tools)
     assert tools["list_projects"].get("annotations", {}).get("readOnlyHint") is True, tools["list_projects"]
     assert tools["set_project"].get("annotations", {}).get("readOnlyHint") is not True, tools["set_project"]
     assert _projects(net.call("list_projects")) == {}
@@ -1980,7 +1981,7 @@ def verify_compute_projects(tmp, open_mcp, sql, worker, accounts, api=None, curl
     assert len(worker.launches) == 4 and not worker.guests
     assert not any(f["--network"] == "internet" and f["id"] != a for f in worker.launches)
     print(
-        "PASS: RC25 compute projects: 22 tools, create/update/replay/stale/reconnect/delete, "
+        "PASS: RC25 compute projects: 23 tools, create/update/replay/stale/reconnect/delete, "
         "one project per Cell, released members dropped, name reuse and 8 active groups, "
         "peer namespace and unlinked denial"
         + (", direct hybrid 400/403 and shared inventory" if curl else "")
@@ -2021,6 +2022,20 @@ def _connection(result, name, revision, rules=None, seconds=None):
     return result
 
 
+def _connections(result):
+    """Validate an exact {observed_at, connections} listing sorted by name; returns the rows."""
+    assert isinstance(result, dict) and set(result) == {"observed_at", "connections"}, result
+    seen, rows = result["observed_at"], result["connections"]
+    assert type(seen) is int and abs(seen - time.time()) <= 5, result  # Unix DB seconds.
+    assert isinstance(rows, list) and [r["name"] for r in rows] == sorted(r["name"] for r in rows), result
+    for r in rows:
+        assert isinstance(r, dict) and set(r) == {"name", "revision", "rules", "expires_at", "state"}, r
+        assert type(r["revision"]) is int and type(r["expires_at"]) is int and r["expires_at"] > seen, r
+        assert r["state"] in ("confirmed", "unconfirmed") and isinstance(r["rules"], list), r
+        assert all(isinstance(x, dict) and set(x) == {"from", "to", "port"} for x in r["rules"]), r
+    return rows
+
+
 def verify_compute_project_network(tmp, open_mcp, sql, worker, accounts, api=None, curl=None):
     """RC26: controller-issued, time-bound directed TCP between one project's Cells.
 
@@ -2037,12 +2052,15 @@ def verify_compute_project_network(tmp, open_mcp, sql, worker, accounts, api=Non
     def project_calls():
         return list(worker.project_calls)
 
-    # 1. The project runner lists 22 tools; connection changes are not read-only.
+    # 1. The project runner lists 23 tools; connection changes are not read-only.
     grp = _Client(*open_mcp(compute=_mkdir_private(tmp / "compute-group-a"), principal=PROJECT_RUNNER))
     tools = {t["name"]: t for t in grp.tools()}
-    assert set(tools) == EXPECTED_TOOLS and len(tools) == 22, sorted(tools)
+    assert set(tools) == EXPECTED_TOOLS and len(tools) == 23, sorted(tools)
     for name in ("connect_project", "disconnect_project"):
         assert tools[name].get("annotations", {}).get("readOnlyHint") is not True, tools[name]
+    listing = tools["list_project_connections"]
+    assert listing.get("annotations", {}).get("readOnlyHint") is True, listing
+    assert _connections(grp.call("list_project_connections")) == []
     assert _parse_inventory(grp.call("list_cells")) == {}
     assert _projects(grp.call("list_projects")) == {}
 
@@ -2347,6 +2365,28 @@ def verify_project_network_withdrawal(
     assert conn["active"] and _policy_valid(conn["policy"]), conn
     assert conn["policy"]["expires_at"] == opened["expires_at"]
     assert sql(open_conns) == "1"
+    held = [dict(name="hold", revision=1, rules=rules, expires_at=opened["expires_at"], state="confirmed")]
+    path = "/v1/compute/connections"
+
+    def listed(client, expect):
+        """Read-only listing over MCP (strict, no args) and, with curl, direct GET."""
+        ops, calls = sql("select count(*) from operations"), len(worker.ops)
+        assert _connections(client.call("list_project_connections")) == expect
+        client.call("list_project_connections", deny=True, name="hold")
+        client.call("list_project_connections", deny=True, request_id=secrets.token_hex(16))
+        if curl:
+            code, got = _hybrid(curl, tmp, api, PROJECT_RUNNER, "GET", path)
+            assert code == 200 and _connections(got) == expect, (code, got)
+            for role in ("alice", NET_OWNER):  # Manager and member: not runners.
+                assert _hybrid(curl, tmp, api, role, "GET", path)[0] == 403, role
+            for role in (NET_RUNNER, PEER_RUNNER):  # Linked to the same owner, own scope.
+                code, got = _hybrid(curl, tmp, api, role, "GET", path)
+                assert code == 200 and _connections(got) == [], (role, code, got)
+            assert 400 <= _hybrid(curl, tmp, api, PROJECT_RUNNER, "GET", path, {}, idempotency=False)[0] < 500
+            assert 400 <= _hybrid(curl, tmp, api, PROJECT_RUNNER, "GET", path, {})[0] < 500
+        assert sql("select count(*) from operations") == ops and len(worker.ops) == calls
+
+    listed(grp, held)
     if curl:
         code, me = _hybrid(curl, tmp, api, PROJECT_RUNNER, "GET", "/v1/me")
         assert code == 200 and me.get("compute_network") == "project" and me.get("compute_projects") is True, (
@@ -2369,6 +2409,7 @@ def verify_project_network_withdrawal(
     for client in (grp, fresh):
         assert set(_parse_inventory(client.call("list_cells"))) == {web["id"], api_cell["id"]}
         assert _projects(client.call("list_projects")) == {"hold": (1, members)}
+        listed(client, held)  # Still listed after approval withdrawal.
     assert conn["active"] and sql(open_conns) == "1" and len(worker.launches) == 2
     assert web_guest["record"]["state"] == "running"
     assert worker.guests[api_cell["id"]]["record"]["state"] == "running"
@@ -2381,7 +2422,6 @@ def verify_project_network_withdrawal(
 
     # 3. New connection opens, project launches, group changes while held,
     #    guest use (exec/put/get) and non-owner disconnects are all blocked.
-    path = "/v1/compute/connections"
     direct = {"name": "hold", "revision": 1, "seconds": 30, "rules": rules}
     close_body = {"name": "hold", "revision": 1, "seconds": 0, "rules": []}
     for client in (grp, fresh):
@@ -2417,6 +2457,10 @@ def verify_project_network_withdrawal(
         ("compute-one-w", "compute-one"),
     ):
         other = _Client(*open_mcp(compute=_mkdir_private(tmp / name), principal=principal))
+        if not accounts[principal].get("compute_owner"):
+            other.call("list_project_connections", deny=True)
+        else:
+            assert _connections(other.call("list_project_connections")) == []
         other.call("disconnect_project", deny=True, **_disconnect_args("hold", 1))
         other.close()
 
@@ -2453,6 +2497,8 @@ def verify_project_network_withdrawal(
     _connection(fresh.call("disconnect_project", **_disconnect_args("hold", 1, key=key_close)), "hold", 1)
     assert worker.project_calls == [("project-open", wire_key), ("project-close", wire_key)]
     assert not conn["active"] and sql(open_conns) == "0"
+    for client in (grp, fresh):
+        listed(client, [])
     fresh.call("disconnect_project", deny=True, **_disconnect_args("hold", 1, key=key_close))
     grp.call("disconnect_project", deny=True, **_disconnect_args("hold", 1))
     for client in (grp, fresh):
@@ -2546,7 +2592,8 @@ def verify_project_network_withdrawal(
     assert sql("select count(*) from ownership where released_at is null") == "0"
     print(
         "PASS: RC26 project withdrawal: active project connection and Cells survived controller "
-        "restart with compute_network withdrawn; new opens/launches/group edits/exec/put/get/start "
+        "restart with compute_network withdrawn and stayed listed (MCP and GET, own runner only) until "
+        "disconnect; new opens/launches/group edits/exec/put/get/start "
         "and non-owner disconnects refused, owner disconnected from fresh client, status/stop/delete "
         "allowed, "
         + ("direct 403/409 and manager start denial verified, " if curl else "")

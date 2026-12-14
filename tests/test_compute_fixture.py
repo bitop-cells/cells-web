@@ -313,8 +313,9 @@ class ComputeFixtureTests(unittest.TestCase):
         self.assertEqual(worker.ops, ["run", "status", "exec", "delete"])
 
     def test_project_tools_and_inventory_shape(self):
-        self.assertEqual(len(EXPECTED_TOOLS), 22)
-        self.assertLessEqual({"list_projects", "set_project", "connect_project", "disconnect_project"},
+        self.assertEqual(len(EXPECTED_TOOLS), 23)
+        self.assertLessEqual({"list_projects", "set_project", "connect_project", "disconnect_project",
+                              "list_project_connections"},
                              EXPECTED_TOOLS)
         self.assertEqual(PROJECT_VERBS, ("project-set", "project-delete"))
         a, b = ("c-" + secrets.token_hex(16) for _ in range(2))
@@ -738,6 +739,17 @@ class ComputeFixtureTests(unittest.TestCase):
                             return key, c
                     return None, None
 
+                def listing(actor):
+                    now = int(time.time())
+                    rows = sorted(
+                        (dict(name=c["name"], revision=c["revision"], rules=c["rules"],
+                              expires_at=c["expires_at"], state="confirmed")
+                         for c in conns.values()
+                         if c["actor"] == actor and c["closed_by"] is None and c["expires_at"] > now),
+                        key=lambda r: r["name"],
+                    )
+                    return {"observed_at": now, "connections": rows}
+
                 def restart_controller(change):
                     state["restarts"] += 1
                     change(roster)
@@ -988,10 +1000,17 @@ class ComputeFixtureTests(unittest.TestCase):
                                 "owner": owner,
                                 "name": name,
                                 "revision": rev,
+                                "rules": args["rules"],
+                                "expires_at": expires,
                                 "closed_by": None,
                             }
                             record_op(principal, "project-open")
                             return ok_reply(number, {"name": name, "revision": rev, "expires_at": expires, "rules": args["rules"]})
+
+                        if tool == "list_project_connections":
+                            if args or not owner:
+                                return err_reply(number, "denied")
+                            return ok_reply(number, listing(principal))
 
                         if tool == "disconnect_project":
                             if not owner:
@@ -1027,6 +1046,10 @@ class ComputeFixtureTests(unittest.TestCase):
                         if acct.get("compute_network"):
                             me["compute_network"] = acct["compute_network"]
                         return 200, me
+                    if method == "GET" and path == "/v1/compute/connections":
+                        if acct["role"] != "runner" or not acct.get("compute_owner"):
+                            return 403, {"error": "denied"}
+                        return (400, {"error": "unexpected body"}) if body is not None else (200, listing(role))
                     if method == "POST" and path == "/v1/compute/connections":
                         if acct["role"] != "runner" or not acct.get("compute_owner"):
                             return 403, {"error": "denied"}
@@ -1074,6 +1097,10 @@ class ComputeFixtureTests(unittest.TestCase):
                     self.assertIn((PROJECT_RUNNER, "POST", "/v1/compute/connections"), hybrid_calls)
                     self.assertIn(("alice", "POST", "/v1/compute/connections"), hybrid_calls)
                     self.assertIn((NET_OWNER, "POST", "/v1/compute/connections"), hybrid_calls)
+                    gets = [r for r, m, p in hybrid_calls if (m, p) == ("GET", "/v1/compute/connections")]
+                    self.assertEqual(gets.count(PROJECT_RUNNER), 5 * 3)  # 3 held + 2 empty reads; 1 ok + 2 refused each.
+                    self.assertEqual(gets.count("alice"), 5)
+                    self.assertIn("listed (MCP and GET", stdout.getvalue())
                     self.assertTrue(any(r == "alice" and p.endswith("/start") for r, _, p in hybrid_calls))
                 else:
                     self.assertEqual(hybrid_calls, [])
