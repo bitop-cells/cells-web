@@ -859,6 +859,10 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         verify_compute_project_network(tmp, open_mcp, sql, project_worker, accounts, api, curl)
         project_worker = GuestComputeWorker(docker, image, cleanup)
         verify_compute_processes(tmp, open_mcp, sql, project_worker)
+        from sync_fixture import SyncWorker, verify_sync
+
+        project_worker = SyncWorker(docker, image, cleanup)
+        verify_sync(tmp, root, env, api, open_mcp, sql, project_worker)
 
         def restart_controller(change):
             global controller
