@@ -880,3 +880,10 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         controller = launch_controller(CELLS_RELAY_RUNNER=PROJECT_RUNNER)
         project_worker = RelayWorker("worker", path.parent)
         verify_relay(tmp, root, env, cleanup, stop, open_mcp, sql, project_worker, second_home)
+
+    if os.environ.get("CELLS_TEST_FORWARD") == "1":
+        from forward_fixture import ForwardWorker, verify_forward
+
+        assert not with_relay, "run the single-worker forward and relay phases separately"
+        project_worker = ForwardWorker(docker, image, cleanup)
+        verify_forward(tmp, root, env, sql, project_worker, stop)

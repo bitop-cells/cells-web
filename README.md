@@ -160,6 +160,22 @@ By default it also exercises MCP discovery, identity rejection, read-only
 placement, quota and a drained worker. Set `CELLS_TEST_MCP=0` to run the
 console portion without the cells-mcp sibling.
 
+### Verify local forwarding and one-use previews
+
+From this directory run `CELLS_TEST_PG_IMAGE=your-local-image-id ./check forward`.
+Use the Docker and browser prerequisites above and keep cells-cli and
+cells-runtime beside the other checkouts. This builds the CLI, controller,
+worker link and console offline. It uses a temporary operator identity and
+a simulated VM supervisor. The HTTP server runs on loopback inside a
+separate container with external networking disabled.
+
+The test checks two authorized reads, invalid credentials and paths, browser
+cookie refusal, single use and plain text rendering. A simulated restart
+during a fetch must prevent delivery. Stopping the service before the next
+read must prevent dispatch. PostgreSQL must record exactly four successful
+fetches, including the withheld response, and no assignments after deletion.
+Run this separately from `./check stack` because they use the same ports.
+
 ### Exercise a reusable MCP sandbox
 
 After building the management integration dependencies, run the following
