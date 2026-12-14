@@ -298,6 +298,18 @@ def verify_portal(tmp, root, env, api, task_id, other, cleanup, stop, port, sql)
         time.sleep(0.05)
     else:
         raise RuntimeError("Isolated portal failed to start")
+
+    def enter(browser, who, roles):
+        """Sign one more member in on a separate page, after the checks below."""
+        nonlocal subject, groups
+        subject, groups = who, roles
+        page = browser.new_page()
+        page.set_default_timeout(7500)
+        page.goto(origin + "/work")
+        page.get_by_role("link", name="Sign in", exact=True).click()
+        expect(page.get_by_role("heading", name="My work")).to_be_visible()
+        return page
+
     with sync_playwright() as pw:
         browser = pw.chromium.launch(
             args=["--ignore-certificate-errors-spki-list=" + pin]
@@ -366,7 +378,8 @@ def verify_portal(tmp, root, env, api, task_id, other, cleanup, stop, port, sql)
             else:
                 expect(page.get_by_text("No tasks yet")).to_be_visible()
                 expect(page.get_by_role("button", name="Search history")).to_have_count(0)
-                codes = page.evaluate(
+                # Not `codes`: the provider keeps issuing from that for later sign-ins.
+                hidden = page.evaluate(
                     """async ids=>{
                   const s=await (await fetch('/api/session')).json();
                   const headers = {'X-Cells-CSRF':s.csrf};
@@ -375,7 +388,7 @@ def verify_portal(tmp, root, env, api, task_id, other, cleanup, stop, port, sql)
                 }""",
                     [task_id, other, hashlib.md5(b"history-501").hexdigest()],
                 )
-                assert codes == [[], 404, 404, 404], codes
+                assert hidden == [[], 404, 404, 404], hidden
             switch = page.get_by_role("button", name="Switch workspace")
             status = page.evaluate("""async () => {
               const me=await (await fetch('/api/session')).json();
@@ -473,3 +486,4 @@ def verify_portal(tmp, root, env, api, task_id, other, cleanup, stop, port, sql)
     print(
         "PASS: HTTPS + signed OIDC, PKCE, wrong group, real personal report, cross-owner denial, workspace switching, fleet role enforcement, audited lifecycle and logout."
     )
+    return origin, pin, enter

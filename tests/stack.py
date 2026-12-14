@@ -353,7 +353,7 @@ with tempfile.TemporaryDirectory(dir="/tmp") as d, contextlib.ExitStack() as cle
                 "/bin/sh",
                 image,
                 "-c",
-                "exec sleep 180",
+                "exec sleep 300",
             ]
         )
         .decode()
@@ -462,6 +462,7 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             for person in ("one", "two"):
                 accounts["compute-" + person]["compute_owner"] = "member-" + person
     with_relay = os.environ.get("CELLS_TEST_RELAY") == "1"
+    portal = None  # Set by the portal phase for the later compute phase.
     if with_relay:
         assert with_mcp, "CELLS_TEST_RELAY needs MCP enabled"
         from relay_fixture import prepare_relay
@@ -796,7 +797,7 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         if os.environ.get("CELLS_TEST_PORTAL") == "1":
             from portal_fixture import verify_portal
 
-            verify_portal(tmp, root, env, api, task_id, other, cleanup, stop, port, sql)
+            portal = verify_portal(tmp, root, env, api, task_id, other, cleanup, stop, port, sql)
             for name in ["fleet-one", "fleet-two"]:
                 assert (
                     sql(
@@ -841,6 +842,13 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         curl = os.environ.get("CELLS_TEST_HYBRID_CURL")
         project_worker = ComputeWorker()
         verify_compute(tmp, open_mcp, sql, project_worker, compute_task_worker)
+        if portal:
+            from workspace_observed import verify_observed
+
+            # After the absolute run and delete counts above. The portal from
+            # the task phase is still serving both linked members.
+            project_worker = ComputeWorker()
+            verify_observed(tmp, portal, open_mcp, sql, project_worker)
         project_worker = ComputeWorker()
         if curl:
             verify_network_api(tmp, api, sql, curl)

@@ -87,8 +87,10 @@ session_fault = None
 
 workspace_data = [
     dict(name="api-builder", quota=3, used=2, cells=[
-        dict(id="c-"+"a"*32, name="sandbox-02a34bde8922", created_at=NOW-144),
-        dict(id="c-"+"b"*32, name="sandbox-9e2f48c191af", created_at=NOW-1836),
+        dict(id="c-"+"a"*32, name="sandbox-02a34bde8922", created_at=NOW-144,
+             observation=dict(state="running", generation=3, expires_at=NOW+2200, observed_at=NOW)),
+        dict(id="c-"+"b"*32, name="sandbox-9e2f48c191af", created_at=NOW-1836,
+             observation=dict(state="stopped", generation=1, expires_at=NOW+356, observed_at=NOW)),
     ]),
     dict(name="review", quota=2, used=1, cells=[
         dict(id="c-"+"c"*32, name="sandbox-af28c6215d51", created_at=NOW-757),
@@ -211,10 +213,20 @@ with sync_playwright() as pw:
     expect(page.get_by_role("heading", name="My work")).to_be_visible()
     expect(page.locator(".cell-node")).to_have_count(3)
     expect(page.locator(".task-shortcut")).to_have_count(5)
+    states = page.locator(".cell-node .power-state")
+    expect(states).to_have_text(["Running", "Stopped", "Power unknown"])
+    expect(page.locator(".cell-node .lease-left").nth(1)).to_have_attribute("data-soon", "true")
+    expect(page.locator(".cell-node .lease-left").nth(2)).to_have_text("Lease unknown")
     widths("overview")
     page.emulate_media(color_scheme="dark")
     widths("overview-dark")
     page.emulate_media(color_scheme="light")
+    page.locator(".cell-node").first.click()
+    readings = page.get_by_role("dialog", name="Cell details").locator(".machine-facts")
+    expect(readings).to_contain_text("Generation3")
+    expect(readings).to_contain_text("Lease expires")
+    expect(readings).to_contain_text("Last observed")
+    page.keyboard.press("Escape")
     page.get_by_label("Filter compute by agent").select_option("review")
     expect(page.locator(".cell-node")).to_have_count(1)
     page.locator(".cell-node").click()
@@ -236,7 +248,27 @@ with sync_playwright() as pw:
     page.locator(".machine-list summary").click()
     page.get_by_role("button", name="Copy ID").click()
     assert page.evaluate("navigator.clipboard.readText()") == "c-"+"b"*32
+    expect(page.locator(".machine-list .power-state")).to_have_text("Stopped")
     widths("cell-assignment")
+    # Keep the assignment and discard stale or expired power details.
+    sample = workspace_data[0]["cells"][1]["observation"]
+    refresh = page.get_by_role("button", name="Refresh workspace")
+    sample["observed_at"] = int(time.time()) - 36
+    refresh.click()
+    expect(page.locator(".machine-list .power-state")).to_have_text("Power unknown")
+    expect(page.locator(".machine-info")).to_contain_text("sandbox_status")
+    expect(page.locator(".machine-facts")).not_to_contain_text("Generation")
+    sample.update(observed_at=int(time.time()) - 3, expires_at=int(time.time()) - 1)
+    refresh.click()
+    expect(page.locator(".machine-list .lease-left")).to_have_text("Lease expired")
+    sample["unexpected"] = "refuse this response"
+    refresh.click()
+    expect(page.get_by_role("alert")).to_contain_text("inventory unavailable")
+    expect(page.locator(".machine-list")).to_have_count(0)
+    del sample["unexpected"]
+    sample.update(observed_at=int(time.time()), expires_at=int(time.time())+300)
+    refresh.click()
+    expect(page.locator(".machine-list .power-state")).to_have_text("Stopped")
     nav.get_by_role("link", name="Agents").click()
     expect(page.locator(".runner-title")).to_have_count(2)
     workspace_data[0]["used"] = 3

@@ -12,7 +12,9 @@ const AGENTS: usize = 32;
 const LISTED: usize = 8;
 const QUOTA: std::ops::RangeInclusive<u8> = 1..=8;
 const MAX_AGE: u64 = 5;
+const MAX_OBSERVATION_AGE: u64 = 35;
 const MAX_SKEW: u64 = 5;
+const JS_MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 // Same upper bound as the task grant (end of year 9999).
 const MAX_EPOCH: u64 = 253_402_300_799;
 
@@ -41,6 +43,53 @@ struct Cell {
     id: String,
     name: String,
     created_at: u64,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_observation",
+        skip_serializing_if = "Option::is_none"
+    )]
+    observation: Option<Observation>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Observation {
+    state: CellState,
+    generation: u64,
+    expires_at: u64,
+    observed_at: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum CellState {
+    Running,
+    Stopped,
+}
+
+// Only an absent field defaults to None. Require an object with a string state
+// since Serde also accepts positional structs and externally tagged variants.
+fn deserialize_observation<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Observation>, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    if !value.get("state").is_some_and(Value::is_string) {
+        return Err(serde::de::Error::custom("invalid cell observation"));
+    }
+    serde_json::from_value(value)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+
+impl Observation {
+    fn valid(&self, created_at: u64, snapshot_at: u64, now: u64) -> bool {
+        (1..=JS_MAX_SAFE_INTEGER).contains(&self.generation)
+            && self.observed_at >= created_at
+            && self.observed_at <= now.saturating_add(MAX_SKEW)
+            && now <= self.observed_at.saturating_add(MAX_OBSERVATION_AGE)
+            && self.expires_at > self.observed_at.max(snapshot_at).max(now)
+            && self.expires_at <= MAX_EPOCH
+    }
 }
 
 #[derive(Serialize)]
@@ -74,6 +123,9 @@ fn checked(reply: Value, owner: &str, now: u64) -> Result<Value, StatusCode> {
         cell_id(&c.id)
             && sandbox_name(&c.name)
             && (1..=observed).contains(&c.created_at)
+            && c.observation
+                .as_ref()
+                .is_none_or(|o| o.valid(c.created_at, observed, now))
             && ids.insert(c.id.clone())
             && names.insert(c.name.clone())
     };
@@ -108,13 +160,17 @@ pub(super) async fn read(State(app): State<Shared>, h: HeaderMap) -> Reply {
     // A controller predating workspace reads denies unknown member paths.
     // Keep task access independent. An explicit owner mismatch below still
     // terminates this session.
-    let reply = member.tasks.get("/v1/workspace").await.map_err(|status| {
-        if status == StatusCode::FORBIDDEN {
-            StatusCode::SERVICE_UNAVAILABLE
-        } else {
-            status
-        }
-    })?;
+    let reply = member
+        .tasks
+        .get("/v1/workspace/observed")
+        .await
+        .map_err(|status| {
+            if status == StatusCode::FORBIDDEN {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                status
+            }
+        })?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| StatusCode::BAD_GATEWAY)?
@@ -152,6 +208,16 @@ mod tests {
             ]},
             {"name":"alice-batch","quota":8,"used":0,"cells":[]},
         ]})
+    }
+
+    fn observation() -> Value {
+        json!({"state":"running","generation":1,"expires_at":NOW + 60,"observed_at":NOW})
+    }
+
+    fn with_observation(value: Value) -> Value {
+        let mut reply = snapshot();
+        reply["agents"][0]["cells"][0]["observation"] = value;
+        reply
     }
 
     #[test]
@@ -193,6 +259,132 @@ mod tests {
                 Err(StatusCode::FORBIDDEN),
                 "{owner}"
             );
+        }
+    }
+
+    #[test]
+    fn preserves_only_present_observations_and_strips_owner() {
+        let mut reply = with_observation(json!({
+            "state":"running","generation":1,"expires_at":NOW + 1,"observed_at":NOW - 35
+        }));
+        // The other cell still omits observation, including on serialization.
+        let mut expected = reply.clone();
+        expected.as_object_mut().unwrap().remove("task_owner");
+        assert_eq!(checked(reply.clone(), "alice", NOW), Ok(expected));
+        assert_eq!(
+            checked(reply.clone(), "bob", NOW),
+            Err(StatusCode::FORBIDDEN)
+        );
+
+        reply["agents"][0]["cells"][1]["observation"] = json!({
+            "state":"stopped","generation":9_007_199_254_740_991_u64,
+            "expires_at":MAX_EPOCH,"observed_at":NOW + 5
+        });
+        let mut expected = reply.clone();
+        expected.as_object_mut().unwrap().remove("task_owner");
+        assert_eq!(checked(reply, "alice", NOW), Ok(expected));
+    }
+
+    #[test]
+    fn rejects_malformed_or_stale_observations() {
+        let mut bad = vec![
+            Value::Null,
+            json!(false),
+            json!({}),
+            json!(["running", 1, NOW + 60, NOW]),
+        ];
+        for extra in ["host", "address", "task_owner", "request_id"] {
+            let mut value = observation();
+            value[extra] = json!("private");
+            bad.push(value);
+        }
+        for (field, values) in [
+            (
+                "state",
+                vec![json!("Running"), json!("paused"), json!({"running":null})],
+            ),
+            (
+                "generation",
+                vec![
+                    json!("1"),
+                    json!(1.0),
+                    json!(9_007_199_254_740_992_u64),
+                    json!(u64::MAX),
+                ],
+            ),
+            (
+                "observed_at",
+                vec![
+                    json!(NOW.to_string()),
+                    json!(NOW as f64),
+                    json!(NOW - 36),
+                    json!(NOW + 6),
+                    json!(u64::MAX),
+                ],
+            ),
+            (
+                "expires_at",
+                vec![
+                    json!((NOW + 60).to_string()),
+                    json!((NOW + 60) as f64),
+                    json!(NOW),
+                    json!(MAX_EPOCH + 1),
+                ],
+            ),
+        ] {
+            let mut missing = observation();
+            missing.as_object_mut().unwrap().remove(field);
+            bad.push(missing);
+            let invalid = [Value::Null, json!(0), json!(-1), json!(true)];
+            for value in values.into_iter().chain(invalid) {
+                let mut wrong = observation();
+                wrong[field] = value;
+                bad.push(wrong);
+            }
+        }
+        for value in bad {
+            assert_eq!(
+                checked(with_observation(value.clone()), "alice", NOW),
+                Err(StatusCode::BAD_GATEWAY),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn measures_observation_age_and_skew_at_the_portal() {
+        // The workspace snapshot remains fresh in both cases.
+        for (observed, now) in [(NOW - 35, NOW + 1), (NOW + 5, NOW - 1)] {
+            let mut value = observation();
+            value["observed_at"] = json!(observed);
+            let reply = with_observation(value);
+            assert!(checked(reply.clone(), "alice", NOW).is_ok());
+            assert_eq!(checked(reply, "alice", now), Err(StatusCode::BAD_GATEWAY));
+        }
+    }
+
+    #[test]
+    fn checks_each_observation_against_creation_and_expiry() {
+        let mut reply = with_observation(observation());
+        reply["agents"][0]["cells"][1]["observation"] = observation();
+        // The second observation is exactly at creation.
+        assert!(checked(reply.clone(), "alice", NOW).is_ok());
+        reply["agents"][0]["cells"][1]["observation"]["observed_at"] = json!(NOW - 1);
+        assert_eq!(checked(reply, "alice", NOW), Err(StatusCode::BAD_GATEWAY));
+
+        // Expiry must be after the observation, snapshot and local read,
+        // even when those clocks differ within the tolerated skew.
+        for (observed, snapshot_at, now) in [
+            (NOW + 1, NOW, NOW),
+            (NOW, NOW + 1, NOW),
+            (NOW, NOW, NOW + 1),
+        ] {
+            let mut value = observation();
+            value["observed_at"] = json!(observed);
+            value["expires_at"] = json!(NOW + 1);
+            let mut reply = with_observation(value);
+            reply["observed_at"] = json!(snapshot_at);
+            assert_eq!(checked(reply, "alice", now), Err(StatusCode::BAD_GATEWAY));
         }
     }
 

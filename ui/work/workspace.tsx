@@ -14,6 +14,7 @@ import {
   ChevronDown,
   CircleAlert,
   ClipboardList,
+  Clock3,
   Copy,
   LayoutGrid,
   RefreshCw,
@@ -61,10 +62,17 @@ export function Navigation({ page }: { page: Page }) {
 }
 
 const epoch = z.int().positive().max(253402300799);
+const observation = z.strictObject({
+  state: z.enum(["running", "stopped"]),
+  generation: z.int().positive(),
+  expires_at: epoch,
+  observed_at: epoch,
+});
 const cell = z.strictObject({
   id: z.string().regex(/^c-[a-f0-9]{32}$/),
   name: z.string().regex(/^sandbox-[a-f0-9]{12}$/),
   created_at: epoch,
+  observation: observation.optional(),
 });
 const agent = z
   .strictObject({
@@ -86,8 +94,114 @@ export const workspace = z
       cells.every((c) => c.created_at <= data.observed_at)
     );
   });
-type Agent = z.infer<typeof agent>;
-type Cell = z.infer<typeof cell> & { agent: string };
+
+const freshSeconds = 35;
+const skewSeconds = 5;
+const expiringSoon = 10 * 60;
+
+function observationAt(
+  sample: z.infer<typeof observation> | undefined,
+  snapshotAt: number,
+  now: number,
+) {
+  // Check future skew against the original snapshot, even as the clock ticks.
+  if (
+    !sample ||
+    sample.observed_at > snapshotAt + skewSeconds ||
+    now - sample.observed_at > freshSeconds
+  )
+    return { live: undefined, remaining: undefined };
+  if (sample.expires_at <= Math.max(now, sample.observed_at))
+    return { live: undefined, remaining: 0 };
+  return { live: sample, remaining: Math.ceil(sample.expires_at - now) };
+}
+
+function assignedAgents(data: z.infer<typeof workspace>, ageMs: number) {
+  // Only elapsed time comes from the browser. Lease deadlines use server time.
+  const now = data.observed_at + ageMs / 1000;
+  return data.agents.map((a) => ({
+    ...a,
+    cells: a.cells.map(({ observation, ...assignment }) => ({
+      ...assignment,
+      agent: a.name,
+      ...observationAt(observation, data.observed_at, now),
+    })),
+  }));
+}
+type Agent = ReturnType<typeof assignedAgents>[number];
+type Cell = Agent["cells"][number];
+
+function leaseLeft(seconds: number) {
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  if (hours >= 24) return `${Math.floor(hours / 24)}d ${hours % 24}h`;
+  if (hours) return `${hours}h ${pad(minutes)}m ${pad(seconds % 60)}s`;
+  if (minutes) return `${minutes}m ${pad(seconds % 60)}s`;
+  return `${seconds}s`;
+}
+
+const powerLabels = {
+  running: "Running",
+  stopped: "Stopped",
+  unknown: "Power unknown",
+};
+
+function MachineStatus({ cell }: { cell: Cell }) {
+  const { live, remaining } = cell;
+  const power = live?.state ?? "unknown";
+  return (
+    <span className="machine-status">
+      <span className="power-state" data-state={power}>
+        {powerLabels[power]}
+      </span>
+      <span
+        className="lease-left"
+        data-soon={remaining !== undefined && remaining < expiringSoon}
+      >
+        <Clock3 size={14} aria-hidden="true" />
+        {remaining === undefined
+          ? "Lease unknown"
+          : remaining === 0
+            ? "Lease expired"
+            : `Lease · ${leaseLeft(remaining)} left`}
+      </span>
+    </span>
+  );
+}
+
+const timestamp = new Intl.DateTimeFormat(undefined, {
+  dateStyle: "medium",
+  timeStyle: "medium",
+});
+
+function MachineFacts({ cell }: { cell: Cell }) {
+  const { live } = cell;
+  return (
+    <dl className="machine-facts">
+      <div>
+        <dt>Created</dt>
+        <dd>{dateLabel(cell.created_at)}</dd>
+      </div>
+      {live && (
+        <>
+          <div>
+            <dt>Generation</dt>
+            <dd>{live.generation}</dd>
+          </div>
+          <div>
+            <dt>Lease expires</dt>
+            <dd>{timestamp.format(live.expires_at * 1000)}</dd>
+          </div>
+          <div>
+            <dt>Last observed</dt>
+            <dd>{timestamp.format(live.observed_at * 1000)}</dd>
+          </div>
+        </>
+      )}
+    </dl>
+  );
+}
 
 function CopyId({ id }: { id: string }) {
   const [label, setLabel] = useState("Copy ID");
@@ -120,29 +234,29 @@ function Machines({ cells }: { cells: Cell[] }) {
             <span className="machine-name">
               <b>{c.name}</b>
               <span>
-                <Bot size={14} />
-                {c.agent}
+                <Bot size={14} aria-hidden="true" />
+                Assigned to {c.agent}
               </span>
             </span>
-            <span className="assignment">Assigned</span>
+            <MachineStatus cell={c} />
             <span className="created" title={dateLabel(c.created_at)}>
+              <small>Created</small>
               {elapsed(c.created_at)}
             </span>
             <ChevronDown size={16} />
           </summary>
           <div className="machine-info">
-            <div>
+            <MachineFacts cell={c} />
+            <div className="machine-id">
               <code>{c.id}</code>
               <CopyId id={c.id} />
             </div>
-            <p>
-              Created {dateLabel(c.created_at)}. An assignment can include a
-              stopped Cell.
-            </p>
-            <p>
-              Ask {c.agent} to check the current state, generation and lease
-              with <code>sandbox_status</code>.
-            </p>
+            {!c.live && (
+              <p>
+                Ask {c.agent} to check the current state and lease with{" "}
+                <code>sandbox_status</code>.
+              </p>
+            )}
           </div>
         </details>
       ))}
@@ -178,9 +292,7 @@ function Agents({ agents, expanded }: { agents: Agent[]; expanded: boolean }) {
             )}
             {expanded &&
               (a.cells.length ? (
-                <Machines
-                  cells={a.cells.map((c) => ({ ...c, agent: a.name }))}
-                />
+                <Machines cells={a.cells} />
               ) : (
                 <p>No assigned Cells</p>
               ))}
@@ -263,11 +375,11 @@ function Inspector({ cell, close }: { cell: Cell; close: () => void }) {
         <div className="inspect-body">
           <Box size={26} />
           <h3>{cell.name}</h3>
+          <MachineStatus cell={cell} />
+          <MachineFacts cell={cell} />
           <dl>
             <dt>Assigned to</dt>
             <dd>{cell.agent}</dd>
-            <dt>Created</dt>
-            <dd>{dateLabel(cell.created_at)}</dd>
             <dt>Cell ID</dt>
             <dd>
               <code>{cell.id}</code>
@@ -276,8 +388,7 @@ function Inspector({ cell, close }: { cell: Cell; close: () => void }) {
           <CopyId id={cell.id} />
           <h4>Check this machine</h4>
           <p>
-            The controller records the assignment even when a Cell is stopped.
-            Ask {cell.agent} to run <code>sandbox_status</code> to confirm its
+            Ask {cell.agent} to run <code>sandbox_status</code> to confirm the
             current state, generation and lease.
           </p>
           <pre>{JSON.stringify({ cell_id: cell.id }, null, 2)}</pre>
@@ -292,9 +403,7 @@ function Ownership({ agents }: { agents: Agent[] }) {
   const [mode, setMode] = useState<"map" | "list">("map");
   const [selected, select] = useState<string>();
   const filtered = agents.filter((a) => !filter || a.name === filter);
-  const cells = filtered.flatMap((a) =>
-    a.cells.map((c) => ({ ...c, agent: a.name })),
-  );
+  const cells = filtered.flatMap((a) => a.cells);
   const current = cells.find((c) => c.id === selected);
   useEffect(() => {
     if (!current) select(undefined);
@@ -394,6 +503,7 @@ function Ownership({ agents }: { agents: Agent[] }) {
                             Assigned · Created{" "}
                             {elapsed(c.created_at).toLowerCase()}
                           </small>
+                          <MachineStatus cell={c} />
                         </span>
                         <ChevronRight size={16} />
                       </button>
@@ -457,14 +567,13 @@ export function Workspace({
       return workspace.parse(await response.json());
     },
   });
+  const ageMs = Math.max(0, clock - query.dataUpdatedAt);
   const view =
-    query.isError || clock - query.dataUpdatedAt > 35000
-      ? undefined
-      : query.data;
+    query.isError || ageMs > freshSeconds * 1000 ? undefined : query.data;
   const home = page === "overview";
-  const agents = view?.agents ?? [];
+  const agents = view ? assignedAgents(view, ageMs) : [];
   const cells = agents
-    .flatMap((a) => a.cells.map((c) => ({ ...c, agent: a.name })))
+    .flatMap((a) => a.cells)
     .sort((a, b) => b.created_at - a.created_at);
   const term = search.toLowerCase().trim();
   const filtered = cells.filter((c) =>

@@ -13,9 +13,12 @@ an upstream identity. Files in the web distribution must be public assets.
 **My work** opens on Overview. The map groups assigned Cells by agent.
 Lines show ownership. Cells supports search and Agents shows quota usage,
 including reservations without a confirmed sandbox assignment. Members
-can copy a Cell ID and ask the agent for live status. The browser reads
-only assignment metadata from GET /api/workspace with the member session
-and CSRF header. No host, guest output or command access is included.
+can see recent power state, generation and lease expiry. When a sample
+is missing or stale, copy the Cell ID and ask the agent for `sandbox_status`.
+The browser reads GET /api/workspace with the member session and CSRF
+header. The portal calls GET /v1/workspace/observed with the member identity.
+Deploy the controller first. Roll back the portal first. No host, guest
+output or command access is included.
 The portal checks the owner and session again before sending the result.
 The view hides assignments if refreshing fails or data ages past 35 seconds.
 Administration has a separate fleet overview, inventory and activity log.

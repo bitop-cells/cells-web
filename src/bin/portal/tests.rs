@@ -147,7 +147,7 @@ impl Tasks for Controller {
                 Ok(json!({"principal":self.0,"kind":"user","role":"member","task_owner":self.0}))
             }
             "/v1/tasks" => Ok(json!({"task_owner":self.0,"tasks":[self.0]})),
-            "/v1/workspace" => Ok(workspace(self.0, now())),
+            "/v1/workspace/observed" => Ok(workspace(self.0, now())),
             _ if path == format!("/v1/tasks/{TASK}") => {
                 Ok(json!({"task_owner":"alice","task_id":TASK}))
             }
@@ -841,7 +841,7 @@ impl Tasks for DeskTasks {
             "/v1/me" => {
                 Ok(json!({"principal":self.0,"kind":"user","role":"member","task_owner":self.0}))
             }
-            "/v1/workspace" => {
+            "/v1/workspace/observed" => {
                 if *self.1.legacy.lock().unwrap() {
                     return Err(StatusCode::FORBIDDEN);
                 }
@@ -878,7 +878,7 @@ async fn member_reads_only_their_own_workspace_behind_the_session() {
     let got = body(app.call(WORKSPACE, &alice, &[csrf]).await).await;
     let expected = stripped(workspace("alice", got["observed_at"].as_u64().unwrap()));
     assert_eq!(got, expected);
-    assert_eq!(desk.take_reads(), ["alice:/v1/workspace"]);
+    assert_eq!(desk.take_reads(), ["alice:/v1/workspace/observed"]);
     assert_eq!(app.call(WORKSPACE, &alice, &[]).await.status(), 403);
     let got = body(
         app.call(WORKSPACE, &bob, &[("x-cells-csrf", &bob_token)])
@@ -886,7 +886,7 @@ async fn member_reads_only_their_own_workspace_behind_the_session() {
     )
     .await;
     assert_eq!(got["agents"][0]["name"], "bob-agent");
-    assert_eq!(desk.take_reads(), ["bob:/v1/workspace"]);
+    assert_eq!(desk.take_reads(), ["bob:/v1/workspace/observed"]);
 
     // Nothing below reaches the controller.
     for (cookie, headers) in [
@@ -952,7 +952,7 @@ async fn member_reads_only_their_own_workspace_behind_the_session() {
     assert!(desk.take_reads().is_empty());
     let req = request(Method::GET, Some("0"), false, "");
     assert_eq!(app.routes.clone().oneshot(req).await.unwrap().status(), 200);
-    assert_eq!(desk.take_reads(), ["alice:/v1/workspace"]);
+    assert_eq!(desk.take_reads(), ["alice:/v1/workspace/observed"]);
 }
 
 #[tokio::test]
@@ -1021,7 +1021,7 @@ async fn member_workspace_fails_closed_on_owner_data_and_session() {
     assert_eq!(stale.status(), 401);
     assert!(to_bytes(stale.into_body(), 4096).await.unwrap().is_empty());
     assert_eq!(app.call(WORKSPACE, &alice, &[csrf]).await.status(), 401);
-    assert_eq!(desk.take_reads(), ["alice:/v1/workspace"]);
+    assert_eq!(desk.take_reads(), ["alice:/v1/workspace/observed"]);
 }
 
 #[tokio::test]
