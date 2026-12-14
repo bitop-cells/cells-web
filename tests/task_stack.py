@@ -35,10 +35,33 @@ def prepare(tmp, root, env, accounts, provision):
     offline = ["observe-offline.sh", "verify-offline.sh"]
     for script in offline:
         (repo / script).write_bytes((root / "cells-mcp" / script).read_bytes())
-    sp.check_call([*git, "add", *offline])
+    # The guest process and HTTP client share only container loopback.
+    (repo / "service.sh").write_text(r"""exec perl -MIO::Socket::INET -e '
+        alarm 25;
+        my $s = IO::Socket::INET->new(LocalAddr=>"127.0.0.1", LocalPort=>8080,
+            Proto=>"tcp", Listen=>1) or die;
+        $|=1; print "fixture ready\n";
+        my $client = $s->accept() or die;
+        local $/="\r\n\r\n";
+        die unless <$client> eq "GET / HTTP/1.0\r\n\r\n";
+        print $client "HTTP/1.0 200 OK\r\nContent-Length: 15\r\n\r\nfixture service";
+        close $client;
+        sleep 20;
+    '
+""")
+    sp.check_call([*git, "add", *offline, "service.sh"])
     sp.check_call([*git, "commit", "--no-gpg-sign", "-qm", "offline checks"])
-    for name in ["member-one", "member-two", "agent-one", "agent-two", "builder-two",
-                 "agent-three", "builder-three"]:
+    for name in [
+        "member-one",
+        "member-two",
+        "agent-one",
+        "agent-two",
+        "builder-two",
+        "agent-three",
+        "builder-three",
+        "agent-four",
+        "builder-four",
+    ]:
         provision(name)
         role = {"member": "member", "agent": "submitter", "builder": "runner"}[
             name.split("-")[0]
@@ -49,9 +72,16 @@ def prepare(tmp, root, env, accounts, provision):
             quota=int(role == "runner"),
         )
     grants = []
-    for suffix, runner in [("one", "builder"), ("two", "builder-two"), ("three", "builder-three")]:
+    for suffix, runner in [
+        ("one", "builder"),
+        ("two", "builder-two"),
+        ("three", "builder-three"),
+        ("four", "builder-four"),
+    ]:
         secondary = suffix == "three"
         steps = offline if secondary else ["prepare.sh", "test.sh"]
+        if suffix == "four":
+            steps = ["service.sh"]
         directory = tmp / ("plan-" + suffix)
         sp.check_output(
             [
@@ -61,13 +91,15 @@ def prepare(tmp, root, env, accounts, provision):
                 "--repo",
                 repo,
                 "--revision",
-                "HEAD" if secondary else "HEAD~1",
+                "HEAD" if secondary or suffix == "four" else "HEAD~1",
                 "--runner",
                 runner,
+                *(["--service-port", "8080"] if suffix == "four" else []),
                 "--out",
                 directory,
                 *[item for step in steps for item in ("--step", step)],
-                "--include", steps[0],
+                "--include",
+                steps[0],
                 "--artifact",
                 "checks.txt" if secondary else "report.txt",
             ]
@@ -83,7 +115,9 @@ def prepare(tmp, root, env, accounts, provision):
         plan["project"] = "offline-observation" if secondary else "gateway-tests"
         grants.append(
             dict(
-                owner="member-one" if secondary else "member-" + suffix,
+                owner="member-one"
+                if secondary or suffix == "four"
+                else "member-" + suffix,
                 agent="agent-" + suffix,
                 expires_at=int(time.time()) + 600,
                 plan=plan,
@@ -345,3 +379,119 @@ def verify_tasks(tmp, root, env, plan, api, open_mcp, sql, cleanup, stop, simula
         stop(executor)
     print("PASS: same-owner sibling denied active output and stop, original agent stopped before verification.")
     return task, other
+
+def verify_service(tmp, root, env, api, open_mcp, sql, stop, other, simulation):
+    """Real HTTP inside an isolated container, with a simulated worker and no TAP."""
+    send, proc = open_mcp(submitter="agent-four")
+    number = 2
+
+    def call(name, args, refused=False):
+        nonlocal number
+        number += 1
+        r = send("tools/call", {"name": name, "arguments": args}, number)
+        if refused:
+            assert "error" in r or r["result"].get("isError"), r
+            return
+        return r["result"]["structuredContent"]
+
+    worker = None
+    simulation.expect_service = True
+    try:
+        tools = send("tools/list", {}, 2)["result"]["tools"]
+        assert "fetch_task_service" in [t["name"] for t in tools]
+        plan = call("cell_task_info", {})
+        assert plan["service_port"] == 8080
+        task = secrets.token_hex(16)
+        query = {"task_id": task}
+        fetch = "fetch_task_service"
+        call(fetch, {"task_id": other}, True)
+        call(
+            "submit_cell_task",
+            dict(
+                query,
+                plan_sha256=plan["plan_sha256"],
+                resources={"class": "micro", "image": "ubuntu", "ttl": 300},
+            ),
+        )
+        call(fetch, query, True)
+        config = dict(
+            env,
+            CELLS_API_ADDRESS=api,
+            CELLS_RUNNER_DIR=str(tmp / "builder-four"),
+            CELLS_RUNNER_PRINCIPAL="builder-four",
+            CELLS_PROJECT_DIR=str(tmp / "plan-four"),
+            CELLS_TASK_STATE_DIR=str(tmp / "journal-four"),
+            CELLS_TASK_STEP_SECONDS="30",
+        )
+        worker = sp.Popen(
+            [root / "cells-mcp/target/debug/cells-mcp", "task-worker"],
+            env=config,
+            cwd=tmp,
+        )
+
+        def ready(query):
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                if "fixture ready" in (
+                    call("cell_task_status", query).get("live_log") or ""
+                ):
+                    return
+                assert worker.poll() is None
+                time.sleep(0.35)
+            raise AssertionError("no service window")
+
+        def cancel(query):
+            result = call("cancel_cell_task", dict(query, allow_running=True))
+            assert result["cancel_requested"]
+            call(fetch, query, True)
+            state = call("cell_task_status", dict(query, wait_seconds=15))
+            assert state["state"] == "cancelled" and state["cleanup"] == "verified", (
+                state
+            )
+            call(fetch, query, True)
+
+        ready(query)
+        call(fetch, dict(query, port=8081), True)
+        response = call(fetch, query)
+        assert response == dict(
+            query,
+            plan_sha256=plan["plan_sha256"],
+            port=8080,
+            untrusted_text="fixture service",
+        )
+        call(fetch, query, True)
+        cancel(query)
+
+        # This task still has an unused request at the point of revocation.
+        second = dict(task_id=secrets.token_hex(16))
+        call(
+            "submit_cell_task",
+            dict(
+                second,
+                plan_sha256=plan["plan_sha256"],
+                resources={"class": "micro", "image": "ubuntu", "ttl": 300},
+            ),
+        )
+        ready(second)
+        cancel(second)
+        assert simulation.fetches == 1
+        assert (
+            sql("SELECT actor,state FROM operations WHERE verb='task-service'")
+            == "agent-four|ok"
+        )
+        assert (
+            sql("SELECT state FROM activity WHERE verb='task-service' ORDER BY cursor")
+            == "dispatched\nok"
+        )
+        assert sql("SELECT count(*) FROM ownership WHERE released_at IS NULL") == "0"
+        worker.terminate()
+        assert worker.wait(timeout=6) == 0
+        print(
+            "PASS: private task, one audited container HTTP GET, denied override, sibling, replay and unused access after cancellation, both deletions verified."
+        )
+    finally:
+        if worker:
+            stop(worker)
+        proc.stdin.close()
+        assert proc.wait(timeout=6) == 0
+        simulation.expect_service = False

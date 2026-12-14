@@ -196,8 +196,12 @@ CELLS_TEST_PG_IMAGE=your-local-image-id CELLS_TEST_TASKS=1 CELLS_TEST_PORTAL=1 p
 
 Use the sibling cells-mcp checkout containing `observe-offline.sh` and
 `verify-offline.sh`. This test creates disposable identities for two
-owners and three agents. The first owner has two pinned projects with
-separate submitters, runners and private journals.
+owners and four agents. The first owner has three pinned projects with
+separate submitters, runners and private journals. The service fixture
+requires Perl with IO::Socket::INET in the PostgreSQL image. It performs
+one HTTP GET over loopback inside a network-disabled container, checks
+the audit transitions, then cancels a fresh task with unused access.
+The worker and private TAP are simulated.
 Submission exits before the executor starts. The fixture checks queued
 cancellation, replay, scope, event history, paging and verified deletion.
 Chromium follows a signed code flow via an isolated HTTPS issuer and

@@ -13,6 +13,8 @@ import time
 class Worker:
     def __init__(self, docker, image, cleanup, *, planner=False):
         self.planner = planner
+        self.expect_service = False
+        self.fetches = 0
         self.docker = docker
         self.image = image
         self.cleanup = cleanup
@@ -21,7 +23,9 @@ class Worker:
 
     def start(self, args):
         flags = dict(zip(args[2::2], args[3::2]))
-        assert flags["--class"] == "micro" and flags["--network"] == "none"
+        assert flags["--class"] == "micro" and flags["--network"] == (
+            "private" if self.expect_service else "none"
+        )
         assert (
             flags["--image"] in ("ubuntu:24.04", "busybox") and flags["--ttl"] == "300"
         )
@@ -64,7 +68,7 @@ class Worker:
             name=args[1],
             state="running",
             generation=1,
-            network="none",
+            network=flags["--network"],
             image=flags["--image"],
             vcpu=1,
             memory_mib=1024,
@@ -72,6 +76,28 @@ class Worker:
             max_run_seconds=300,
             expires_at=int(time.time()) + 300,
         )
+
+    def fetch(self):
+        self.fetches += 1
+        response = sp.check_output(
+            [
+                *self.inside,
+                "perl",
+                "-MIO::Socket::INET",
+                "-e",
+                r"""
+                alarm 3;
+                my $c = IO::Socket::INET->new(PeerAddr=>"127.0.0.1",PeerPort=>8080,
+                    Proto=>"tcp") or die;
+                print $c "GET / HTTP/1.0\r\n\r\n";
+                print while <$c>;
+            """,
+            ],
+            timeout=5,
+        )
+        header, body = response.split(b"\r\n\r\n", 1)
+        assert header == b"HTTP/1.0 200 OK\r\nContent-Length: 15" and len(body) == 15
+        return body.decode("utf-8")
 
     def request(self, args):
         if args[0] == "exec":

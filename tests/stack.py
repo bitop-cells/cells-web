@@ -74,6 +74,15 @@ def agent(sock):
             elif project_worker and op == "run":
                 value = project_worker.start(args)
                 cells[value["id"]] = value
+            elif project_worker and op == "fetch":
+                cid, gen = args[1].split("@")
+                assert (
+                    project_worker.expect_service
+                    and gen == "1"
+                    and args[2:] == ["8080"]
+                )
+                assert cells[cid]["network"] == "private"
+                value = dict(id=cid, body=project_worker.fetch())
             elif project_worker and op in ("exec", "put", "get"):
                 cid, gen = args[1].split("@")
                 assert cells[cid]["generation"] == int(gen)
@@ -590,7 +599,7 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
 
     if durable:
         from project_fixture import Worker
-        from task_stack import verify_tasks
+        from task_stack import verify_service, verify_tasks
 
         project_worker = Worker(docker, image, cleanup)
         task_id, other = verify_tasks(tmp, root, env, plan, api, open_mcp, sql, cleanup, stop, project_worker)
@@ -609,6 +618,7 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             assert (
                 sql("select count(*) from ownership where released_at is null") == "0"
             )
+        verify_service(tmp, root, env, api, open_mcp, sql, stop, other, project_worker)
         from executor_faults import verify_faults
 
         verify_faults(tmp, root, env, api, open_mcp, sql, stop)
