@@ -157,6 +157,7 @@ impl Tasks for Controller {
 
 struct App {
     routes: Router,
+    state: Shared,
     issuer: Arc<Issuer>,
     _dir: tempfile::TempDir,
 }
@@ -198,7 +199,8 @@ impl App {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("work.html"), "empty login shell").unwrap();
         Self {
-            routes: router(state, dir.path().to_owned()),
+            routes: router(state.clone(), dir.path().to_owned()),
+            state,
             issuer,
             _dir: dir,
         }
@@ -566,4 +568,230 @@ async fn fleet_requires_both_a_signed_group_and_an_explicit_grant() {
             );
         }
     }
+}
+
+fn now() -> u64 {
+    Utc::now().timestamp() as u64
+}
+fn inventory(observed_at: u64) -> Value {
+    json!({"observed_at":observed_at,"services":[
+        {"cell_id":format!("c-{}","0".repeat(32)),"host":"worker","port":8080,"expires_at":observed_at+600,"access":"unused"},
+        {"cell_id":format!("c-{}","1".repeat(32)),"host":"other","port":8080,"expires_at":observed_at+60,"access":"consumed"},
+    ]})
+}
+type Hook = Box<dyn FnOnce() + Send>;
+#[derive(Clone)]
+struct Registry {
+    me: Arc<Mutex<Value>>,
+    reply: Arc<Mutex<Value>>,
+    during: Arc<Mutex<Option<Hook>>>,
+    reads: Arc<Mutex<Vec<String>>>,
+}
+impl Registry {
+    fn new() -> Self {
+        Self {
+            me: Arc::new(Mutex::new(
+                json!({"principal":"alice-fleet","kind":"user","role":"manager","max_cells":1}),
+            )),
+            reply: Arc::new(Mutex::new(inventory(now()))),
+            during: Default::default(),
+            reads: Default::default(),
+        }
+    }
+    async fn app(&self, role: fleet::Role) -> (App, tempfile::TempDir) {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = App::with_grant(Some(Arc::new(fleet::Fleet {
+            role,
+            client: Box::new(self.clone()),
+            management: cells_web::actions::Management {
+                principal: "alice-fleet".into(),
+                journal: tmp.path().to_owned(),
+                dispatch: Default::default(),
+            },
+        })))
+        .await;
+        (app, tmp)
+    }
+    fn take_reads(&self) -> Vec<String> {
+        std::mem::take(&mut *self.reads.lock().unwrap())
+    }
+}
+#[async_trait::async_trait]
+impl cells_web::controller::Controller for Registry {
+    async fn send(&self, req: hyper::Request<Full<Bytes>>, _: u64) -> Result<Value, StatusCode> {
+        assert_eq!(req.method(), Method::GET);
+        assert!(req.uri().query().is_none());
+        for name in ["cookie", "x-cells-csrf", "authorization"] {
+            assert!(!req.headers().contains_key(name));
+        }
+        self.reads.lock().unwrap().push(req.uri().path().to_owned());
+        match req.uri().path() {
+            "/v1/me" => Ok(self.me.lock().unwrap().clone()),
+            "/v1/services" => {
+                if let Some(hook) = self.during.lock().unwrap().take() {
+                    hook();
+                }
+                Ok(self.reply.lock().unwrap().clone())
+            }
+            _ => panic!("request outside the service inventory"),
+        }
+    }
+}
+async fn sign_in(app: &App, code: &str) -> (String, String, Value) {
+    let cookie = get_cookie(app.exchange(code).await, SESSION);
+    let info = body(app.call("/api/session", &cookie, &[]).await).await;
+    let csrf = info["csrf"].as_str().unwrap().to_owned();
+    (cookie, csrf, info)
+}
+const SERVICES: &str = "/api/admin/services";
+
+#[tokio::test]
+async fn only_a_bound_admin_reads_the_exact_service_inventory() {
+    let registry = Registry::new();
+    let (app, _tmp) = registry.app(fleet::Role::Admin).await;
+    assert_eq!(app.call(SERVICES, "", &[]).await.status(), 401);
+    // A member, an unmapped admin group and the wrong fleet group have no grant.
+    for code in ["alice", "bob", "ops"] {
+        let (cookie, csrf, info) = sign_in(&app, code).await;
+        assert_eq!(info["fleet_role"], Value::Null);
+        for headers in [
+            vec![("x-cells-csrf", csrf.as_str())],
+            vec![
+                ("x-cells-csrf", csrf.as_str()),
+                ("x-authentik-groups", "cells-admins"),
+            ],
+        ] {
+            assert_eq!(app.call(SERVICES, &cookie, &headers).await.status(), 403);
+        }
+    }
+    let (admin, csrf, _) = sign_in(&app, "admin").await;
+    let (_, other_csrf, _) = sign_in(&app, "admin").await;
+    let csrf = ("x-cells-csrf", csrf.as_str());
+    for headers in [
+        vec![],
+        vec![csrf, csrf],
+        vec![("x-cells-csrf", other_csrf.as_str())],
+        vec![csrf, ("sec-fetch-site", "cross-site")],
+        vec![csrf, ("origin", "https://evil.example.test")],
+    ] {
+        assert_eq!(app.call(SERVICES, &admin, &headers).await.status(), 403);
+    }
+    for path in [
+        "/api/admin/services?host=worker".to_owned(),
+        format!("{SERVICES}/worker"),
+        "/api/services".to_owned(),
+    ] {
+        assert!(matches!(
+            app.call(&path, &admin, &[csrf]).await.status().as_u16(),
+            403 | 404
+        ));
+    }
+    for method in [Method::POST, Method::DELETE] {
+        let write = hyper::Request::builder()
+            .uri(SERVICES)
+            .method(method)
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .header("cookie", &admin)
+            .header(csrf.0, csrf.1)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.routes.clone().oneshot(write).await.unwrap().status(),
+            405
+        );
+    }
+    // Only the startup-free login path has touched the fleet credential so far.
+    assert!(registry.take_reads().is_empty());
+    let expected = registry.reply.lock().unwrap().clone();
+    assert_eq!(
+        body(app.call(SERVICES, &admin, &[csrf]).await).await,
+        expected
+    );
+    assert_eq!(registry.take_reads(), ["/v1/me", "/v1/services"]);
+}
+
+#[tokio::test]
+async fn operator_grant_cannot_read_service_inventory() {
+    let registry = Registry::new();
+    let (app, _tmp) = registry.app(fleet::Role::Operator).await;
+    let (cookie, csrf, info) = sign_in(&app, "ops").await;
+    assert_eq!(info["fleet_role"], "operator");
+    assert_eq!(info["admin"], false);
+    let csrf = ("x-cells-csrf", csrf.as_str());
+    assert_eq!(app.call("/admin", &cookie, &[]).await.status(), 200);
+    assert_eq!(app.call(SERVICES, &cookie, &[csrf]).await.status(), 403);
+    assert!(registry.take_reads().is_empty());
+    let (cookie, csrf, info) = sign_in(&app, "admin").await;
+    assert_eq!(info["fleet_role"], Value::Null);
+    assert_eq!(
+        app.call(SERVICES, &cookie, &[("x-cells-csrf", &csrf)])
+            .await
+            .status(),
+        403
+    );
+    assert!(registry.take_reads().is_empty());
+}
+
+#[tokio::test]
+async fn admin_service_inventory_fails_closed_on_identity_session_and_data() {
+    let registry = Registry::new();
+    let (app, _tmp) = registry.app(fleet::Role::Admin).await;
+    let (cookie, token, _) = sign_in(&app, "admin").await;
+    let csrf = ("x-cells-csrf", token.as_str());
+
+    let mut extra = inventory(now());
+    extra["services"][0]["token"] = json!("private");
+    let mut address = inventory(now());
+    address["services"][1]["host"] = json!("10.0.0.7");
+    let mut many = inventory(now());
+    many["services"] = json!(vec![many["services"][0].clone(); 257]);
+    for reply in [
+        inventory(now() - 3600),
+        inventory(now() + 3600),
+        extra,
+        address,
+        many,
+        json!({"error":"offline"}),
+        json!([]),
+    ] {
+        *registry.reply.lock().unwrap() = reply.clone();
+        let got = app.call(SERVICES, &cookie, &[csrf]).await;
+        assert_eq!(got.status(), 502, "{reply}");
+        assert!(to_bytes(got.into_body(), 4096).await.unwrap().is_empty());
+    }
+    *registry.reply.lock().unwrap() = inventory(now());
+    assert_eq!(app.call(SERVICES, &cookie, &[csrf]).await.status(), 200);
+    registry.take_reads();
+
+    // The dedicated certificate no longer maps to the granted manager.
+    for (field, value) in [
+        ("role", "operator"),
+        ("role", "member"),
+        ("principal", "alice"),
+        ("kind", "service"),
+    ] {
+        let original = registry.me.lock().unwrap().clone();
+        registry.me.lock().unwrap()[field] = json!(value);
+        assert_eq!(
+            app.call(SERVICES, &cookie, &[csrf]).await.status(),
+            403,
+            "{field}"
+        );
+        assert_eq!(registry.take_reads(), ["/v1/me"]);
+        *registry.me.lock().unwrap() = original;
+    }
+
+    // Another tab signs out while the private API reply is in flight.
+    let state = app.state.clone();
+    let mut headers = HeaderMap::new();
+    headers.insert("cookie", cookie.parse().unwrap());
+    headers.insert("x-cells-csrf", token.parse().unwrap());
+    *registry.during.lock().unwrap() = Some(Box::new(move || {
+        state.sessions.lock().unwrap().logout(&headers).unwrap()
+    }));
+    let stale = app.call(SERVICES, &cookie, &[csrf]).await;
+    assert_eq!(stale.status(), 401);
+    assert!(to_bytes(stale.into_body(), 4096).await.unwrap().is_empty());
+    assert_eq!(app.call(SERVICES, &cookie, &[csrf]).await.status(), 401);
 }

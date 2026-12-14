@@ -29,6 +29,9 @@ TASKS = [
             ("Linux build", "Build agent", "running", "pending", "build.sh", 480),
             ("Documentation", "Docs agent", "succeeded", "verified", "links.sh", 1950),
             ("API tests", "Codex", "succeeded", "unconfirmed", "check.sh", 7200),
+            # Repeated runs of one project differ only in time and outcome.
+            ("Documentation", "Docs agent", "failed", "verified", "links.sh", 9000),
+            ("Documentation", "Docs agent", "succeeded", "verified", "links.sh", 9900),
         ]
     )
 ]
@@ -148,11 +151,14 @@ with sync_playwright() as pw:
                 "document.documentElement.scrollWidth <= innerWidth"
             ), (name, width)
             if name == "list":
-                for count in page.locator("nav button span").all():
+                for count in page.locator(".views button span").all():
                     expect(count).to_be_visible()
-                assert page.locator("nav button").evaluate_all(
+                assert page.locator(".rail button").evaluate_all(
                     "(buttons)=>buttons.every(b=>b.scrollWidth<=b.clientWidth)"
                 )
+                # One project control per layout, never both.
+                expect(project_list).to_be_visible(visible=width >= 1000)
+                expect(picker).to_be_visible(visible=width < 1000)
             if "CELLS_WORK_CAPTURES" in os.environ:
                 page.screenshot(
                     path=Path(os.environ["CELLS_WORK_CAPTURES"])
@@ -170,17 +176,121 @@ with sync_playwright() as pw:
     signed_in = True
     page.goto(ORIGIN + "/work")
     rows = page.locator("li.row")
-    expect(rows).to_have_count(4)
+    project_list = page.get_by_role("navigation", name="Projects")
+    picker = page.get_by_label("Project", exact=True)
+    views = page.locator(".views button")
+    expect(rows).to_have_count(6)
     expect(page.locator(".runningStep")).to_contain_text("Running build.sh")
     expect(page.locator(".runningStep")).to_contain_text("elapsed")
     widths("list")
+    # Work that needs a decision leads, then active work, then history.
+    expect(page.locator(".group > h2")).to_have_text(
+        ["Needs attention 3", "In progress 1", "Finished 2"]
+    )
+    expect(rows.first).to_contain_text("Gateway integration")
+    expect(rows.nth(3)).to_contain_text("Linux build")
+    expect(rows.last).to_contain_text("Documentation")
+    expect(rows.first.locator(".took")).to_have_text("10s")
+    expect(rows.nth(3).locator(".took")).to_have_count(0)
+    expect(page.get_by_role("heading", name="My work")).to_be_visible()
+    # More tasks exist on another page, so every count is scoped to this one.
+    expect(page.locator(".heading p")).to_contain_text("3 tasks need attention and 1 task is in progress on this page")
+    choices = project_list.get_by_role("button")
+    expect(choices).to_have_text(
+        [
+            "All projects 6",
+            "API tests 1",
+            "Documentation 3",
+            "Gateway integration 1",
+            "Linux build 1",
+        ]
+    )
+    docs = project_list.get_by_role("button", name="Documentation")
+    expect(docs).to_have_attribute("aria-description", "Needs attention")
+    expect(
+        project_list.get_by_role("button", name="Linux build")
+    ).not_to_have_attribute("aria-description", "Needs attention")
+    docs.click()
+    expect(docs).to_have_attribute("aria-pressed", "true")
+    expect(rows).to_have_count(3)
+    expect(views).to_have_text(
+        ["All 3", "Needs attention 1", "In progress 0", "Finished 2"]
+    )
+    expect(page.locator(".results p")).to_have_text(
+        "3 tasks in Documentation on this page"
+    )
+    expect(page.locator(".heading p")).to_have_text("1 task needs attention on this page.")
+    # Inside one project the submission time names each run.
+    titles = rows.locator("strong").all_text_contents()
+    assert len(set(titles)) == 3 and all(t.startswith("Submitted ") for t in titles)
+    expect(rows.first).to_have_attribute("data-state", "failed")
+    widths("project")
+    page.set_viewport_size({"width": 1440, "height": 900})
+    # Each facet counts what choosing it would show.
+    views.filter(has_text="Needs attention").click()
+    expect(rows).to_have_count(1)
+    expect(choices).to_have_text(
+        [
+            "All projects 3",
+            "API tests 1",
+            "Documentation 1",
+            "Gateway integration 1",
+            "Linux build 0",
+        ]
+    )
+    views.filter(has_text="In progress").click()
+    expect(page.get_by_text("No tasks in progress")).to_be_visible()
+    views.filter(has_text="All").click()
+    # A selection survives paging and never borrows counts from elsewhere.
+    page.get_by_role("button", name="Older tasks").click()
+    expect(page.get_by_text("No tasks from this project on this page")).to_be_visible()
+    expect(page.get_by_text("Other pages may hold tasks that match.")).to_be_visible()
+    expect(rows).to_have_count(0)
+    expect(choices).to_have_text(
+        ["All projects 1", "Archived checks 1", "Documentation 0"]
+    )
+    expect(docs).to_have_attribute("aria-pressed", "true")
+    page.get_by_role("button", name="Show all tasks").click()
+    expect(rows).to_have_count(1)
+    expect(choices).to_have_text(["All projects 1", "Archived checks 1"])
+    expect(choices.first).to_have_attribute("aria-pressed", "true")
+    page.get_by_role("button", name="Newer tasks").click()
+    expect(rows).to_have_count(6)
+    docs.click()
+    page.get_by_role("searchbox").fill("failed nowhere")
+    expect(page.get_by_text("No matching tasks")).to_be_visible()
+    page.get_by_role("searchbox").fill("a7f8")
+    expect(page.locator(".results p")).to_have_text(
+        "3 tasks in Documentation matching “a7f8” on this page"
+    )
+    page.get_by_role("button", name="Clear filters").click()
+    expect(page.get_by_role("searchbox")).to_have_value("")
+    expect(page.get_by_role("button", name="Clear filters")).to_have_count(0)
+    expect(rows).to_have_count(6)
+    # Narrow screens choose a project from one native control.
+    page.set_viewport_size({"width": 320, "height": 850})
+    expect(picker.locator('option[value="Documentation"]')).to_contain_text("Needs attention")
+    picker.select_option("Documentation")
+    expect(rows).to_have_count(3)
+    expect(views).to_have_text(
+        ["All 3", "Needs attention 1", "In progress 0", "Finished 2"]
+    )
+    assert picker.evaluate("el => el.getBoundingClientRect().height >= 40")
+    assert rows.evaluate_all(
+        "rows => rows.every(r => r.scrollWidth <= r.clientWidth)"
+    )
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    picker.select_option("")
+    expect(rows).to_have_count(6)
+    page.set_viewport_size({"width": 1440, "height": 900})
+    expect(choices.first).to_have_attribute("aria-pressed", "true")
     page.get_by_role("button", name="Older tasks").click()
     expect(rows).to_have_count(1)
     expect(rows.first).to_contain_text("Archived checks")
     page.get_by_role("button", name="Newer tasks").click()
-    expect(rows).to_have_count(4)
+    expect(rows).to_have_count(6)
     page.get_by_role("button", name="Needs attention").click()
-    expect(rows).to_have_count(2)
+    expect(rows).to_have_count(3)
     search = page.get_by_role("searchbox")
     search.fill("missing text")
     expect(page.get_by_text("No matching tasks")).to_be_visible()
@@ -194,7 +304,7 @@ with sync_playwright() as pw:
     expect(page.get_by_text("Test failed.")).to_be_visible()
     page.get_by_text("Technical details").click()
     expect(page.get_by_text(REPORT["cell_id"])).to_be_visible()
-    expect(page.get_by_text("10s", exact=True)).to_be_visible()
+    expect(page.locator(".facts").get_by_text("10s", exact=True)).to_be_visible()
     expect(page.locator(".timeline li")).to_have_count(3)
     expect(page.locator(".timeline li").last).to_contain_text("Cell released")
     expect(page.get_by_role("link", name="Task link")).to_have_attribute(
@@ -229,7 +339,7 @@ with sync_playwright() as pw:
         == ORIGIN + "/work#task/" + OLD["task_id"]
     )
     page.get_by_role("link", name="Back to My work").click()
-    expect(rows).to_have_count(4)
+    expect(rows).to_have_count(6)
     details = 404
     page.reload()
     rows.first.get_by_role("button").click()
@@ -239,7 +349,7 @@ with sync_playwright() as pw:
     expect(
         page.get_by_role("alert").filter(has_text="last known task status")
     ).to_be_visible()
-    expect(rows).to_have_count(4)
+    expect(rows).to_have_count(6)
     expect(page.get_by_text("This task is no longer available.")).to_be_visible()
     response = 401
     page.get_by_role("button", name="Refresh tasks").click()
@@ -249,7 +359,7 @@ with sync_playwright() as pw:
     response = 200
     page.clock.install()
     page.goto(ORIGIN + "/work")
-    build = page.get_by_role("button", name="Linux build", exact=False)
+    build = rows.get_by_role("button", name="Linux build", exact=False)
     build.click()
     output = page.get_by_role("region", name="Latest output from build.sh")
     expect(output).to_have_text(LIVE["live_log"])
@@ -337,7 +447,7 @@ with sync_playwright() as pw:
     expect(page.get_by_text("Checks finished")).to_have_count(0)
     expect(page.get_by_role("button", name="Copy log")).to_have_count(0)
     page.get_by_role("link", name="Back to My work").click()
-    expect(rows).to_have_count(4)
+    expect(rows).to_have_count(6)
     # The list can see completion first, even without an updated_at change.
     LIVE.update(state="running", cleanup="pending")
     build.click()
@@ -365,5 +475,5 @@ with sync_playwright() as pw:
     assert not errors, errors
     browser.close()
     print(
-        "PASS: personal portal login, filters, history, deep links, live output, safe logs and downloads, mobile layout, expiry and sign-out"
+        "PASS: personal portal login, triage, projects, filters, history, deep links, live output, safe logs and downloads, mobile layout, expiry and sign-out"
     )

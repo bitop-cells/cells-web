@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Check, Copy, X } from "lucide-react";
 import { sizes, fits, validName, type Fleet } from "./model";
 import type { Action } from "./management";
-import { pages } from "./navigation";
+import { pagesFor } from "./navigation";
 export type Panel = "reconcile" | "confirm" | "search" | "plan" | "account";
 export function Planner({
   fleet,
@@ -178,17 +178,19 @@ export function Finder({
   fleet,
   close,
   manager,
+  services,
 }: {
   fleet: Fleet;
   close: () => void;
   manager: boolean;
+  services: boolean;
 }) {
   const [q, setQ] = useState("");
   const links = [
     ...(manager && !fleet.cells && /^c-[0-9a-f]{32}$/.test(q.trim())
       ? [["cells/" + q.trim(), q.trim(), "Check owner"]]
       : []),
-    ...pages.map(([path, title]) => [path, title, "Page"]),
+    ...pagesFor(services).map(([path, title]) => [path, title, "Page"]),
     ...fleet.hosts.map((h) => ["hosts/" + h.host, h.host, "Host"]),
     ...(fleet.cells ?? []).map((c) => [
       "cells/" + c.id,

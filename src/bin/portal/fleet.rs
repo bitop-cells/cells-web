@@ -109,6 +109,23 @@ async fn read(app: Shared, h: HeaderMap, path: &str) -> Reply {
     }
     Ok(Json(data))
 }
+// Admin only. An operator grant never reaches the private API here. Check the
+// dedicated manager identity before the read and the same session after it.
+async fn services(State(app): State<Shared>, h: HeaderMap) -> Reply {
+    let admin = || {
+        access(&app, &h).and_then(|fleet| match fleet.role {
+            Role::Admin => Ok(fleet),
+            Role::Operator => Err(StatusCode::FORBIDDEN),
+        })
+    };
+    let fleet = admin()?;
+    fleet.verify().await?;
+    let inventory = cells_web::services::read(fleet.client.as_ref()).await?;
+    if !Arc::ptr_eq(&admin()?, &fleet) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(Json(inventory))
+}
 async fn cell(State(app): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> Reply {
     if !cell_id(&id) {
         return Err(StatusCode::NOT_FOUND);
@@ -168,6 +185,7 @@ pub(super) fn routes(app: Shared, file: ServeFile) -> Router<Shared> {
         .route("/api/admin/cells/{id}", get(cell))
         .route("/api/admin/cells/{id}/metrics", get(metrics))
         .route("/api/admin/operations/{id}", get(operation))
+        .route("/api/admin/services", get(services))
         .route("/api/admin/actions", post(submit))
         .layer(DefaultBodyLimit::max(4096))
 }

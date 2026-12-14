@@ -326,10 +326,10 @@ def verify_portal(tmp, root, env, api, task_id, other, cleanup, stop, port):
               const me=await (await fetch('/api/session')).json();
               const headers={'X-Cells-CSRF':me.csrf,'X-Authentik-Groups':'cells-admins'};
               const get=(path,h)=>fetch('/api/admin/'+path,{headers:h}).then(r=>r.status);
-              return [me.fleet_role,await get('me',headers),await get('me',{}),await get('me',{'X-Cells-CSRF':'stale'}),await get('overview?owner=other',headers)];
+              return [me.fleet_role,await get('me',headers),await get('me',{}),await get('me',{'X-Cells-CSRF':'stale'}),await get('overview?owner=other',headers),await get('services',headers)];
             }""")
             if len(groups) == 1:
-                assert status == [None, 403, 403, 403, 403], status
+                assert status == [None, 403, 403, 403, 403, 403], status
                 expect(switch).to_have_count(0)
                 page.goto(origin + "/admin")
                 expect(page).to_have_url(origin + "/work")
@@ -341,12 +341,21 @@ def verify_portal(tmp, root, env, api, task_id, other, cleanup, stop, port):
                     403,
                     403,
                     403,
+                    200 if admin else 403,
                 ], status
                 switch.click()
                 page.get_by_role("link", name="Administration").click()
                 expect(
                     page.get_by_role("heading", name="Fleet overview")
                 ).to_be_visible()
+                services = page.get_by_role("navigation", name="Fleet navigation").get_by_role("link", name="Services")
+                if admin:
+                    services.click()
+                    expect(page.get_by_text("No services are authorized.")).to_be_visible()
+                else:
+                    expect(services).to_have_count(0)
+                    page.goto(origin + "/admin#services")
+                    expect(page).to_have_url(origin + "/admin#overview")
 
                 def button(text):
                     return page.get_by_role("button", name=text, exact=True)

@@ -37,6 +37,7 @@ import {
 } from "./management";
 import { useManagement } from "./requests";
 import { Planner, Finder, Modal, type Panel } from "./dialogs";
+import { Services, useServices, mayViewServices, route } from "./services";
 function Session() {
   const identity = useQuery({
     queryKey: ["me"],
@@ -69,7 +70,13 @@ function App({ me }: { me: Account }) {
     choose(a);
     open("confirm");
   };
-  const [path, setPath] = useState(location.hash.slice(1));
+  const services = mayViewServices(me);
+  const [hash, setPath] = useState(location.hash.slice(1));
+  const path = route(hash, services);
+  useEffect(() => {
+    // Do not leave a refused or malformed deep link in the address bar.
+    if (path !== hash) window.history.replaceState(null, "", "#" + path);
+  }, [path, hash]);
   const [nav, setNav] = useState(false);
   const [panel, open] = useState<Panel | null>(null);
   const [light, setLight] = useState(localStorage.getItem("theme") === "light");
@@ -109,6 +116,8 @@ function App({ me }: { me: Account }) {
   const history = useHistory(data?.hosts, info.dataUpdatedAt);
   const [key, id] = path.split("/");
   const [page, title] = pages.find((p) => p[0] === key) ?? pages[0];
+  const listed = page === "services";
+  const service = useServices(listed);
   const direct =
     manager &&
     page === "cells" &&
@@ -158,6 +167,7 @@ function App({ me }: { me: Account }) {
       ? actionsFor(detail, page, id)
       : [];
   const locked = !data || info.isError || blocked;
+  const busy = listed ? service.fetching : info.isFetching;
   const snapshot = action?.verb === "create" ? data : detail;
   const stale = !!(action && snapshot && !current(action, snapshot));
   const back = () => (action?.verb === "create" ? open("plan") : close());
@@ -239,6 +249,7 @@ function App({ me }: { me: Account }) {
             if (matchMedia("(max-width: 820px)").matches) setNav(false);
           }}
           manager={manager}
+          services={services}
           fleetRole={me.role === "manager" ? me.fleet_role : undefined}
           account={() => open("account")}
         />
@@ -249,42 +260,55 @@ function App({ me }: { me: Account }) {
               <div className="inline">
                 <h1>{heading}</h1>
                 <Status
-                  good={!!data && !info.isError && !incomplete}
+                  good={
+                    listed
+                      ? !!service.view?.fresh
+                      : !!data && !info.isError && !incomplete
+                  }
                   label={
-                    info.isError
-                      ? "Offline"
-                      : !data
-                        ? "Connecting"
-                        : incomplete
-                          ? "Partial"
-                          : id
-                            ? "Live data"
-                            : "Live"
+                    listed
+                      ? service.label
+                      : info.isError
+                        ? "Offline"
+                        : !data
+                          ? "Connecting"
+                          : incomplete
+                            ? "Partial"
+                            : id
+                              ? "Live data"
+                              : "Live"
                   }
                 />
               </div>
               <div className="inline">
                 <small>
-                  {data
-                    ? "Updated " +
-                      new Date(info.dataUpdatedAt).toLocaleTimeString()
-                    : "No snapshot"}
+                  {listed
+                    ? service.view
+                      ? "Observed " +
+                        new Date(
+                          service.view.observed * 1000,
+                        ).toLocaleTimeString()
+                      : "No snapshot"
+                    : data
+                      ? "Updated " +
+                        new Date(info.dataUpdatedAt).toLocaleTimeString()
+                      : "No snapshot"}
                 </small>
                 <button
                   className="icon"
-                  title="Refresh inventory"
-                  aria-label="Refresh inventory"
-                  disabled={info.isFetching}
-                  onClick={refresh}
+                  title={listed ? "Refresh services" : "Refresh inventory"}
+                  aria-label={listed ? "Refresh services" : "Refresh inventory"}
+                  disabled={busy}
+                  onClick={listed ? service.refresh : refresh}
                 >
-                  <RefreshCw className={info.isFetching ? "spin" : ""} />
+                  <RefreshCw className={busy ? "spin" : ""} />
                 </button>
               </div>
             </div>
             {manager && <SessionWarning />}
             {feedback}
             <Controls actions={actions} review={review} disabled={locked} />
-            {info.isError && (
+            {!listed && info.isError && (
               <div role="alert">
                 Could not refresh the fleet.{" "}
                 {data
@@ -295,7 +319,7 @@ function App({ me }: { me: Account }) {
                 <button onClick={refresh}>Retry</button>
               </div>
             )}
-            {incomplete && (
+            {!listed && incomplete && (
               <div role="alert">
                 Some inventory is unavailable. Missing data does not mean
                 resources are free.{" "}
@@ -310,10 +334,12 @@ function App({ me }: { me: Account }) {
                     : "Search by full Cell ID to check its owner.")}
               </div>
             )}
-            {info.isPending && (
+            {!listed && info.isPending && (
               <p className="empty">Reading fleet inventory…</p>
             )}
-            {data &&
+            {listed && <Services state={service} fleet={data} />}
+            {!listed &&
+              data &&
               (id ? (
                 <Details page={page} id={id} data={detail ?? data} />
               ) : page === "overview" ? (
@@ -363,7 +389,12 @@ function App({ me }: { me: Account }) {
             />
           )}
           {panel === "search" && data && (
-            <Finder fleet={data} close={close} manager={manager} />
+            <Finder
+              fleet={data}
+              close={close}
+              manager={manager}
+              services={services}
+            />
           )}
           {panel === "account" && (
             <>

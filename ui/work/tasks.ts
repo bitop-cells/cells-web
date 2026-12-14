@@ -136,6 +136,54 @@ export function matches(t: Task, search: string) {
     v?.toLowerCase().includes(search.trim().toLowerCase()),
   );
 }
+// Counts describe only the tasks handed in, which is one loaded page. Each
+// facet ignores its own selection so a count is what choosing it would show.
+export function facets(tasks: Task[], filter: Filter, project: string | null) {
+  const views: Record<Filter, number> = {
+    all: 0,
+    attention: 0,
+    active: 0,
+    finished: 0,
+  };
+  const found = new Map<string, { count: number; attention: boolean }>();
+  if (project) found.set(project, { count: 0, attention: false });
+  let total = 0;
+  for (const t of tasks) {
+    const kind = group(t);
+    if (!project || t.project === project) {
+      views.all++;
+      views[kind]++;
+    }
+    const entry = found.get(t.project) ?? { count: 0, attention: false };
+    if (kind === "attention") entry.attention = true;
+    if (filter === "all" || kind === filter) {
+      entry.count++;
+      total++;
+    }
+    found.set(t.project, entry);
+  }
+  const projects = [...found]
+    .map(([name, entry]) => ({ name, ...entry }))
+    .sort((a, b) =>
+      a.name.localeCompare(b.name, undefined, {
+        numeric: true,
+        sensitivity: "base",
+      }),
+    );
+  return { views, projects, total };
+}
+
+// Seconds keep repeated runs of one project apart.
+export function submissionLabel(seconds: number) {
+  const date = new Date(seconds * 1000);
+  const today = date.toDateString() === new Date().toDateString();
+  return date.toLocaleString(undefined, {
+    ...(today ? {} : { month: "short", day: "numeric" }),
+    hour: "numeric",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
 export const dateLabel = (seconds: number) =>
   new Date(seconds * 1000).toLocaleString(undefined, {
     dateStyle: "medium",

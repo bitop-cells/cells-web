@@ -380,7 +380,7 @@ def verify_tasks(tmp, root, env, plan, api, open_mcp, sql, cleanup, stop, simula
     print("PASS: same-owner sibling denied active output and stop, original agent stopped before verification.")
     return task, other
 
-def verify_service(tmp, root, env, api, open_mcp, sql, stop, other, simulation):
+def verify_service(tmp, root, env, api, open_mcp, sql, stop, other, simulation, inventory):
     """Real HTTP inside an isolated container, with a simulated worker and no TAP."""
     send, proc = open_mcp(submitter="agent-four")
     number = 2
@@ -393,6 +393,21 @@ def verify_service(tmp, root, env, api, open_mcp, sql, stop, other, simulation):
             assert "error" in r or r["result"].get("isError"), r
             return
         return r["result"]["structuredContent"]
+
+    def check_inventory(access=None):
+        snapshot = inventory()
+        assert set(snapshot) == {"observed_at", "services"}
+        assert abs(time.time() - snapshot["observed_at"]) < 10
+        if access is None:
+            assert snapshot["services"] == []
+            return
+        cid, expiry = sql(
+            "SELECT cell_id, floor(extract(epoch FROM started_at))::bigint + 300 "
+            "FROM operations WHERE verb='run' AND actor='builder-four' ORDER BY seq DESC LIMIT 1"
+        ).split("|")
+        assert snapshot["services"] == [
+            dict(cell_id=cid, host="worker", port=8080, access=access, expires_at=int(expiry))
+        ]
 
     worker = None
     simulation.expect_service = True
@@ -414,6 +429,7 @@ def verify_service(tmp, root, env, api, open_mcp, sql, stop, other, simulation):
             ),
         )
         call(fetch, query, True)
+        check_inventory()
         config = dict(
             env,
             CELLS_API_ADDRESS=api,
@@ -443,6 +459,7 @@ def verify_service(tmp, root, env, api, open_mcp, sql, stop, other, simulation):
         def cancel(query):
             result = call("cancel_cell_task", dict(query, allow_running=True))
             assert result["cancel_requested"]
+            check_inventory()
             call(fetch, query, True)
             state = call("cell_task_status", dict(query, wait_seconds=15))
             assert state["state"] == "cancelled" and state["cleanup"] == "verified", (
@@ -451,6 +468,8 @@ def verify_service(tmp, root, env, api, open_mcp, sql, stop, other, simulation):
             call(fetch, query, True)
 
         ready(query)
+        check_inventory("unused")
+        assert simulation.fetches == 0
         call(fetch, dict(query, port=8081), True)
         response = call(fetch, query)
         assert response == dict(
@@ -459,6 +478,7 @@ def verify_service(tmp, root, env, api, open_mcp, sql, stop, other, simulation):
             port=8080,
             untrusted_text="fixture service",
         )
+        check_inventory("consumed")
         call(fetch, query, True)
         cancel(query)
 
@@ -473,7 +493,9 @@ def verify_service(tmp, root, env, api, open_mcp, sql, stop, other, simulation):
             ),
         )
         ready(second)
+        check_inventory("unused")
         cancel(second)
+        check_inventory()
         assert simulation.fetches == 1
         assert (
             sql("SELECT actor,state FROM operations WHERE verb='task-service'")
@@ -486,6 +508,7 @@ def verify_service(tmp, root, env, api, open_mcp, sql, stop, other, simulation):
         assert sql("SELECT count(*) FROM ownership WHERE released_at IS NULL") == "0"
         worker.terminate()
         assert worker.wait(timeout=6) == 0
+        print("PASS: manager inventory tracks unused, consumed and revoked access without a guest probe.")
         print(
             "PASS: private task, one audited container HTTP GET, denied override, sibling, replay and unused access after cancellation, both deletions verified."
         )

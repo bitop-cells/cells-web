@@ -144,6 +144,20 @@ async fn operation(State(s): State<Shared>, Path(key): Path<String>) -> Reply {
         .await
         .map(Json)
 }
+// Manager mode only. Confirm the API identity before the read and the paired
+// tab after it, so a revoked session cannot receive a reply already in flight.
+async fn services(State(s): State<Shared>, h: HeaderMap) -> Reply {
+    let m = s.manager.as_ref().ok_or(StatusCode::FORBIDDEN)?;
+    let me = s.controller.get("me").await?;
+    if !manager_identity(&me, &m.management.principal) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let inventory = cells_web::services::read(s.controller.as_ref()).await?;
+    if !m.sessions.lock().unwrap().authorized(&h) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(Json(inventory))
+}
 fn app(s: Shared) -> Router {
     let mut app = Router::new()
         .route(
@@ -160,7 +174,8 @@ fn app(s: Shared) -> Router {
             .route("/api/session", post(pair).delete(logout))
             .route("/api/actions", post(submit))
             .route("/api/cells/{id}", get(cell_status))
-            .route("/api/operations/{key}", get(operation));
+            .route("/api/operations/{key}", get(operation))
+            .route("/api/services", get(services));
     }
     app.fallback_service(ServeDir::new("dist"))
         .layer(DefaultBodyLimit::max(4096))

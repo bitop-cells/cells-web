@@ -1134,3 +1134,86 @@ code svg {
     padding-inline: 9px;
   }
 }
+
+.services .consumed {
+  color: var(--dim);
+}
+@media (min-width: 621px) {
+  .caption .observed {
+    display: none;
+  }
+}
+@media (max-width: 740px) {
+  .services,
+  .services tbody {
+    display: block;
+  }
+  .services thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .services tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 9px 10px;
+    padding: 14px 6px;
+    border-top: 1px solid var(--rule);
+  }
+  .scroll .services td,
+  .scroll .services td:first-child {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    position: static;
+    height: auto;
+    border: 0;
+    padding: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .services tbody tr:hover {
+    background: var(--hover);
+  }
+  .scroll .services tbody tr td {
+    background: transparent;
+  }
+  .services td:nth-child(even) {
+    justify-content: flex-end;
+    text-align: right;
+  }
+  .services .expiry::before {
+    content: "Expires in";
+    margin-right: 5px;
+    color: var(--dim);
+  }
+  .services td.empty {
+    grid-column: 1 / -1;
+    justify-content: center;
+  }
+}
+.services .fullCell {
+  display: none;
+}
+@media (max-width: 740px) {
+  .services .shortCell {
+    display: none;
+  }
+  .services .fullCell {
+    display: inline;
+    font-family: monospace;
+    font-size: 11px;
+  }
+  .services td:nth-child(2) {
+    flex-direction: column;
+    align-items: flex-end;
+    justify-content: center;
+  }
+  .services td:nth-child(2)::before {
+    content: "Host";
+    font-size: 11px;
+    color: var(--dim);
+  }
+}

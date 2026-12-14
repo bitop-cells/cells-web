@@ -10,6 +10,12 @@ routes. An explicit fleet mapping enables the separate Administration
 workspace. Neither workspace accepts guest commands or raw file requests. A browser cannot choose an owner or supply
 an upstream identity. Files in the web distribution must be public assets.
 
+**My work** groups the current page by what needs attention, what is in
+progress and what finished. Choose a project in the sidebar or the phone
+picker. Search, project names and counts use the loaded page only.
+Filters persist while paging and reset on reload. Submission time includes
+queueing. A successful result can still need attention if cleanup is uncertain.
+
 ## Identity contract
 
 Register one confidential Authentik application for the portal. The pilot
@@ -110,7 +116,7 @@ configured role exactly. A missing or mismatched group leaves only My work.
 | Additional group | Configured role | Fleet permissions |
 |---|---|---|
 | `cells-operators` | `operator` | Inventory, metrics, activity, create, start, stop and delete across the fleet |
-| `cells-admins` | `admin` | The same permissions plus host drain and resume |
+| `cells-admins` | `admin` | The same permissions plus host drain, resume and read-only service inventory |
 
 Use a unique controller `user` with role `manager`, a quota of 1–8 and
 a dedicated read-only credential mount for each person. Both groups use
@@ -129,10 +135,11 @@ to `/work` when the feature is enabled. Each fleet API call requires the
 session cookie and matching `X-Cells-CSRF`. The server verifies the manager
 with the controller and restricts operation lookups to the same actor.
 The only routes under `/api/admin` are GET for `me`, `overview`,
-`cells/{id}`, `cells/{id}/metrics` and `operations/{key}`, plus
+`cells/{id}`, `cells/{id}/metrics`, `operations/{key}` and `services`, plus
 same-origin POST to `actions` with a 4096-byte limit. The server checks
-the target and session again before dispatch. Host admission requires
-the admin role even on direct API calls.
+the target and session again before dispatch. Host admission and service
+inventory require the admin role even on direct API calls. Viewing
+services neither fetches guest content nor spends an agent's request.
 
 Before enabling remote ingress, verify an isolated role matrix, a
 dedicated writable journal, a signed portal image and role-specific

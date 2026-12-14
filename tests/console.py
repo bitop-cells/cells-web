@@ -35,6 +35,9 @@ actions = []
 errors = []
 lookups = []
 viewer = False
+service_reads = []
+service_status = 200
+service_rows = []
 
 
 def intercept(route):
@@ -63,6 +66,12 @@ def intercept(route):
         )
     if path == "/api/overview":
         return route.fulfill(json=fleet)
+    if path == "/api/services":
+        assert req.method == "GET" and not viewer
+        service_reads.append(req.method)
+        return route.fulfill(status=service_status, json={
+            "observed_at": int(time.time()), "services": service_rows,
+        })
     if path == "/api/cells/" + CELL:
         return route.fulfill(json=cell)
     if path == "/api/actions":
@@ -118,6 +127,45 @@ with sync_playwright() as playwright:
     page.goto(ORIGIN)
     pair()
     nav = page.get_by_role("navigation", name="Fleet navigation")
+    assert not service_reads
+    service_rows = [
+        dict(cell_id=CELL, host=HOST, port=8080, access="unused", expires_at=int(time.time())+160),
+        dict(cell_id="c-"+"2"*32, host=HOST, port=8080, access="consumed", expires_at=int(time.time())+180),
+    ]
+    nav.get_by_role("link", name="Services").click()
+    services = page.get_by_role("table", name="Authorized services")
+    expect(services).to_contain_text("One request left")
+    expect(services).to_contain_text("Consumed")
+    expect(services.get_by_role("link", name="demo")).to_have_attribute("href", "#cells/"+CELL)
+    expect(services.locator("a").first).to_be_visible()
+    for width in [1440, 320, 390]:
+        if width == 390:
+            button("Use light theme").click()
+        page.set_viewport_size({"width":width, "height":740})
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        assert services.locator("..").evaluate("el => el.scrollWidth <= el.clientWidth")
+        expect(services.locator(".expiry").first).to_be_in_viewport()
+        if os.environ.get("CELLS_SERVICE_CAPTURES"):
+            page.screenshot(path=Path(os.environ["CELLS_SERVICE_CAPTURES"]) / f"services-{width}.png")
+    page.set_viewport_size({"width":1440, "height":900})
+    button("Use dark theme").click()
+    service_status = 503
+    button("Refresh services").click()
+    expect(services).to_contain_text("Unknown")
+    expect(services).not_to_contain_text("One request left")
+    service_status = 403
+    button("Refresh services").click()
+    expect(page.get_by_text("This session cannot read services.")).to_be_visible()
+    expect(services).to_have_count(0)
+    service_status = 404
+    button("Refresh services").click()
+    expect(services).to_have_count(0)
+    service_status = 200
+    service_rows = [dict(service_rows[0], expires_at=int(time.time())+2)]
+    button("Refresh services").click()
+    expect(services).to_contain_text("One request left")
+    expect(services).to_contain_text("No services are authorized.", timeout=4000)
+    page.goto(ORIGIN+"#overview")
     tree_toggle = button("Host hierarchy")
     expect(nav.locator(".tree")).to_be_hidden()
     expect(nav.get_by_text("Inventory", exact=True)).to_have_count(0)
@@ -236,6 +284,9 @@ with sync_playwright() as playwright:
     viewer = True
     page.reload()
     button("Plan Cell").wait_for()
+    expect(nav.get_by_role("link", name="Services")).to_have_count(0)
+    page.goto(ORIGIN+"#services")
+    expect(page).to_have_url(ORIGIN+"#overview")
     expect(button("Start Cell")).to_have_count(0)
     # Replay mixed viewports, keyboard navigation and unusual search strings
     # against the bundled UI. A viewer must never issue a write.

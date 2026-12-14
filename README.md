@@ -100,6 +100,11 @@ No shared login or identity provider is configured.
 
 ## What the console shows
 
+- **Services** lists private task service permissions for paired managers
+  and portal fleet administrators. The console checks every five seconds
+  while open. It shows the Cell, host, fixed request, remaining permission
+  and expiry. A consumed request may have failed. Refreshing never probes
+  a guest. A failed refresh hides access state and a denial clears the list.
 - Available capacity across accepting hosts vs. the configured pool, not
   CPU utilization. Resource views show unreserved resources and admission
   state separately. Incomplete inventory is not an empty result.
@@ -201,6 +206,7 @@ separate submitters, runners and private journals. The service fixture
 requires Perl with IO::Socket::INET in the PostgreSQL image. It performs
 one HTTP GET over loopback inside a network-disabled container, checks
 the audit transitions, then cancels a fresh task with unused access.
+The manager checks unused, consumed and withdrawn permissions throughout.
 The worker and private TAP are simulated.
 Submission exits before the executor starts. The fixture checks queued
 cancellation, replay, scope, event history, paging and verified deletion.

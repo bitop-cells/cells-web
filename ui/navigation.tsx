@@ -7,6 +7,7 @@ import {
   Layers3,
   LayoutDashboard,
   Network,
+  Plug,
   Server,
   ShieldCheck,
   X,
@@ -19,7 +20,11 @@ export const pages = [
   ["hosts", "Hosts", Server],
   ["pools", "Pools", Layers3],
   ["activity", "Activity", Activity],
+  ["services", "Services", Plug],
 ] as const;
+// Services stay out of every menu unless the account may read them.
+export const pagesFor = (services: boolean) =>
+  pages.filter((p) => services || p[0] !== "services");
 
 function Branch({
   label,
@@ -107,6 +112,7 @@ export function Sidebar({
   data,
   close,
   manager,
+  services,
   fleetRole,
   account,
 }: {
@@ -114,6 +120,7 @@ export function Sidebar({
   data?: Fleet;
   close: () => void;
   manager: boolean;
+  services: boolean;
   fleetRole?: "operator" | "admin";
   account: () => void;
 }) {
@@ -126,7 +133,7 @@ export function Sidebar({
       }}
     >
       <nav aria-label="Fleet navigation">
-        {pages.map(([key, name, Icon]) => (
+        {pagesFor(services).map(([key, name, Icon]) => (
           <div key={key}>
             <div className="nav-row">
               <a

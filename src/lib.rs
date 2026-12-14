@@ -1,6 +1,7 @@
 //! Shared, bounded fleet operations. Each transport authenticates its own sessions.
 pub mod actions;
 pub mod controller;
+pub mod services;
 
 pub fn hex_id(s: &str) -> bool {
     s.len() == 32

@@ -3,6 +3,7 @@
 import contextlib
 import datetime as dt
 import fcntl
+import http.client
 import io
 import ipaddress
 import json
@@ -146,6 +147,36 @@ def gen_server_key():
     return k, k.public_key().public_bytes(
         ser.Encoding.DER, ser.PublicFormat.SubjectPublicKeyInfo
     )
+
+
+@contextlib.contextmanager
+def service_inventory(web, master):
+    """Pair a new manager session after the Chromium logout."""
+    os.write(master, b"\n")
+    output = b""
+    while not (code := re.search(rb"Pairing code .*?: ([0-9a-f]{32})", output)):
+        assert len(output) < 4096 and select.select([master], [], [], 5)[0]
+        output += os.read(master, 1024)
+
+    def request(method, path, auth, status):
+        headers = {"Authorization": auth, "X-Cells-Console": "1"}
+        if method != "GET":
+            headers["Origin"] = "http://" + web
+        with contextlib.closing(http.client.HTTPConnection(web, timeout=8)) as client:
+            client.request(method, "/api/" + path, headers=headers)
+            response = client.getresponse()
+            assert response.status == status, (path, response.status)
+            assert response.getheader("cache-control") == "no-store"
+            if status == 200:
+                return json.load(response)
+
+    session = request("POST", "session", "Pair " + code[1].decode(), 200)
+    token = "Bearer " + session["token"]
+    try:
+        yield lambda: request("GET", "services", token, 200)
+    finally:
+        request("DELETE", "session", token, 204)
+        request("GET", "services", token, 401)
 
 
 with tempfile.TemporaryDirectory(dir="/tmp") as d, contextlib.ExitStack() as cleanup:
@@ -385,9 +416,13 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
     master, slave = pty.openpty()
     cleanup.callback(os.close, master)
     cleanup.callback(os.close, slave)
+    console_root = root / "cells-web"
+    if os.environ.get("CELLS_TEST_DIST"):
+        (tmp / "dist").symlink_to(Path(os.environ["CELLS_TEST_DIST"]).resolve())
+        console_root = tmp
     console = sp.Popen(
         [root / "cells-web/target/debug/cells-web"],
-        cwd=root / "cells-web",
+        cwd=console_root,
         stdin=slave,
         preexec_fn=attach,  # noqa: PLW1509 - attach the TTY before starting any threads
         env=dict(
@@ -618,7 +653,8 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             assert (
                 sql("select count(*) from ownership where released_at is null") == "0"
             )
-        verify_service(tmp, root, env, api, open_mcp, sql, stop, other, project_worker)
+        with service_inventory(web, master) as inventory:
+            verify_service(tmp, root, env, api, open_mcp, sql, stop, other, project_worker, inventory)
         from executor_faults import verify_faults
 
         verify_faults(tmp, root, env, api, open_mcp, sql, stop)
