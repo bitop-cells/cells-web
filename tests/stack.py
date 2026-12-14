@@ -827,19 +827,24 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             verify_compute_projects,
             verify_network_api,
             verify_network_withdrawal,
+            verify_project_network_withdrawal,
             verify_compute_processes,
         )
 
+        curl = os.environ.get("CELLS_TEST_HYBRID_CURL")
         project_worker = ComputeWorker()
         verify_compute(tmp, open_mcp, sql, project_worker, compute_task_worker)
         project_worker = ComputeWorker()
-        if curl := os.environ.get("CELLS_TEST_HYBRID_CURL"):
+        if curl:
             verify_network_api(tmp, api, sql, curl)
         verify_compute_network(tmp, open_mcp, sql, project_worker)
         project_worker = ComputeWorker()
-        verify_compute_projects(tmp, open_mcp, sql, project_worker, accounts, api,
-                                os.environ.get("CELLS_TEST_HYBRID_CURL"))
+        verify_compute_projects(tmp, open_mcp, sql, project_worker, accounts, api, curl)
         project_worker = ComputeWorker()
+        verify_compute_project_network(tmp, open_mcp, sql, project_worker, accounts, api, curl)
+        project_worker = GuestComputeWorker(docker, image, cleanup)
+        verify_compute_processes(tmp, open_mcp, sql, project_worker)
+
         def restart_controller(change):
             global controller
             stop(controller)
@@ -848,11 +853,12 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             (ctrl / "accounts.json").write_text(json.dumps(roster))
             controller = launch_controller()
 
-        verify_compute_project_network(tmp, open_mcp, sql, project_worker, accounts, restart_controller, api,
-                                       os.environ.get("CELLS_TEST_HYBRID_CURL"))
-        project_worker = GuestComputeWorker(docker, image, cleanup)
-        verify_compute_processes(tmp, open_mcp, sql, project_worker)
+        project_worker = ComputeWorker()
+        verify_project_network_withdrawal(
+            tmp, api, sql, open_mcp, project_worker, accounts, restart_controller, curl
+        )
 
         project_worker = ComputeWorker()
-        verify_network_withdrawal(tmp, api, sql, open_mcp, project_worker, restart_controller,
-                                  os.environ.get("CELLS_TEST_HYBRID_CURL"))
+        verify_network_withdrawal(
+            tmp, api, sql, open_mcp, project_worker, restart_controller, curl
+        )

@@ -1,7 +1,9 @@
 """Test the simulated worker used by the multi-Cell stack fixture."""
 
 import base64
+import contextlib
 import hashlib
+import io
 import json
 import os
 import secrets
@@ -9,6 +11,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from compute_fixture import (
     CELL_ID_RE,
@@ -34,7 +37,9 @@ from compute_fixture import (
     _project_args,
     _projects,
     _rule,
+    _wait_for_status,
     prepare_compute,
+    verify_project_network_withdrawal,
 )
 
 
@@ -568,6 +573,510 @@ class ComputeFixtureTests(unittest.TestCase):
             for c in calls[1:]:
                 self.assertEqual(c[c.index("--json") + 1], json.dumps(body))
                 self.assertEqual(c[c.index("-X") + 1], "POST")
+
+    def test_wait_for_status_retries_and_times_out(self):
+        attempts = []
+
+        class FlakyClient:
+            def __init__(self, fail_count):
+                self.remaining = fail_count
+
+            def call(self, tool, **args):
+                attempts.append((tool, args))
+                if self.remaining > 0:
+                    self.remaining -= 1
+                    raise AssertionError("worker unavailable")
+                return {"id": args["cell_id"], "state": "running"}
+
+        cid = "c-" + "1" * 32
+        seen = _wait_for_status(FlakyClient(2), cid, timeout=5, interval=0.001, label="timed out")
+        self.assertEqual(seen, {"id": cid, "state": "running"})
+        self.assertEqual(len(attempts), 3)
+        with self.assertRaisesRegex(AssertionError, "custom timeout"):
+            _wait_for_status(FlakyClient(100), cid, timeout=0.005, interval=0.001, label="custom timeout")
+
+    def test_worker_project_withdrawal_lifecycle(self):
+        worker = ComputeWorker()
+        cells = {}
+
+        def launch(network):
+            return worker.handle(
+                "run",
+                ["run", "sandbox-" + secrets.token_hex(6), "--ttl", "300", "--image", "ubuntu:24.04", "--network", network],
+                cells,
+            )
+
+        web, err = launch("project")
+        self.assertIsNone(err)
+        api_cell, err = launch("project")
+        self.assertIsNone(err)
+
+        payload = b"before-withdrawal"
+        digest = hashlib.sha256(payload).hexdigest()
+        put_res, err = worker.handle(
+            "put",
+            ["put", f"{web['id']}@1", "pre.txt", "0", str(len(payload)), digest, base64.b64encode(payload).decode()],
+            cells,
+        )
+        self.assertEqual((err, put_res["complete"]), (None, True))
+
+        now = int(time.time())
+        key = secrets.token_hex(16)
+        policy = {
+            "owner": NET_OWNER,
+            "runner": PROJECT_RUNNER,
+            "issued_at": now,
+            "expires_at": now + 120,
+            "project": {
+                "name": "hold",
+                "revision": 1,
+                "members": [
+                    {"name": "web", "cell_id": web["id"]},
+                    {"name": "api", "cell_id": api_cell["id"]},
+                ],
+            },
+            "endpoints": [
+                {"cell_id": web["id"], "host": WORKER_HOST, "generation": 1, "expires_at": web["expires_at"]},
+                {"cell_id": api_cell["id"], "host": WORKER_HOST, "generation": 1, "expires_at": api_cell["expires_at"]},
+            ],
+            "rules": [_rule("web", "api", 8000)],
+        }
+        self.assertEqual(
+            worker.handle("project-open", ["project-open", key, json.dumps(policy)], cells),
+            ({"key": key, "active": True}, None),
+        )
+        self.assertTrue(worker.connections[key]["active"])
+
+        # Disconnect using the original key, then stop one project Cell and delete both.
+        self.assertEqual(
+            worker.handle("project-close", ["project-close", key], cells),
+            ({"key": key, "active": False}, None),
+        )
+        self.assertFalse(worker.connections[key]["active"])
+
+        stopped, err = worker.handle("stop", ["stop", f"{web['id']}@1"], cells)
+        self.assertEqual((err, stopped["state"], stopped["network"], stopped["generation"]), (None, "stopped", "project", 1))
+        self.assertEqual(worker.handle("exec", ["exec", f"{web['id']}@1", "network-probe"], cells)[1], "cell is not running")
+
+        for cell in (web, api_cell):
+            receipt, err = worker.handle("delete", ["delete", f"{cell['id']}@1"], cells)
+            self.assertIsNone(err)
+            self.assertTrue(receipt["disk_removed"] and receipt["unit_removed"])
+        self.assertFalse(worker.guests or cells)
+
+        # Post-withdrawal offline default still launches and deletes cleanly.
+        plain, err = launch("none")
+        self.assertEqual((err, plain["network"]), (None, "none"))
+        receipt, err = worker.handle("delete", ["delete", f"{plain['id']}@1"], cells)
+        self.assertTrue(err is None and receipt["disk_removed"] and not worker.guests)
+
+    def test_verify_project_network_withdrawal_harness(self):
+        for with_curl in (False, True):
+            with self.subTest(with_curl=with_curl), tempfile.TemporaryDirectory() as d:
+                tmp = Path(d)
+                env = {}
+                accounts = {"alice": {"kind": "user", "role": "manager", "quota": 1}}
+                prepare_compute(tmp, env, accounts, lambda _: None, durable=False)
+                roster = json.loads(json.dumps(accounts))
+                worker = ComputeWorker()
+                cells = {}
+                owners = {}  # cell_id -> {"actor", "network", "released": bool}
+                projects = {}  # (actor, owner, name) -> {"revision": int, "members": dict, "retired": bool}
+                conns = {}  # wire_key -> {"actor", "owner", "name", "revision", "closed_by": str | None}
+                operations = []  # {"actor", "verb", "state", "cell_id", "host"}
+                used_keys = set()
+                clients = []
+                state = {"restarts": 0, "reconnect_failures": 0}
+                hybrid_calls = []
+
+                def record_op(actor, verb, state_val="ok", cell_id=None, host=None):
+                    operations.append(
+                        {"actor": actor, "verb": verb, "state": state_val, "cell_id": cell_id, "host": host}
+                    )
+
+                def sql(query):
+                    q = " ".join(query.lower().split())
+                    if q == f"select count(*) from operations where actor='{NET_OWNER}'":
+                        return str(sum(1 for o in operations if o["actor"] == NET_OWNER))
+                    if q == "select count(*) from project_connections where closed_by is null":
+                        return str(sum(1 for c in conns.values() if c["closed_by"] is None))
+                    if q == f"select count(*) from operations where actor='{PROJECT_RUNNER}' and verb='project-open' and state='ok'":
+                        return str(sum(1 for o in operations if o["actor"] == PROJECT_RUNNER and o["verb"] == "project-open" and o["state"] == "ok"))
+                    if q == f"select count(*) from operations where actor='{PROJECT_RUNNER}' and verb='project-close' and state='ok'":
+                        return str(sum(1 for o in operations if o["actor"] == PROJECT_RUNNER and o["verb"] == "project-close" and o["state"] == "ok"))
+                    if q == "select count(*) from operations":
+                        return str(len(operations))
+                    if q == "select count(*) from operations where verb in ('project-open','project-close') and state<>'ok'":
+                        return str(sum(1 for o in operations if o["verb"] in ("project-open", "project-close") and o["state"] != "ok"))
+                    if q in (
+                        "select count(*) from operations where verb in ('project-open','project-close') and (cell_id is not null or host is not null)",
+                        "select count(*) from activity where verb in ('project-open','project-close') and (cell_id is not null or host is not null)",
+                    ):
+                        return str(
+                            sum(
+                                1
+                                for o in operations
+                                if o["verb"] in ("project-open", "project-close")
+                                and (o["cell_id"] is not None or o["host"] is not None)
+                            )
+                        )
+                    if q == "select count(*) from assignments":
+                        return str(len(cells))
+                    if q == "select count(*) from ownership where released_at is null":
+                        return str(sum(1 for o in owners.values() if not o["released"]))
+                    raise AssertionError(f"unexpected SQL query: {query}")
+
+                def active_conn(actor, owner, name, revision=None):
+                    for key, c in conns.items():
+                        if (
+                            c["actor"] == actor
+                            and c["owner"] == owner
+                            and c["name"] == name
+                            and c["closed_by"] is None
+                            and (revision is None or c["revision"] == revision)
+                        ):
+                            return key, c
+                    return None, None
+
+                def restart_controller(change):
+                    state["restarts"] += 1
+                    change(roster)
+                    state["reconnect_failures"] = 1
+
+                class FakeProc:
+                    def __init__(self):
+                        self.closed = False
+                        self.stdin = self
+
+                    def close(self):
+                        self.closed = True
+
+                    def wait(self, timeout=5):
+                        assert self.closed
+                        return 0
+
+                def err_reply(num, message):
+                    return {"id": num, "result": {"isError": True, "content": [{"type": "text", "text": message}]}}
+
+                def ok_reply(num, payload):
+                    return {"id": num, "result": {"isError": False, "structuredContent": payload}}
+
+                def open_mcp(*, compute, principal):
+                    self.assertTrue(compute.is_dir())
+                    proc = FakeProc()
+                    clients.append(proc)
+
+                    def send(method, params, number=None):
+                        if method != "tools/call":
+                            raise AssertionError(method)
+                        tool, args = params["name"], params["arguments"]
+                        acct = roster[principal]
+                        owner = acct.get("compute_owner")
+                        net_ok = acct.get("compute_network")
+
+                        if tool == "list_cells":
+                            rows = [
+                                {"id": cid, "name": cells[cid]["name"]}
+                                for cid, o in owners.items()
+                                if o["actor"] == principal and not o["released"] and cid in cells
+                            ]
+                            return ok_reply(number, {"cells": rows})
+
+                        if tool == "create_cell":
+                            req = args["request_id"]
+                            if req in used_keys:
+                                return err_reply(number, "duplicate")
+                            net = args.get("network")
+                            if net == "project":
+                                if net_ok != "project" or not owner:
+                                    return err_reply(number, "project network disabled")
+                                wire_net = "project"
+                            elif net in (None, "isolated"):
+                                wire_net = "none"
+                            else:
+                                return err_reply(number, "unsupported network")
+                            active_count = sum(1 for o in owners.values() if o["actor"] == principal and not o["released"])
+                            if active_count >= acct["quota"]:
+                                return err_reply(number, "quota exceeded")
+                            rec, err = worker.handle(
+                                "run",
+                                ["run", "sandbox-" + req[:12], "--ttl", str(args["ttl"]), "--image", "ubuntu:24.04", "--network", wire_net],
+                                cells,
+                            )
+                            if err:
+                                return err_reply(number, err)
+                            used_keys.add(req)
+                            owners[rec["id"]] = {"actor": principal, "network": wire_net, "released": False}
+                            record_op(principal, "run", cell_id=rec["id"], host=WORKER_HOST)
+                            return ok_reply(number, rec)
+
+                        if tool == "sandbox_status":
+                            if state["reconnect_failures"] > 0:
+                                state["reconnect_failures"] -= 1
+                                return err_reply(number, "worker unavailable")
+                            cid = args["cell_id"]
+                            own = owners.get(cid)
+                            if not own or own["actor"] != principal or own["released"]:
+                                return err_reply(number, "denied")
+                            rec, err = worker.handle("status", ["status", cid], cells)
+                            return err_reply(number, err) if err else ok_reply(number, rec)
+
+                        if tool in ("exec_cell", "upload_file", "download_file"):
+                            cid = args["cell_id"]
+                            own = owners.get(cid)
+                            if not own or own["actor"] != principal or own["released"]:
+                                return err_reply(number, "denied")
+                            if own["network"] == "project" and net_ok != "project":
+                                return err_reply(number, "project approval withdrawn")
+                            if tool == "exec_cell":
+                                res, err = worker.handle("exec", ["exec", f"{cid}@{args['generation']}", args["command"]], cells)
+                                if err:
+                                    return err_reply(number, err)
+                                record_op(principal, "exec", cell_id=cid, host=WORKER_HOST)
+                                return ok_reply(number, {"exit_code": res["exit_code"], "truncated": False, "untrusted_output": res["output"]})
+                            if tool == "upload_file":
+                                raw = args["data"].encode()
+                                digest = hashlib.sha256(raw).hexdigest()
+                                _, err = worker.handle(
+                                    "put",
+                                    ["put", f"{cid}@{args['generation']}", args["name"], "0", str(len(raw)), digest, base64.b64encode(raw).decode()],
+                                    cells,
+                                )
+                                if err:
+                                    return err_reply(number, err)
+                                record_op(principal, "put", cell_id=cid, host=WORKER_HOST)
+                                return ok_reply(number, {"bytes": len(raw), "sha256": digest})
+                            res, err = worker.handle("get", ["get", f"{cid}@{args['generation']}", args["name"], "0"], cells)
+                            if err:
+                                return err_reply(number, err)
+                            record_op(principal, "get", cell_id=cid, host=WORKER_HOST)
+                            return ok_reply(number, {"untrusted_text": base64.b64decode(res["data"]).decode(), "sha256": res["sha256"]})
+
+                        if tool == "stop_cell":
+                            cid = args["cell_id"]
+                            own = owners.get(cid)
+                            if not own or own["actor"] != principal or own["released"]:
+                                return err_reply(number, "denied")
+                            rec, err = worker.handle("stop", ["stop", f"{cid}@{args['generation']}"], cells)
+                            if err:
+                                return err_reply(number, err)
+                            record_op(principal, "stop", cell_id=cid, host=WORKER_HOST)
+                            return ok_reply(number, rec)
+
+                        if tool == "start_cell":
+                            cid = args["cell_id"]
+                            own = owners.get(cid)
+                            if not own or own["actor"] != principal or own["released"]:
+                                return err_reply(number, "denied")
+                            if own["network"] == "project" and net_ok != "project":
+                                return err_reply(number, "project approval withdrawn")
+                            rec, err = worker.handle("start", ["start", f"{cid}@{args['generation']}"], cells)
+                            if err:
+                                return err_reply(number, err)
+                            record_op(principal, "start", cell_id=cid, host=WORKER_HOST)
+                            return ok_reply(number, rec)
+
+                        if tool == "delete_cell":
+                            cid = args["cell_id"]
+                            own = owners.get(cid)
+                            if not own or own["actor"] != principal or own["released"]:
+                                return err_reply(number, "denied")
+                            rec, err = worker.handle("delete", ["delete", f"{cid}@{args['generation']}"], cells)
+                            if err:
+                                return err_reply(number, err)
+                            own["released"] = True
+                            record_op(principal, "delete", cell_id=cid, host=WORKER_HOST)
+                            return ok_reply(
+                                number,
+                                {"cell_id": cid, "disk_removed": rec["disk_removed"], "unit_removed": rec["unit_removed"]},
+                            )
+
+                        if tool == "list_projects":
+                            if not owner:
+                                return err_reply(number, "unlinked")
+                            out = [
+                                {
+                                    "name": name,
+                                    "revision": p["revision"],
+                                    "members": [
+                                        {"name": m, "cell_id": cid}
+                                        for m, cid in p["members"].items()
+                                        if cid in cells and not owners[cid]["released"]
+                                    ],
+                                }
+                                for (a, o, name), p in projects.items()
+                                if a == principal and o == owner and not p["retired"]
+                            ]
+                            return ok_reply(number, {"projects": out})
+
+                        if tool == "set_project":
+                            if not owner:
+                                return err_reply(number, "unlinked")
+                            name = args["name"]
+                            if active_conn(principal, owner, name)[0] is not None:
+                                return err_reply(number, "project held")
+                            key = (principal, owner, name)
+                            cur = projects.get(key)
+                            if args["delete"]:
+                                if not cur or cur["retired"] or cur["revision"] != args["revision"]:
+                                    return err_reply(number, "conflict")
+                                cur["retired"] = True
+                                cur["revision"] += 1
+                                cur["members"] = {}
+                                record_op(principal, "project-delete")
+                            else:
+                                if args["revision"] == 0:
+                                    if cur and not cur["retired"]:
+                                        return err_reply(number, "exists")
+                                    rev = (cur["revision"] + 1) if cur else 1
+                                    projects[key] = {
+                                        "revision": rev,
+                                        "members": {m["name"]: m["cell_id"] for m in args["members"]},
+                                        "retired": False,
+                                    }
+                                else:
+                                    if not cur or cur["retired"] or cur["revision"] != args["revision"]:
+                                        return err_reply(number, "conflict")
+                                    cur["revision"] += 1
+                                    cur["members"] = {m["name"]: m["cell_id"] for m in args["members"]}
+                                record_op(principal, "project-set")
+                            return send("tools/call", {"name": "list_projects", "arguments": {}}, number)
+
+                        if tool == "connect_project":
+                            if not owner or net_ok != "project":
+                                return err_reply(number, "disabled")
+                            name, rev = args["name"], args["revision"]
+                            p = projects.get((principal, owner, name))
+                            if not p or p["retired"] or p["revision"] != rev:
+                                return err_reply(number, "conflict")
+                            if active_conn(principal, owner, name)[0] is not None:
+                                return err_reply(number, "already active")
+                            wire_key = hashlib.sha256(
+                                f"cells/compute/v1/{principal}/connections/{args['request_id']}".encode()
+                            ).hexdigest()[:32]
+                            if wire_key in used_keys:
+                                return err_reply(number, "replayed")
+                            now = int(time.time())
+                            expires = now + args["seconds"]
+                            policy = {
+                                "owner": owner,
+                                "runner": principal,
+                                "issued_at": now,
+                                "expires_at": expires,
+                                "project": {
+                                    "name": name,
+                                    "revision": rev,
+                                    "members": [{"name": m, "cell_id": cid} for m, cid in p["members"].items()],
+                                },
+                                "endpoints": [
+                                    {
+                                        "cell_id": cid,
+                                        "host": WORKER_HOST,
+                                        "generation": cells[cid]["generation"],
+                                        "expires_at": cells[cid]["expires_at"],
+                                    }
+                                    for cid in p["members"].values()
+                                ],
+                                "rules": args["rules"],
+                            }
+                            _, err = worker.handle("project-open", ["project-open", wire_key, json.dumps(policy)], cells)
+                            if err:
+                                return err_reply(number, err)
+                            used_keys.add(wire_key)
+                            conns[wire_key] = {
+                                "actor": principal,
+                                "owner": owner,
+                                "name": name,
+                                "revision": rev,
+                                "closed_by": None,
+                            }
+                            record_op(principal, "project-open")
+                            return ok_reply(number, {"name": name, "revision": rev, "expires_at": expires, "rules": args["rules"]})
+
+                        if tool == "disconnect_project":
+                            if not owner:
+                                return err_reply(number, "unlinked")
+                            name, rev = args["name"], args["revision"]
+                            close_key = hashlib.sha256(
+                                f"cells/compute/v1/{principal}/connections/{args['request_id']}".encode()
+                            ).hexdigest()[:32]
+                            if close_key in used_keys:
+                                return err_reply(number, "replayed")
+                            open_key, entry = active_conn(principal, owner, name, rev)
+                            if open_key is None:
+                                return err_reply(number, "conflict")
+                            _, err = worker.handle("project-close", ["project-close", open_key], cells)
+                            if err:
+                                return err_reply(number, err)
+                            used_keys.add(close_key)
+                            entry["closed_by"] = close_key
+                            record_op(principal, "project-close")
+                            return ok_reply(number, {"name": name, "revision": rev, "expires_at": 0, "rules": []})
+
+                        raise AssertionError(f"unexpected tool: {tool}")
+
+                    return send, proc
+
+                def fake_hybrid(curl_path, _tmp, _api, role, method, path, body=None, key=None, *, idempotency=True):
+                    hybrid_calls.append((role, method, path))
+                    acct = roster[role]
+                    if method == "GET" and path == "/v1/me":
+                        me = {"principal": role, "role": acct["role"], "kind": acct["kind"], "max_cells": acct["quota"]}
+                        if acct["role"] == "runner" and acct.get("compute_owner"):
+                            me["compute_projects"] = True
+                        if acct.get("compute_network"):
+                            me["compute_network"] = acct["compute_network"]
+                        return 200, me
+                    if method == "POST" and path == "/v1/compute/connections":
+                        if acct["role"] != "runner" or not acct.get("compute_owner"):
+                            return 403, {"error": "denied"}
+                        if body["seconds"] > 0:
+                            if acct.get("compute_network") != "project":
+                                return 403, {"error": "denied"}
+                            return 409, {"error": "project connection conflict"}
+                        open_key, _ = active_conn(role, acct["compute_owner"], body["name"], body["revision"])
+                        return (200, {}) if open_key else (409, {"error": "project connection conflict"})
+                    if method == "POST" and path == "/v1/cells":
+                        if body.get("network") == "project" and acct.get("compute_network") != "project":
+                            return 403, {"error": "denied"}
+                        return 403, {"error": "denied"}
+                    if method == "POST" and path.startswith("/v1/cells/") and path.endswith("/start"):
+                        cid = path.split("/")[3]
+                        if owners[cid]["network"] == "project" and acct.get("compute_network") != "project":
+                            return 403, {"error": "denied"}
+                        return 200, cells[cid]
+                    if method == "GET" and path.startswith("/v1/cells/"):
+                        cid = path.split("/")[3]
+                        return 200, dict(cells[cid])
+                    raise AssertionError((role, method, path, body))
+
+                stdout = io.StringIO()
+                with mock.patch("compute_fixture._hybrid", side_effect=fake_hybrid), contextlib.redirect_stdout(stdout):
+                    verify_project_network_withdrawal(
+                        tmp,
+                        "127.0.0.1:1",
+                        sql,
+                        open_mcp,
+                        worker,
+                        accounts,
+                        restart_controller,
+                        curl="/fake/curl" if with_curl else None,
+                    )
+
+                self.assertEqual(state["restarts"], 1)
+                self.assertNotIn("compute_network", roster[PROJECT_RUNNER])
+                self.assertEqual(roster[PROJECT_RUNNER]["compute_owner"], NET_OWNER)
+                self.assertEqual(roster[NET_RUNNER]["compute_network"], "internet")
+                self.assertEqual(accounts[PROJECT_RUNNER]["compute_network"], "project")
+                self.assertTrue(clients and all(c.closed for c in clients))
+                self.assertIn("PASS: RC26 project withdrawal:", stdout.getvalue())
+                if with_curl:
+                    self.assertIn((PROJECT_RUNNER, "POST", "/v1/compute/connections"), hybrid_calls)
+                    self.assertIn(("alice", "POST", "/v1/compute/connections"), hybrid_calls)
+                    self.assertIn((NET_OWNER, "POST", "/v1/compute/connections"), hybrid_calls)
+                    self.assertTrue(any(r == "alice" and p.endswith("/start") for r, _, p in hybrid_calls))
+                else:
+                    self.assertEqual(hybrid_calls, [])
 
 
 if __name__ == "__main__":

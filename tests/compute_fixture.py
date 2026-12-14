@@ -1527,6 +1527,17 @@ def _hybrid(curl, tmp, api, role, method, path, body=None, key=None, *, idempote
         return int(status), None
 
 
+def _wait_for_status(client, cell_id, *, timeout=45, interval=0.5, label="link did not reconnect"):
+    """Poll sandbox_status until the worker link reconnects after a controller restart."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return client.call("sandbox_status", cell_id=cell_id)
+        except AssertionError:
+            assert time.monotonic() < deadline, label
+            time.sleep(interval)
+
+
 def verify_network_withdrawal(tmp, api, sql, open_mcp, worker, restart_controller, curl=None):
     """RC24: a running internet Cell survives a controller restart that withdraws
     the runner's compute_network. Use is refused (exec, put, start), cleanup is
@@ -1544,14 +1555,7 @@ def verify_network_withdrawal(tmp, api, sql, open_mcp, worker, restart_controlle
 
     # 1. Disposable controller restart with the roster opt-in withdrawn.
     restart_controller(lambda roster: roster[NET_RUNNER].pop("compute_network"))
-    deadline = time.monotonic() + 45
-    while True:
-        try:
-            status = net.call("sandbox_status", cell_id=online["id"])
-            break
-        except AssertionError:
-            assert time.monotonic() < deadline, "link did not reconnect"
-            time.sleep(0.5)
+    status = _wait_for_status(net, online["id"])
     # 2. The guest survived unchanged and stays recorded as internet.
     _assert_cells_match(status, online, state="running", generation=1)
     assert set(_parse_inventory(net.call("list_cells"))) == {online["id"]}
@@ -2017,7 +2021,7 @@ def _connection(result, name, revision, rules=None, seconds=None):
     return result
 
 
-def verify_compute_project_network(tmp, open_mcp, sql, worker, accounts, restart_controller, api=None, curl=None):
+def verify_compute_project_network(tmp, open_mcp, sql, worker, accounts, api=None, curl=None):
     """RC26: controller-issued, time-bound directed TCP between one project's Cells.
 
     The worker is simulated: it validates the open key and the cells-core
@@ -2244,27 +2248,6 @@ def verify_compute_project_network(tmp, open_mcp, sql, worker, accounts, restart
         assert project_calls()[-1] == ("project-close", direct_key) and len(project_calls()) == 4
         assert not worker.connections[direct_key]["active"]
 
-    # Withdrawing new launch authority must leave a route to close the
-    # current grant after a controller restart, even in a fresh client.
-    _connection(grp.call("connect_project", **_connect_args("app", 1, rules)), "app", 1, rules, 60)
-    last_key = project_calls()[-1][1]
-    restart_controller(lambda roster: roster[PROJECT_RUNNER].pop("compute_network"))
-    until = time.monotonic() + 30
-    while True:
-        try:
-            grp.call("sandbox_status", cell_id=cells["web"]["id"])
-            break
-        except AssertionError:
-            assert time.monotonic() < until, "project worker did not reconnect"
-            time.sleep(0.5)
-    grp.call("connect_project", deny=True, **_connect_args("app", 1, rules))
-    if curl:
-        assert _hybrid(curl, tmp, api, PROJECT_RUNNER, "POST", path, direct)[0] == 403
-    assert worker.connections[last_key]["active"]
-    _connection(grp.call("disconnect_project", **_disconnect_args("app", 1)), "app", 1)
-    assert project_calls()[-1] == ("project-close", last_key)
-    assert not worker.connections[last_key]["active"]
-
     # 11. Retire the group, then delete its Cells; nothing stays open or assigned.
     assert _projects(grp.call("set_project", **_project_args("app", 1, delete=True))) == {}
     grp.call("connect_project", deny=True, **_connect_args("app", 1, rules))
@@ -2289,4 +2272,283 @@ def verify_compute_project_network(tmp, open_mcp, sql, worker, accounts, restart
         "re-open refused while active, close uses the open key"
         + (", direct hybrid identity/body/key checks and a second open/close" if curl else "")
         + "; retired and cleaned up."
+    )
+
+
+def verify_project_network_withdrawal(
+    tmp, api, sql, open_mcp, worker, accounts, restart_controller, curl=None
+):
+    """RC26: an active project connection and its project Cells survive a
+    controller restart that withdraws the runner's compute_network. New opens,
+    project launches, group edits while held, guest use (exec/put/get) and
+    restarts are refused while the owning runner can still disconnect the
+    existing allowance (including from a fresh client), check status, stop and
+    delete its Cells, and launch offline defaults."""
+    assert not worker.launches and not worker.guests and not worker.connections
+    assert accounts[PROJECT_RUNNER] == dict(
+        kind="service",
+        role="runner",
+        quota=3,
+        compute_owner=NET_OWNER,
+        compute_network="project",
+    )
+    owner_ops = f"select count(*) from operations where actor='{NET_OWNER}'"
+    owner_ops_before = sql(owner_ops)
+    open_conns = "select count(*) from project_connections where closed_by is null"
+    assert sql(open_conns) == "0"
+    conn_ops = "select count(*) from operations where actor='{}' and verb='{}' and state='ok'"
+    open_ops_before = int(sql(conn_ops.format(PROJECT_RUNNER, "project-open")))
+    close_ops_before = int(sql(conn_ops.format(PROJECT_RUNNER, "project-close")))
+
+    # Launch two project Cells (leaving one quota slot free to prove launch
+    # denial is due to withdrawn compute_network, not quota exhaustion).
+    grp = _Client(*open_mcp(compute=_mkdir_private(tmp / "compute-group-w1"), principal=PROJECT_RUNNER))
+    web = grp.call("create_cell", request_id=secrets.token_hex(16), ttl=300, network="project")
+    api_cell = grp.call("create_cell", request_id=secrets.token_hex(16), ttl=300, network="project")
+    for cell in (web, api_cell):
+        _cell_core(cell, network="project")
+        assert _launched(worker, cell)["--network"] == "project"
+    assert grp.run(web["id"], 1, "group-w-probe", "network-probe") == "project"
+    uploaded = grp.call(
+        "upload_file",
+        cell_id=web["id"],
+        generation=1,
+        command_id="group-w-put",
+        name="pre.txt",
+        data="before-withdrawal",
+    )
+    assert uploaded == dict(
+        bytes=len("before-withdrawal"),
+        sha256=hashlib.sha256(b"before-withdrawal").hexdigest(),
+    )
+    assert grp.call(
+        "download_file", cell_id=web["id"], generation=1, name="pre.txt"
+    ) == dict(untrusted_text="before-withdrawal", sha256=uploaded["sha256"])
+    web_guest = worker.guests[web["id"]]
+    web_commands = list(web_guest["commands"])
+    web_files = dict(web_guest["files"])
+
+    members = {"web": web["id"], "api": api_cell["id"]}
+    assert _projects(grp.call("set_project", **_project_args("hold", 0, members))) == {
+        "hold": (1, members)
+    }
+    rules = [_rule("web", "api", 8000)]
+    key_open = secrets.token_hex(16)
+    opened = _connection(
+        grp.call("connect_project", **_connect_args("hold", 1, rules, 120, key=key_open)),
+        "hold",
+        1,
+        rules,
+        120,
+    )
+    ((op, wire_key),) = worker.project_calls
+    assert op == "project-open" and KEY_RE.match(wire_key), wire_key
+    conn = worker.connections[wire_key]
+    assert conn["active"] and _policy_valid(conn["policy"]), conn
+    assert conn["policy"]["expires_at"] == opened["expires_at"]
+    assert sql(open_conns) == "1"
+    if curl:
+        code, me = _hybrid(curl, tmp, api, PROJECT_RUNNER, "GET", "/v1/me")
+        assert code == 200 and me.get("compute_network") == "project" and me.get("compute_projects") is True, (
+            code,
+            me,
+        )
+
+    # 1. Disposable controller restart with PROJECT_RUNNER's compute_network withdrawn.
+    restart_controller(lambda roster: roster[PROJECT_RUNNER].pop("compute_network"))
+    status = _wait_for_status(grp, web["id"], label="project worker did not reconnect")
+
+    # 2. The project connection, group and both project Cells survived unchanged,
+    #    observable from both the existing client and a fresh client.
+    fresh = _Client(*open_mcp(compute=_mkdir_private(tmp / "compute-group-w2"), principal=PROJECT_RUNNER))
+    _assert_cells_match(status, web, state="running", generation=1)
+    _assert_cells_match(fresh.call("sandbox_status", cell_id=web["id"]), web, state="running", generation=1)
+    _assert_cells_match(
+        fresh.call("sandbox_status", cell_id=api_cell["id"]), api_cell, state="running", generation=1
+    )
+    for client in (grp, fresh):
+        assert set(_parse_inventory(client.call("list_cells"))) == {web["id"], api_cell["id"]}
+        assert _projects(client.call("list_projects")) == {"hold": (1, members)}
+    assert conn["active"] and sql(open_conns) == "1" and len(worker.launches) == 2
+    assert web_guest["record"]["state"] == "running"
+    assert worker.guests[api_cell["id"]]["record"]["state"] == "running"
+    if curl:
+        code, me = _hybrid(curl, tmp, api, PROJECT_RUNNER, "GET", "/v1/me")
+        assert code == 200 and "compute_network" not in me and me.get("compute_projects") is True, (
+            code,
+            me,
+        )
+
+    # 3. New connection opens, project launches, group changes while held,
+    #    guest use (exec/put/get) and non-owner disconnects are all blocked.
+    path = "/v1/compute/connections"
+    direct = {"name": "hold", "revision": 1, "seconds": 30, "rules": rules}
+    close_body = {"name": "hold", "revision": 1, "seconds": 0, "rules": []}
+    for client in (grp, fresh):
+        client.call("connect_project", deny=True, **_connect_args("hold", 1, rules))
+        client.call("connect_project", deny=True, **_connect_args("hold", 1, [_rule("api", "web", 8080)], 30))
+        client.call("set_project", deny=True, **_project_args("hold", 1, {"web": web["id"]}))
+        client.call("set_project", deny=True, **_project_args("hold", 1, delete=True))
+        client.call("create_cell", deny=True, request_id=secrets.token_hex(16), ttl=300, network="project")
+        client.call(
+            "exec_cell",
+            deny=True,
+            cell_id=web["id"],
+            generation=1,
+            command_id="w-exec-" + secrets.token_hex(4),
+            command="network-probe",
+        )
+        client.call(
+            "upload_file",
+            deny=True,
+            cell_id=web["id"],
+            generation=1,
+            command_id="w-put-" + secrets.token_hex(4),
+            name="after.txt",
+            data="no",
+        )
+        client.call("download_file", deny=True, cell_id=web["id"], generation=1, name="pre.txt")
+    assert web_guest["commands"] == web_commands and web_guest["files"] == web_files
+    assert len(worker.launches) == 2
+
+    for name, principal in (
+        ("compute-peer-w", PEER_RUNNER),
+        ("compute-net-w-proj", NET_RUNNER),
+        ("compute-one-w", "compute-one"),
+    ):
+        other = _Client(*open_mcp(compute=_mkdir_private(tmp / name), principal=principal))
+        other.call("disconnect_project", deny=True, **_disconnect_args("hold", 1))
+        other.close()
+
+    if curl:
+        before = sql("select count(*) from operations")
+        code, _ = _hybrid(curl, tmp, api, PROJECT_RUNNER, "POST", path, direct)
+        assert code == 403, code
+        launch_key = secrets.token_hex(16)
+        launch_spec = {
+            "name": "sandbox-" + launch_key[:12],
+            "start": True,
+            "image": "ubuntu",
+            "network": "project",
+            "ttl": 300,
+            "class": "nano",
+            "arch": "amd64",
+            "trust": "private",
+        }
+        code, _ = _hybrid(curl, tmp, api, PROJECT_RUNNER, "POST", "/v1/cells", launch_spec, launch_key)
+        assert code == 403, code
+        for role in ("alice", NET_OWNER):
+            code, _ = _hybrid(curl, tmp, api, role, "POST", path, close_body)
+            assert code == 403, (role, code)
+        for role in (NET_RUNNER, PEER_RUNNER):
+            code, _ = _hybrid(curl, tmp, api, role, "POST", path, close_body)
+            assert 400 <= code < 500, (role, code)
+        assert sql("select count(*) from operations") == before
+    assert worker.project_calls == [("project-open", wire_key)] and conn["active"]
+    assert sql(open_conns) == "1"
+
+    # 4. Owning runner can still disconnect the surviving allowance from a fresh
+    #    client; new open requests remain blocked even after the hold clears.
+    key_close = secrets.token_hex(16)
+    _connection(fresh.call("disconnect_project", **_disconnect_args("hold", 1, key=key_close)), "hold", 1)
+    assert worker.project_calls == [("project-open", wire_key), ("project-close", wire_key)]
+    assert not conn["active"] and sql(open_conns) == "0"
+    fresh.call("disconnect_project", deny=True, **_disconnect_args("hold", 1, key=key_close))
+    grp.call("disconnect_project", deny=True, **_disconnect_args("hold", 1))
+    for client in (grp, fresh):
+        client.call("connect_project", deny=True, **_connect_args("hold", 1, rules))
+    if curl:
+        before = sql("select count(*) from operations")
+        code, _ = _hybrid(curl, tmp, api, PROJECT_RUNNER, "POST", path, direct)
+        assert code == 403, code
+        code, _ = _hybrid(curl, tmp, api, PROJECT_RUNNER, "POST", path, close_body)
+        assert code == 409, code
+        assert sql("select count(*) from operations") == before
+    assert len(worker.project_calls) == 2
+
+    # 5. Retire project; status, stop and delete stay open while start is refused
+    #    for both the runner and the manager.
+    assert _projects(fresh.call("set_project", **_project_args("hold", 1, delete=True))) == {}
+    assert _projects(grp.call("list_projects")) == {}
+    stopped = fresh.call("stop_cell", cell_id=web["id"], generation=1)
+    _assert_cells_match(stopped, web, state="stopped", generation=1)
+    assert web_guest["commands"] == web_commands
+    _assert_cells_match(fresh.call("sandbox_status", cell_id=web["id"]), web, state="stopped", generation=1)
+    _assert_cells_match(
+        fresh.call("sandbox_status", cell_id=api_cell["id"]), api_cell, state="running", generation=1
+    )
+    for client in (grp, fresh):
+        client.call("start_cell", deny=True, cell_id=web["id"], generation=1)
+    if curl:
+        before = sql("select count(*) from operations")
+        code, _ = _hybrid(curl, tmp, api, "alice", "POST", f"/v1/cells/{web['id']}/start", {"generation": 1})
+        assert code == 403, code
+        code, seen = _hybrid(curl, tmp, api, "alice", "GET", f"/v1/cells/{web['id']}")
+        assert (
+            code == 200
+            and seen["state"] == "stopped"
+            and seen["generation"] == 1
+            and seen["network"] == "project"
+        ), (code, seen)
+        assert sql("select count(*) from operations") == before
+    assert web_guest["record"]["state"] == "stopped" and web_guest["record"]["generation"] == 1
+
+    for cell in (web, api_cell):
+        receipt = fresh.call("delete_cell", cell_id=cell["id"], generation=1)
+        assert receipt == {"cell_id": cell["id"], "disk_removed": True, "unit_removed": True}, receipt
+        fresh.call("sandbox_status", deny=True, cell_id=cell["id"])
+    assert _parse_inventory(fresh.call("list_cells")) == {} and not worker.guests
+    grp.close()
+
+    # 6. New launches default offline; explicit project stays refused before the worker.
+    fresh.call("create_cell", deny=True, request_id=secrets.token_hex(16), ttl=300, network="project")
+    assert len(worker.launches) == 2
+    plain = fresh.call("create_cell", request_id=secrets.token_hex(16), ttl=300)
+    _cell_core(plain)
+    assert _launched(worker, plain)["--network"] == "none"
+    assert fresh.run(plain["id"], 1, "group-w-probe-after", "network-probe") == "none"
+    assert fresh.call("delete_cell", cell_id=plain["id"], generation=1) == {
+        "cell_id": plain["id"],
+        "disk_removed": True,
+        "unit_removed": True,
+    }
+    assert _parse_inventory(fresh.call("list_cells")) == {}
+    fresh.close()
+
+    # 7. Verified worker and ledger cleanup.
+    assert not worker.guests
+    assert not any(c["active"] for c in worker.connections.values())
+    assert worker.project_calls == [("project-open", wire_key), ("project-close", wire_key)]
+    assert [f["--network"] for f in worker.launches] == ["project", "project", "none"]
+    assert sql(open_conns) == "0"
+    assert int(sql(conn_ops.format(PROJECT_RUNNER, "project-open"))) == open_ops_before + 1
+    assert int(sql(conn_ops.format(PROJECT_RUNNER, "project-close"))) == close_ops_before + 1
+    assert (
+        sql("select count(*) from operations where verb in ('project-open','project-close') and state<>'ok'")
+        == "0"
+    )
+    assert (
+        sql(
+            "select count(*) from operations where verb in ('project-open','project-close') "
+            "and (cell_id is not null or host is not null)"
+        )
+        == "0"
+    )
+    assert (
+        sql(
+            "select count(*) from activity where verb in ('project-open','project-close') "
+            "and (cell_id is not null or host is not null)"
+        )
+        == "0"
+    )
+    assert sql(owner_ops) == owner_ops_before
+    assert sql("select count(*) from assignments") == "0"
+    assert sql("select count(*) from ownership where released_at is null") == "0"
+    print(
+        "PASS: RC26 project withdrawal: active project connection and Cells survived controller "
+        "restart with compute_network withdrawn; new opens/launches/group edits/exec/put/get/start "
+        "and non-owner disconnects refused, owner disconnected from fresh client, status/stop/delete "
+        "allowed, "
+        + ("direct 403/409 and manager start denial verified, " if curl else "")
+        + "new launches default offline, verified cleanup."
     )
