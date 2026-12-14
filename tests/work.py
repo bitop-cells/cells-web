@@ -97,6 +97,16 @@ workspace_data = [
     ]),
 ]
 workspace_status = 200
+streams_status = 200
+streams_age = 0
+streams_ttl = 90
+stream_projects = [
+    dict(name="api", revision=2, state="confirmed", open=0),
+    dict(name="data", revision=4, state="confirmed", open=5),
+    dict(name="pending", revision=5, state="unconfirmed", open=None),
+    dict(name="unsampled", revision=6, state="confirmed", open=None),
+]
+streams_mismatch = False
 
 
 def intercept(route):
@@ -136,6 +146,14 @@ def intercept(route):
     if path == "/api/workspace":
         assert req.method == "GET" and not urlsplit(req.url).query
         return route.fulfill(status=workspace_status, json=dict(observed_at=int(time.time()), agents=workspace_data))
+    if path == "/api/workspace/streams":
+        assert req.url == ORIGIN + path and req.post_data is None
+        at = int(time.time()) - streams_age
+        agents = [
+            dict(name="api-builder", projects=[dict(p, expires_at=at+streams_ttl) for p in stream_projects]),
+            dict(name="other" if streams_mismatch else "review", projects=[]),
+        ]
+        return route.fulfill(status=streams_status, json=dict(observed_at=at, agents=agents))
     if path in history_pages:
         data = history_pages[path]
         if data is None:
@@ -269,13 +287,66 @@ with sync_playwright() as pw:
     sample.update(observed_at=int(time.time()), expires_at=int(time.time())+300)
     refresh.click()
     expect(page.locator(".machine-list .power-state")).to_have_text("Stopped")
+    assert "/api/workspace/streams" not in requests
     nav.get_by_role("link", name="Agents").click()
     expect(page.locator(".runner-title")).to_have_count(2)
     workspace_data[0]["used"] = 3
     refresh = page.get_by_role("button", name="Refresh workspace")
     refresh.click()
     expect(page.get_by_text("1 other reservation", exact=False)).to_be_visible()
+    panel = page.get_by_role("region", name="Project connections for api-builder")
+    counts = panel.locator(".stream-count")
+    expect(counts).to_have_text(["0 established TCP streams", "5 established TCP streams",
+                                 "Unknown stream count", "Unknown stream count"])
+    expect(panel.locator(".open-receipt")).to_have_text([
+        "Open receipt confirmed", "Open receipt confirmed", "Open receipt unconfirmed",
+        "Open receipt confirmed"])
+    expect(panel.locator(".grant-expiry")).to_have_count(4)
+    expect(panel.locator("button, input, a")).to_have_count(0)
+    expect(page.get_by_role("region", name="Project connections for review")).to_contain_text(
+        "No active project grants")
     widths("agents")
+    page.emulate_media(color_scheme="dark")
+    widths("agents-dark")
+    page.emulate_media(color_scheme="light")
+
+    def unavailable():
+        refresh.click()
+        expect(panel.locator(".connections-unknown")).to_be_visible()
+        expect(counts).to_have_count(0)
+        expect(page.locator(".runner-title")).to_have_count(2)
+
+    def recovered():
+        refresh.click()
+        expect(counts).to_have_count(4)
+
+    streams_status = 503
+    unavailable()
+    streams_status = 200
+    recovered()
+    streams_mismatch = True
+    unavailable()
+    streams_mismatch = False
+    recovered()
+    streams_age = 25
+    unavailable()
+    streams_age = 0
+    recovered()
+    stream_projects[2]["open"] = 0
+    unavailable()
+    stream_projects[2]["open"] = None
+    recovered()
+    stream_projects[1]["rules"] = []
+    unavailable()
+    del stream_projects[1]["rules"]
+    streams_ttl = 2
+    recovered()
+    expect(panel).to_contain_text("No active project grants", timeout=4000)
+    expect(counts).to_have_count(0)
+    streams_ttl = 90
+    stream_projects[1]["open"] = 1
+    recovered()
+    expect(counts.nth(1)).to_have_text("1 established TCP stream")
     workspace_status = 503
     refresh.click()
     expect(page.get_by_role("alert")).to_contain_text("inventory unavailable")

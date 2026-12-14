@@ -23,10 +23,20 @@ The portal checks the owner and session again before sending the result.
 The view hides assignments if refreshing fails or data ages past 35 seconds.
 Administration has a separate fleet overview, inventory and activity log.
 
+**Agents** also reads `GET /api/workspace/streams` with the same member
+session and CSRF protection. The upstream request uses only the member
+credential and the fixed `GET /v1/workspace/streams` path. Each project
+shows a receipt, revision, expiry and total across its rules. A confirmed
+receipt can have an unknown count. A zero is an observed idle project.
+Neither grant controls nor endpoint details are exposed. Upgrade the
+controller before the portal and roll back in reverse order. A missing
+stream reading does not affect the inventory. No additional OIDC scope,
+provider integration or runner permission is needed.
+
 **Rollout order** matters. Deploy the controller first with the old roster.
 Verify the member endpoint, then link only reviewed dedicated runners with
 no task grant using `compute_owner`. Check the mapping before deploying
-the portal and enabling exactly GET /api/workspace on the member gateway.
+the portal and enabling the two authenticated workspace reads on the member gateway.
 An older upstream's refusal leaves compute unavailable and tasks accessible.
 An owner mismatch closes the browser workspace. For rollback, withdraw the route,
 revert the portal, restore the roster without the new field, then revert

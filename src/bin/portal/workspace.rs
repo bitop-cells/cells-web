@@ -149,6 +149,17 @@ fn checked(reply: Value, owner: &str, now: u64) -> Result<Value, StatusCode> {
 }
 
 pub(super) async fn read(State(app): State<Shared>, h: HeaderMap) -> Reply {
+    member_read(app, h, "/v1/workspace/observed", checked).await
+}
+
+// Both workspace routes bind a fixed path and its validator at the call site.
+// A browser cannot supply the controller path or choose a credential.
+pub(super) async fn member_read(
+    app: Shared,
+    h: HeaderMap,
+    path: &'static str,
+    checked: fn(Value, &str, u64) -> Result<Value, StatusCode>,
+) -> Reply {
     // A read carries no body. Reject one rather than ignore it.
     if h.contains_key("transfer-encoding") || h.get_all("content-length").iter().any(|v| v != "0") {
         return Err(StatusCode::BAD_REQUEST);
@@ -160,17 +171,13 @@ pub(super) async fn read(State(app): State<Shared>, h: HeaderMap) -> Reply {
     // A controller predating workspace reads denies unknown member paths.
     // Keep task access independent. An explicit owner mismatch below still
     // terminates this session.
-    let reply = member
-        .tasks
-        .get("/v1/workspace/observed")
-        .await
-        .map_err(|status| {
-            if status == StatusCode::FORBIDDEN {
-                StatusCode::SERVICE_UNAVAILABLE
-            } else {
-                status
-            }
-        })?;
+    let reply = member.tasks.get(path).await.map_err(|status| {
+        if status == StatusCode::FORBIDDEN {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            status
+        }
+    })?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| StatusCode::BAD_GATEWAY)?

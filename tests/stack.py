@@ -872,6 +872,14 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             (ctrl / "accounts.json").write_text(json.dumps(roster))
             controller = launch_controller()
 
+        if portal:
+            from workspace_streams import verify_streams
+
+            # RC34. Its disposable project runner is linked to member-one only
+            # inside this phase, after every earlier workspace ownership check.
+            project_worker = ComputeWorker()
+            verify_streams(tmp, portal, open_mcp, sql, project_worker, provision, restart_controller)
+
         project_worker = ComputeWorker()
         verify_project_network_withdrawal(
             tmp, api, sql, open_mcp, project_worker, accounts, restart_controller, curl

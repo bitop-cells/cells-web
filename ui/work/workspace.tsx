@@ -95,7 +95,40 @@ export const workspace = z
     );
   });
 
+const project = z
+  .strictObject({
+    name: z.string().regex(/^[a-z](?:[a-z0-9-]{0,29}[a-z0-9])?$/),
+    revision: z.int().positive(),
+    expires_at: epoch,
+    state: z.enum(["confirmed", "unconfirmed"]),
+    open: z.int().min(0).max(16).nullable(),
+  })
+  .refine((p) => p.state === "confirmed" || p.open === null);
+const streamAgent = z.strictObject({
+  name: agent.shape.name,
+  projects: z.array(project).max(8),
+});
+export const streams = z
+  .strictObject({ observed_at: epoch, agents: z.array(streamAgent).max(32) })
+  .refine(({ agents, observed_at }) => {
+    const names = new Set(agents.map((a) => a.name));
+    return (
+      names.size === agents.length &&
+      agents.every(
+        ({ name, projects }, index) =>
+          (index === 0 || agents[index - 1].name < name) &&
+          projects.every(
+            (p, i) =>
+              (i === 0 || projects[i - 1].name < p.name) &&
+              p.expires_at > observed_at &&
+              p.expires_at <= observed_at + 300,
+          ),
+      )
+    );
+  });
+
 const freshSeconds = 35;
+const streamFreshSeconds = 20;
 const skewSeconds = 5;
 const expiringSoon = 10 * 60;
 
@@ -264,13 +297,95 @@ function Machines({ cells }: { cells: Cell[] }) {
   );
 }
 
-function Agents({ agents, expanded }: { agents: Agent[]; expanded: boolean }) {
+type Grant = z.infer<typeof project> & { remaining: number };
+
+function currentGrants(
+  sample: z.infer<typeof streams> | undefined,
+  agents: Agent[],
+  now: number,
+) {
+  if (!sample || now - sample.observed_at > streamFreshSeconds) return;
+  const grants = new Map<string, Grant[]>();
+  for (const { name, projects } of sample.agents) {
+    grants.set(
+      name,
+      projects
+        .filter((p) => p.expires_at > now)
+        .map((p) => ({ ...p, remaining: Math.ceil(p.expires_at - now) })),
+    );
+  }
+  // Match the entire roster before applying the agent search. A missing
+  // agent is an incomplete sample, never evidence of an empty grant list.
+  if (grants.size === agents.length && agents.every((a) => grants.has(a.name)))
+    return grants;
+}
+
+function ProjectConnections({
+  agent,
+  grants,
+  pending,
+}: {
+  agent: string;
+  grants: Grant[] | undefined;
+  pending: boolean;
+}) {
+  return (
+    <section
+      className="project-connections"
+      aria-label={`Project connections for ${agent}`}
+      aria-busy={pending}
+    >
+      <h3>Project connections</h3>
+      {pending ? (
+        <p>Checking project connections…</p>
+      ) : !grants ? (
+        <p className="connections-unknown">
+          Project connections unavailable. Stream counts unknown.
+        </p>
+      ) : !grants.length ? (
+        <p>No active project grants</p>
+      ) : (
+        <ul role="list">
+          {grants.map((p) => (
+            <li key={p.name} data-project={p.name}>
+              <div className="connection-project">
+                <strong>{p.name}</strong>
+                <span>Revision {p.revision}</span>
+              </div>
+              <span className="stream-count" data-known={p.open !== null}>
+                {p.open === null
+                  ? "Unknown stream count"
+                  : `${p.open} established TCP stream${p.open === 1 ? "" : "s"}`}
+              </span>
+              <span className="open-receipt" data-state={p.state}>
+                Open receipt {p.state}
+              </span>
+              <span className="grant-expiry">
+                Grant expires in {leaseLeft(p.remaining)}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+function Agents({
+  agents,
+  grants,
+  pending,
+}: {
+  agents: Agent[];
+  grants: Map<string, Grant[]> | undefined;
+  pending: boolean;
+}) {
   return (
     <div className="runner-list">
       {agents.map((a) => {
         const outstanding = a.used - a.cells.length;
         return (
-          <article key={a.name}>
+          <article key={a.name} aria-label={a.name}>
             <div className="runner-title">
               <Bot size={19} />
               <b>{a.name}</b>
@@ -290,12 +405,16 @@ function Agents({ agents, expanded }: { agents: Agent[]; expanded: boolean }) {
                 Check with the runner before launching again.
               </p>
             )}
-            {expanded &&
-              (a.cells.length ? (
-                <Machines cells={a.cells} />
-              ) : (
-                <p>No assigned Cells</p>
-              ))}
+            {a.cells.length ? (
+              <Machines cells={a.cells} />
+            ) : (
+              <p>No assigned Cells</p>
+            )}
+            <ProjectConnections
+              agent={a.name}
+              grants={grants?.get(a.name)}
+              pending={pending}
+            />
           </article>
         );
       })}
@@ -551,12 +670,17 @@ export function Workspace({
   page: Exclude<Page, "tasks">;
 }) {
   const [search, setSearch] = useState("");
-  const [clock, setClock] = useState(Date.now);
-  useEffect(() => {
-    const t = setInterval(() => setClock(Date.now()), 1000);
-    return () => clearInterval(t);
-  }, []);
   useEffect(() => setSearch(""), [page]);
+  // Neither endpoint can turn back the clock and revive expired grants by
+  // returning a repeated or older observation.
+  const serverOffset = useRef(-Infinity);
+  function observe(seconds: number, atMs: number) {
+    serverOffset.current = Math.max(
+      serverOffset.current,
+      seconds * 1000 - atMs,
+    );
+    return serverOffset.current;
+  }
   const query = useQuery({
     queryKey: ["workspace"],
     networkMode: "always",
@@ -564,10 +688,58 @@ export function Workspace({
     queryFn: async ({ signal }) => {
       const response = await portalRequest({ csrf, workspace: true }, signal);
       if (!response.ok) throw new Unavailable(response.status);
-      return workspace.parse(await response.json());
+      const snapshot = workspace.parse(await response.json());
+      signal.throwIfAborted();
+      const receivedAt = performance.now();
+      return {
+        ...snapshot,
+        receivedAt,
+        offset: observe(snapshot.observed_at, receivedAt),
+      };
     },
   });
-  const ageMs = Math.max(0, clock - query.dataUpdatedAt);
+  const showStreams = page === "agents";
+  const connections = useQuery({
+    // Switching keys detaches the observer and cancels an in-flight read.
+    queryKey: ["workspace-streams", showStreams],
+    // Inventory and stream sampling share the worker's idle slot. Query
+    // streams after a workspace refresh, including the initial load.
+    enabled: showStreams && query.isSuccess && !query.isFetching,
+    networkMode: "always",
+    retry: false,
+    refetchInterval: 10000,
+    queryFn: async ({ signal }) => {
+      const started = performance.now();
+      const response = await portalRequest({ csrf, streams: true }, signal);
+      if (!response.ok) throw new Unavailable(response.status);
+      const snapshot = streams.parse(await response.json());
+      signal.throwIfAborted();
+      // Count time in transit against the sample's freshness window.
+      return { ...snapshot, offset: observe(snapshot.observed_at, started) };
+    },
+  });
+  const sample =
+    showStreams && connections.isSuccess ? connections.data : undefined;
+  const offset = Math.max(query.data?.offset ?? 0, sample?.offset ?? 0);
+  const [, setClock] = useState(0);
+  useEffect(() => {
+    // Wake just after each server second, when a grant or sample can expire.
+    let timer: number;
+    const tick = () => {
+      const now = performance.now();
+      setClock(now);
+      window.clearTimeout(timer);
+      timer = window.setTimeout(tick, 1001 - ((now + offset) % 1000));
+    };
+    tick();
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", tick);
+    };
+  }, [offset]);
+  const clock = performance.now();
+  const ageMs = query.data ? Math.max(0, clock - query.data.receivedAt) : 0;
   const view =
     query.isError || ageMs > freshSeconds * 1000 ? undefined : query.data;
   const home = page === "overview";
@@ -580,6 +752,7 @@ export function Workspace({
     [c.name, c.agent, c.id].some((s) => s.includes(term)),
   );
   const matched = agents.filter((a) => a.name.includes(term));
+  const grants = currentGrants(sample, agents, (clock + offset) / 1000);
   return (
     <div className="cloud">
       <div className="cloud-top">
@@ -601,8 +774,12 @@ export function Workspace({
           )}
           <button
             aria-label="Refresh workspace"
-            disabled={query.isFetching}
-            onClick={() => query.refetch()}
+            disabled={
+              query.isFetching || (showStreams && connections.isFetching)
+            }
+            onClick={() => {
+              void query.refetch();
+            }}
           >
             <RefreshCw size={15} />
             Refresh
@@ -666,7 +843,11 @@ export function Workspace({
                 <h2>Agent quotas</h2>
               </div>
               {matched.length ? (
-                <Agents agents={matched} expanded />
+                <Agents
+                  agents={matched}
+                  grants={grants}
+                  pending={connections.isPending}
+                />
               ) : (
                 <p>No matching agents.</p>
               )}

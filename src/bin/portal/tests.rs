@@ -148,6 +148,9 @@ impl Tasks for Controller {
             }
             "/v1/tasks" => Ok(json!({"task_owner":self.0,"tasks":[self.0]})),
             "/v1/workspace/observed" => Ok(workspace(self.0, now())),
+            "/v1/workspace/streams" => Ok(
+                json!({"task_owner":self.0,"observed_at":now(),"agents":[{"name":format!("{}-agent",self.0),"projects":[]}]}),
+            ),
             _ if path == format!("/v1/tasks/{TASK}") => {
                 Ok(json!({"task_owner":"alice","task_id":TASK}))
             }
@@ -841,7 +844,7 @@ impl Tasks for DeskTasks {
             "/v1/me" => {
                 Ok(json!({"principal":self.0,"kind":"user","role":"member","task_owner":self.0}))
             }
-            "/v1/workspace/observed" => {
+            "/v1/workspace/observed" | "/v1/workspace/streams" => {
                 if *self.1.legacy.lock().unwrap() {
                     return Err(StatusCode::FORBIDDEN);
                 }
@@ -1038,6 +1041,73 @@ async fn fleet_grant_reads_workspace_only_through_the_member_credential() {
     .await;
     assert_eq!(got["agents"][0]["name"], "alice-agent");
     assert!(got.get("task_owner").is_none());
+    let streams = body(
+        app.call(
+            "/api/workspace/streams",
+            &admin,
+            &[("x-cells-csrf", &token)],
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        streams["agents"],
+        json!([{"name":"alice-agent","projects":[]}])
+    );
+    assert!(streams.get("task_owner").is_none());
     // The fleet manager certificate is never used for the member workspace.
     assert!(registry.take_reads().is_empty());
+}
+
+#[tokio::test]
+async fn streams_bind_the_private_read_to_the_member_and_live_session() {
+    const PATH: &str = "/api/workspace/streams";
+    let (app, desk) = Desk::app().await;
+    assert_eq!(app.call(PATH, "", &[]).await.status(), 401);
+    let (cookie, token, _) = sign_in(&app, "alice").await;
+    let csrf = ("x-cells-csrf", token.as_str());
+    desk.take_reads();
+    assert_eq!(app.call(PATH, &cookie, &[]).await.status(), 403);
+    assert_eq!(
+        app.call(&format!("{PATH}?owner=bob"), &cookie, &[csrf])
+            .await
+            .status(),
+        403
+    );
+    assert!(desk.take_reads().is_empty());
+    let at = now();
+    let reply = json!({"task_owner":"alice","observed_at":at,"agents":[{"name":"alice-agent","projects":[
+        {"name":"api","revision":2,"state":"confirmed","open":0,"expires_at":at+30},
+        {"name":"web","revision":1,"state":"unconfirmed","open":null,"expires_at":at+30}
+    ]}]});
+    let set = |data: Value| *desk.reply.lock().unwrap() = Some(data);
+    set(reply.clone());
+    assert_eq!(
+        body(app.call(PATH, &cookie, &[csrf]).await).await,
+        stripped(reply.clone())
+    );
+    assert_eq!(desk.take_reads(), ["alice:/v1/workspace/streams"]);
+    let mut other = reply.clone();
+    other["task_owner"] = json!("bob");
+    set(other);
+    let denied = app.call(PATH, &cookie, &[csrf]).await;
+    assert_eq!(denied.status(), 403);
+    assert!(to_bytes(denied.into_body(), 4096).await.unwrap().is_empty());
+    let mut leaked = reply.clone();
+    leaked["agents"][0]["projects"][0]["host"] = json!("hidden-worker");
+    set(leaked);
+    assert_eq!(app.call(PATH, &cookie, &[csrf]).await.status(), 502);
+    set(reply);
+    let state = app.state.clone();
+    let mut headers = HeaderMap::new();
+    headers.insert("cookie", cookie.parse().unwrap());
+    headers.insert("x-cells-csrf", token.parse().unwrap());
+    *desk.during.lock().unwrap() = Some(Box::new(move || {
+        state.sessions.lock().unwrap().logout(&headers).unwrap()
+    }));
+    let stale = app.call(PATH, &cookie, &[csrf]).await;
+    assert_eq!(stale.status(), 401);
+    assert!(to_bytes(stale.into_body(), 4096).await.unwrap().is_empty());
+    assert_eq!(app.call(PATH, &cookie, &[csrf]).await.status(), 401);
+    assert_eq!(desk.take_reads(), ["alice:/v1/workspace/streams"; 3]);
 }

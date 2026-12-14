@@ -111,6 +111,7 @@ export function portalRequest(
   request:
     | "session"
     | { csrf: string; workspace: true }
+    | { csrf: string; streams: true }
     | { csrf: string; task?: string; before?: string }
     | { logout: string },
   signal?: AbortSignal,
@@ -133,6 +134,7 @@ export function portalRequest(
   // A new login in another tab must not switch the account under this page.
   options.headers = { "X-Cells-CSRF": request.csrf };
   if ("workspace" in request) return fetch("/api/workspace", options);
+  if ("streams" in request) return fetch("/api/workspace/streams", options);
   if (request.before !== undefined) {
     if (!/^[a-f0-9]{32}$/.test(request.before))
       throw new Error("Invalid history cursor");
