@@ -183,6 +183,14 @@ link and SQL are real. VM lifecycle and disk receipts are simulated.
 The fixture can run alongside the task and portal tests below using the
 sandbox build, which includes the workspace feature.
 
+Set `CELLS_TEST_COMPUTE=1` with the sandbox build to exercise two
+dedicated runners and three simultaneous Cells. This option runs on its
+own or alongside `CELLS_TEST_SANDBOX=1`. The controller, PostgreSQL and
+MCP clients are real. An in-memory worker simulates the guests. The test
+opens fresh journals, looks up a launch by its original request ID,
+checks cross-runner denial and verifies that retries cannot repeat commands
+or create extra Cells. It checks the ledger again after deletion.
+
 ### Include a pinned project
 
 After the builds above, use a workspace-enabled MCP binary for this run.

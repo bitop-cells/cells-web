@@ -73,6 +73,11 @@ def agent(sock):
             elif op in ("drain", "resume"):
                 draining = op == "drain"
                 value = {"draining": draining}
+            elif getattr(project_worker, "handle", None):
+                value, err = project_worker.handle(op, args, cells)
+                if err is not None:
+                    conn.sendall(json.dumps({"error": err}).encode())
+                    continue
             elif project_worker and op == "run":
                 value = project_worker.start(args)
                 cells[value["id"]] = value
@@ -414,6 +419,9 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         assert with_mcp, "CELLS_TEST_SANDBOX needs MCP enabled"
         sandbox_runner = provision("interactive")
         accounts["interactive"] = dict(kind="service", role="runner", quota=1)
+    with_compute = os.environ.get("CELLS_TEST_COMPUTE") == "1"
+    if with_compute:
+        assert with_mcp, "CELLS_TEST_COMPUTE needs MCP enabled"
     durable = os.environ.get("CELLS_TEST_TASKS") == "1"
     planner = os.environ.get("CELLS_TEST_PLANNER")
     if planner and not durable:
@@ -431,6 +439,12 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
                 provision(name)
                 accounts[name] = dict(kind="user", role="manager", quota=1)
                 (tmp / (name + "-journal")).mkdir(mode=0o700)
+    if with_compute:
+        from compute_fixture import prepare_compute
+
+        compute_task_worker = prepare_compute(
+            tmp, env, accounts, provision, durable=durable
+        )
     (ctrl / "accounts.json").write_text(json.dumps(accounts))
     (tmp / "sites").write_text(
         json.dumps(
@@ -517,7 +531,17 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             .strip()
         )
 
-    def open_mcp(project=None, submitter=None, address=api, *, sandbox=None):
+    def open_mcp(
+        project=None,
+        submitter=None,
+        address=api,
+        *,
+        sandbox=None,
+        compute=None,
+        principal=None,
+        extra_env=None,
+        expect_error=False,
+    ):
         binary = root / "cells-mcp/target/debug/cells-mcp"
         settings = dict(
             env,
@@ -531,6 +555,27 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
                 CELLS_RUNNER_PRINCIPAL=submitter,
                 CELLS_RUNNER_DIR=str(tmp / submitter),
             )
+        elif compute is not None:
+            who = principal or "compute-one"
+            settings["CELLS_COMPUTE_DIR"] = str(compute)
+            settings.update(
+                CELLS_RUNNER_PRINCIPAL=who,
+                CELLS_RUNNER_DIR=str(tmp / who),
+            )
+            if extra_env:
+                settings.update(extra_env)
+            if expect_error:
+                bad = sp.run(
+                    [binary],
+                    env=settings,
+                    cwd=d,
+                    input=b"",
+                    check=False,
+                    capture_output=True,
+                    timeout=10,
+                )
+                assert bad.returncode != 0, (who, compute, bad.stdout, bad.stderr)
+                return bad.stderr.decode(errors="replace")
         elif sandbox:
             settings["CELLS_SANDBOX_DIR"] = str(sandbox)
             if durable:
@@ -750,3 +795,9 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
 
         project_worker = SandboxWorker(docker, image, cleanup)
         verify_sandbox(tmp, open_mcp, sql, project_worker)
+
+    if with_compute:
+        from compute_fixture import ComputeWorker, verify_compute
+
+        project_worker = ComputeWorker()
+        verify_compute(tmp, open_mcp, sql, project_worker, compute_task_worker)
