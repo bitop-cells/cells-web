@@ -304,9 +304,10 @@ class ComputeWorker:
             return None, "invalid project request"
         if op == "project-close":
             conn = self.connections.get(key)
-            if len(args) != 2 or conn is None or not conn["active"]:
+            if len(args) != 2:
                 return None, "project connection not active"
-            conn["active"] = False
+            if conn is not None:
+                conn["active"] = False
             return {"key": key, "active": False}, None
         if len(args) != 3 or not isinstance(args[2], str):
             return None, "invalid project request"
@@ -317,7 +318,7 @@ class ComputeWorker:
         except ValueError:
             return None, "invalid project policy"
         now = int(time.time())
-        if not _policy_valid(policy) or policy["issued_at"] > now + 5 or policy["expires_at"] <= now:
+        if not _policy_valid(policy) or policy["issued_at"] > now or policy["expires_at"] <= now:
             return None, "invalid project policy"
         busy = {e["cell_id"] for c in self.connections.values() if c["active"]
                 for e in c["policy"]["endpoints"]}
@@ -330,6 +331,7 @@ class ComputeWorker:
                 or e["host"] != WORKER_HOST
                 or record["network"] != "project"
                 or record["state"] != "running"
+                or record["expires_at"] != e["expires_at"]
                 or record["generation"] != e["generation"]
             ):
                 return None, "stale project endpoint"
@@ -2015,7 +2017,7 @@ def _connection(result, name, revision, rules=None, seconds=None):
     return result
 
 
-def verify_compute_project_network(tmp, open_mcp, sql, worker, accounts, api=None, curl=None):
+def verify_compute_project_network(tmp, open_mcp, sql, worker, accounts, restart_controller, api=None, curl=None):
     """RC26: controller-issued, time-bound directed TCP between one project's Cells.
 
     The worker is simulated: it validates the open key and the cells-core
@@ -2241,6 +2243,27 @@ def verify_compute_project_network(tmp, open_mcp, sql, worker, accounts, api=Non
         _connection(closed, "app", 1)
         assert project_calls()[-1] == ("project-close", direct_key) and len(project_calls()) == 4
         assert not worker.connections[direct_key]["active"]
+
+    # Withdrawing new launch authority must leave a route to close the
+    # current grant after a controller restart, even in a fresh client.
+    _connection(grp.call("connect_project", **_connect_args("app", 1, rules)), "app", 1, rules, 60)
+    last_key = project_calls()[-1][1]
+    restart_controller(lambda roster: roster[PROJECT_RUNNER].pop("compute_network"))
+    until = time.monotonic() + 30
+    while True:
+        try:
+            grp.call("sandbox_status", cell_id=cells["web"]["id"])
+            break
+        except AssertionError:
+            assert time.monotonic() < until, "project worker did not reconnect"
+            time.sleep(0.5)
+    grp.call("connect_project", deny=True, **_connect_args("app", 1, rules))
+    if curl:
+        assert _hybrid(curl, tmp, api, PROJECT_RUNNER, "POST", path, direct)[0] == 403
+    assert worker.connections[last_key]["active"]
+    _connection(grp.call("disconnect_project", **_disconnect_args("app", 1)), "app", 1)
+    assert project_calls()[-1] == ("project-close", last_key)
+    assert not worker.connections[last_key]["active"]
 
     # 11. Retire the group, then delete its Cells; nothing stays open or assigned.
     assert _projects(grp.call("set_project", **_project_args("app", 1, delete=True))) == {}

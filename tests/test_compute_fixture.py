@@ -482,11 +482,10 @@ class ComputeFixtureTests(unittest.TestCase):
         self.assertEqual(open_(key, policy())[1], "project connection key already used")
         self.assertEqual(open_(secrets.token_hex(16), policy())[1], "project connection already active")
         close = ["project-close", key]
-        self.assertEqual(worker.handle("project-close", ["project-close", secrets.token_hex(16)], cells)[1],
-                         "project connection not active")
+        self.assertEqual(worker.handle("project-close", ["project-close", secrets.token_hex(16)], cells)[0]["active"], False)
         self.assertEqual(worker.handle("project-close", close + ["x"], cells)[1], "project connection not active")
         self.assertEqual(worker.handle("project-close", close, cells), ({"key": key, "active": False}, None))
-        self.assertEqual(worker.handle("project-close", close, cells)[1], "project connection not active")
+        self.assertEqual(worker.handle("project-close", close, cells)[0]["active"], False)
         # The open key is never reused; a new key may open once the old one is closed.
         self.assertEqual(open_(key, policy())[1], "project connection key already used")
         again = secrets.token_hex(16)

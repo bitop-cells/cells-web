@@ -829,11 +829,6 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         verify_compute_projects(tmp, open_mcp, sql, project_worker, accounts, api,
                                 os.environ.get("CELLS_TEST_HYBRID_CURL"))
         project_worker = ComputeWorker()
-        verify_compute_project_network(tmp, open_mcp, sql, project_worker, accounts, api,
-                                       os.environ.get("CELLS_TEST_HYBRID_CURL"))
-        project_worker = GuestComputeWorker(docker, image, cleanup)
-        verify_compute_processes(tmp, open_mcp, sql, project_worker)
-
         def restart_controller(change):
             global controller
             stop(controller)
@@ -841,6 +836,11 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             change(roster)
             (ctrl / "accounts.json").write_text(json.dumps(roster))
             controller = launch_controller()
+
+        verify_compute_project_network(tmp, open_mcp, sql, project_worker, accounts, restart_controller, api,
+                                       os.environ.get("CELLS_TEST_HYBRID_CURL"))
+        project_worker = GuestComputeWorker(docker, image, cleanup)
+        verify_compute_processes(tmp, open_mcp, sql, project_worker)
 
         project_worker = ComputeWorker()
         verify_network_withdrawal(tmp, api, sql, open_mcp, project_worker, restart_controller,
