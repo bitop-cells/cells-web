@@ -33,9 +33,15 @@ EXPECTED_TOOLS = {
     "check_port",
     "list_projects",
     "set_project",
+    "connect_project",
+    "disconnect_project",
 }
 PROJECT_LABEL_RE = re.compile(r"^[a-z](?:[a-z0-9-]{0,29}[a-z0-9])?$")
 PROJECT_VERBS = ("project-set", "project-delete")
+KEY_RE = re.compile(r"^[0-9a-f]{32}$")
+WORKER_HOST = "worker"  # The single simulated site in stack.py.
+MAX_RULES = 32  # cells-core src/project/network.rs
+MAX_SECONDS = 300
 CHUNK = 49152
 CORE_CELL_FIELDS = (
     "id",
@@ -71,26 +77,139 @@ def _parse_mib(raw, suffix, scale):
     return value * scale
 
 
+def _valid_id(s):
+    return (
+        isinstance(s, str) and 0 < len(s) <= 63 and s[0] != "-" and s[-1] != "-"
+        and all("a" <= ch <= "z" or "0" <= ch <= "9" or ch == "-" for ch in s)
+    )
+
+
+def _compute_label(s):
+    """cells-core compute::label: owners, runners and hosts."""
+    return _valid_id(s) and len(s) <= 32 and "a" <= s[0] <= "z"
+
+
+def _project_label(s):
+    """cells-core project::label: project and member names."""
+    return _valid_id(s) and len(s) <= 31 and "a" <= s[0] <= "z"
+
+
+def _uint(v, top=2**64 - 1):
+    return type(v) is int and 0 <= v <= top
+
+
+def _alias(cell_id):
+    """The virtual source-guest address bits cells-core derives from a Cell ID."""
+    if not isinstance(cell_id, str) or not CELL_ID_RE.match(cell_id):
+        return None
+    return int(cell_id[28:34], 16) & 0x003FFFFF
+
+
+def _project_valid(project):
+    if not isinstance(project, dict) or set(project) != {"name", "revision", "members"}:
+        return False
+    members = project["members"]
+    if (
+        not _project_label(project["name"])
+        or not _uint(project["revision"], 2**53 - 1)
+        or project["revision"] < 1
+        or not isinstance(members, list)
+        or len(members) > 8
+    ):
+        return False
+    names, ids = set(), set()
+    for m in members:
+        if (
+            not isinstance(m, dict) or set(m) != {"name", "cell_id"}
+            or not _project_label(m["name"]) or not isinstance(m["cell_id"], str)
+            or not CELL_ID_RE.match(m["cell_id"])
+            or m["name"] in names or m["cell_id"] in ids
+        ):
+            return False
+        names.add(m["name"])
+        ids.add(m["cell_id"])
+    return True
+
+
+def _rules_valid(project, rules):
+    """cells-core valid_rules: directed, member-named, unprivileged, unique."""
+    if not _project_valid(project) or not isinstance(rules, list) or not 1 <= len(rules) <= MAX_RULES:
+        return False
+    names = {m["name"] for m in project["members"]}
+    seen = set()
+    for r in rules:
+        if not isinstance(r, dict) or set(r) != {"from", "to", "port"} or not _uint(r["port"], 65535):
+            return False
+        rule = (r["from"], r["to"], r["port"])
+        if (
+            r["from"] == r["to"] or r["from"] not in names or r["to"] not in names
+            or r["port"] < 1024 or r["port"] == 3128 or rule in seen
+        ):
+            return False
+        seen.add(rule)
+    return True
+
+
+def _policy_valid(policy):
+    """Mirror cells-core project::network::Policy::valid, including deny_unknown_fields."""
+    fields = {"owner", "runner", "project", "issued_at", "expires_at", "endpoints", "rules"}
+    if not isinstance(policy, dict) or set(policy) != fields:
+        return False
+    owner, runner, issued, expires = (policy[k] for k in ("owner", "runner", "issued_at", "expires_at"))
+    endpoints, project = policy["endpoints"], policy["project"]
+    if (
+        not _compute_label(owner) or not _compute_label(runner)
+        or owner == runner or "operator" in (owner, runner)
+        or not _uint(issued) or not _uint(expires) or issued == 0
+        or expires <= issued or expires - issued > MAX_SECONDS
+        or not _project_valid(project) or not isinstance(endpoints, list)
+        or len(endpoints) != len(project["members"])
+        or not _rules_valid(project, policy["rules"])
+    ):
+        return False
+    members = {m["cell_id"] for m in project["members"]}
+    aliases = set()
+    for e in endpoints:
+        if not isinstance(e, dict) or set(e) != {"cell_id", "host", "generation", "expires_at"}:
+            return False
+        alias = _alias(e["cell_id"])
+        if (
+            not _compute_label(e["host"]) or not _uint(e["generation"]) or e["generation"] == 0
+            or not _uint(e["expires_at"]) or e["expires_at"] < expires
+            or e["cell_id"] not in members or alias is None or alias in aliases
+        ):
+            return False
+        aliases.add(alias)
+    return True
+
+
 class ComputeWorker:
     """In-memory multi-guest worker substitute for simultaneous Cells.
 
-    Networking is simulated: an "internet" guest only records the wire value
-    and answers the `network-probe` command. Nothing is ever connected.
+    Networking is simulated: an "internet" or "project" guest only records the
+    wire value and answers the `network-probe` command. Nothing is ever
+    connected. RC26 `project-open` validates the key and the cells-core Policy
+    against live project guests and records it; `project-close` withdraws it.
     """
 
-    NETWORKS = ("none", "internet")
+    NETWORKS = ("none", "internet", "project")
 
     def __init__(self):
         self.launches = []
         self.guests = {}
         self.ops = []
+        self.connections = {}  # open key -> {"policy": dict, "active": bool}
+        self.project_calls = []  # (op, key) for every project-open/close received
 
     def handle(self, op, args, cells):
         self.ops.append(op)
         if op == "run":
             return self._run(args, cells)
+        if op in ("project-open", "project-close"):
+            self.project_calls.append((op, args[1] if len(args) > 1 else None))
+            return self._project(op, args, cells)
         if op == "status":
-            cid = args[1]
+            cid = args[1].split("@", 1)[0]
             if cid not in cells:
                 return None, "cell not found"
             return dict(cells[cid]), None
@@ -149,7 +268,7 @@ class ComputeWorker:
             cell_class not in ("nano", "micro")
             or image not in ("ubuntu:24.04", "busybox")
             or network not in self.NETWORKS
-            or (network == "internet" and image != "ubuntu:24.04")
+            or (network in ("internet", "project") and image != "ubuntu:24.04")
             or not (15 <= ttl <= 3600)
         ):
             return None, "launch policy rejected"
@@ -178,6 +297,46 @@ class ComputeWorker:
         self.guests[cid] = dict(record=record, files={}, commands=[])
         cells[cid] = dict(record)
         return dict(record), None
+
+    def _project(self, op, args, cells):
+        key = args[1] if len(args) > 1 else None
+        if not isinstance(key, str) or not KEY_RE.match(key):
+            return None, "invalid project request"
+        if op == "project-close":
+            conn = self.connections.get(key)
+            if len(args) != 2 or conn is None or not conn["active"]:
+                return None, "project connection not active"
+            conn["active"] = False
+            return {"key": key, "active": False}, None
+        if len(args) != 3 or not isinstance(args[2], str):
+            return None, "invalid project request"
+        if key in self.connections:
+            return None, "project connection key already used"
+        try:
+            policy = json.loads(args[2])
+        except ValueError:
+            return None, "invalid project policy"
+        now = int(time.time())
+        if not _policy_valid(policy) or policy["issued_at"] > now + 5 or policy["expires_at"] <= now:
+            return None, "invalid project policy"
+        busy = {e["cell_id"] for c in self.connections.values() if c["active"]
+                for e in c["policy"]["endpoints"]}
+        for e in policy["endpoints"]:
+            guest = self.guests.get(e["cell_id"])
+            record = guest and guest["record"]
+            if (
+                not record
+                or e["cell_id"] not in cells
+                or e["host"] != WORKER_HOST
+                or record["network"] != "project"
+                or record["state"] != "running"
+                or record["generation"] != e["generation"]
+            ):
+                return None, "stale project endpoint"
+            if e["cell_id"] in busy:
+                return None, "project connection already active"
+        self.connections[key] = dict(policy=policy, active=True)
+        return {"key": key, "active": True}, None
 
     def _exec(self, cid, guest, command):
         if guest["record"]["state"] != "running":
@@ -383,6 +542,7 @@ class GuestComputeWorker(ComputeWorker):
 NET_RUNNER = "compute-net"
 NET_OWNER = "compute-net-owner"
 PEER_RUNNER = "compute-peer"
+PROJECT_RUNNER = "compute-group"
 
 
 def prepare_compute(tmp, env, accounts, provision, *, durable):
@@ -392,6 +552,7 @@ def prepare_compute(tmp, env, accounts, provision, *, durable):
     member so existing member workspaces and portal expectations stay unchanged.
     RC25: a second offline runner linked to that same passive member gives the
     project tests a separate (runner, owner) namespace under one owner.
+    RC26: a third runner of that member opts into project networking only.
     """
     for name in ("compute-one", "compute-two"):
         provision(name)
@@ -408,6 +569,14 @@ def prepare_compute(tmp, env, accounts, provision, *, durable):
     )
     provision(PEER_RUNNER)
     accounts[PEER_RUNNER] = dict(kind="service", role="runner", quota=2, compute_owner=NET_OWNER)
+    provision(PROJECT_RUNNER)
+    accounts[PROJECT_RUNNER] = dict(
+        kind="service",
+        role="runner",
+        quota=3,
+        compute_owner=NET_OWNER,
+        compute_network="project",
+    )
     if durable:
         return "builder"
     provision("compute-owner")
@@ -1317,6 +1486,8 @@ def verify_network_api(tmp, api, sql, curl):
 
     before = sql("SELECT count(*) FROM operations")
     assert request("compute-net")["compute_network"] == "internet"
+    assert request(PROJECT_RUNNER)["compute_network"] == "project"
+    request(PROJECT_RUNNER, {})  # Never internet on the project runner.
     for role in ("compute-one", "compute-net-owner", "alice"):
         assert "compute_network" not in request(role)
         request(role, {})
@@ -1527,10 +1698,10 @@ def verify_compute_projects(tmp, open_mcp, sql, worker, accounts, api=None, curl
                     **_project_args(name, revision, members, delete=delete, key=key))
         assert _projects(client.call("list_projects")) == before
 
-    # 1. Every compute client lists 20 tools; list_projects is read-only and strict.
+    # 1. Every compute client lists 22 tools; list_projects is read-only and strict.
     net = _Client(*open_mcp(compute=_mkdir_private(tmp / "compute-projects-a"), principal=NET_RUNNER))
     tools = {t["name"]: t for t in net.tools()}
-    assert set(tools) == EXPECTED_TOOLS and len(tools) == 20, sorted(tools)
+    assert set(tools) == EXPECTED_TOOLS and len(tools) == 22, sorted(tools)
     assert tools["list_projects"].get("annotations", {}).get("readOnlyHint") is True, tools["list_projects"]
     assert tools["set_project"].get("annotations", {}).get("readOnlyHint") is not True, tools["set_project"]
     assert _projects(net.call("list_projects")) == {}
@@ -1803,9 +1974,296 @@ def verify_compute_projects(tmp, open_mcp, sql, worker, accounts, api=None, curl
     assert len(worker.launches) == 4 and not worker.guests
     assert not any(f["--network"] == "internet" and f["id"] != a for f in worker.launches)
     print(
-        "PASS: RC25 compute projects: 20 tools, create/update/replay/stale/reconnect/delete, "
+        "PASS: RC25 compute projects: 22 tools, create/update/replay/stale/reconnect/delete, "
         "one project per Cell, released members dropped, name reuse and 8 active groups, "
         "peer namespace and unlinked denial"
         + (", direct hybrid 400/403 and shared inventory" if curl else "")
         + "; no guest, worker or connectivity effect."
+    )
+
+
+def _rule(source, target, port):
+    return {"from": source, "to": target, "port": port}
+
+
+def _rule_keys(rules):
+    return sorted((r["from"], r["to"], r["port"]) for r in rules)
+
+
+def _connect_args(name, revision, rules, seconds=60, *, key=None):
+    return dict(request_id=key or secrets.token_hex(16), name=name, revision=revision,
+                seconds=seconds, rules=[dict(r) for r in rules])
+
+
+def _disconnect_args(name, revision, *, key=None):
+    return dict(request_id=key or secrets.token_hex(16), name=name, revision=revision)
+
+
+def _connection(result, name, revision, rules=None, seconds=None):
+    """Validate an exact {name,revision,expires_at,rules} reply. rules=None means disconnect."""
+    assert isinstance(result, dict) and set(result) == {"name", "revision", "expires_at", "rules"}, result
+    assert result["name"] == name and type(result["revision"]) is int and result["revision"] == revision, result
+    assert type(result["expires_at"]) is int and isinstance(result["rules"], list), result
+    if rules is None:
+        assert result["expires_at"] == 0 and result["rules"] == [], result
+        return result
+    now = int(time.time())
+    assert now < result["expires_at"] <= now + seconds + 5, (result, seconds)  # Absolute, not a duration.
+    for r in result["rules"]:
+        assert isinstance(r, dict) and set(r) == {"from", "to", "port"}, result
+    assert _rule_keys(result["rules"]) == _rule_keys(rules), result
+    return result
+
+
+def verify_compute_project_network(tmp, open_mcp, sql, worker, accounts, api=None, curl=None):
+    """RC26: controller-issued, time-bound directed TCP between one project's Cells.
+
+    The worker is simulated: it validates the open key and the cells-core
+    Policy against its live project guests and records open/close. No guest
+    TCP or DNS is exercised here.
+    """
+    assert not worker.launches and not worker.guests and not worker.connections
+    assert accounts[PROJECT_RUNNER] == dict(kind="service", role="runner", quota=3,
+                                            compute_owner=NET_OWNER, compute_network="project")
+    owner_ops = f"select count(*) from operations where actor='{NET_OWNER}'"
+    owner_ops_before = sql(owner_ops)
+
+    def project_calls():
+        return list(worker.project_calls)
+
+    # 1. The project runner lists 22 tools; connection changes are not read-only.
+    grp = _Client(*open_mcp(compute=_mkdir_private(tmp / "compute-group-a"), principal=PROJECT_RUNNER))
+    tools = {t["name"]: t for t in grp.tools()}
+    assert set(tools) == EXPECTED_TOOLS and len(tools) == 22, sorted(tools)
+    for name in ("connect_project", "disconnect_project"):
+        assert tools[name].get("annotations", {}).get("readOnlyHint") is not True, tools[name]
+    assert _parse_inventory(grp.call("list_cells")) == {}
+    assert _projects(grp.call("list_projects")) == {}
+
+    # 2. Refusals before any worker launch: no internet, unknown values,
+    #    and project only on private amd64 Ubuntu.
+    for value in ("internet", "private", "packages", "PROJECT", "", "bridge"):
+        grp.call("create_cell", deny=True, request_id=secrets.token_hex(16), ttl=300, network=value)
+    grp.call("create_cell", deny=True, request_id=secrets.token_hex(16), ttl=300,
+             network="project", image="busybox")
+    grp.call("create_cell", deny=True, request_id=secrets.token_hex(16), ttl=300,
+             network="project", arch="arm64")
+    assert not worker.launches, worker.launches
+
+    # 3. The default stays none; only explicit project launches as project.
+    plain = grp.call("create_cell", request_id=secrets.token_hex(16), ttl=300)
+    _cell_core(plain)
+    assert _launched(worker, plain)["--network"] == "none"
+    assert grp.run(plain["id"], 1, "group-probe-plain", "network-probe") == "none"
+    cells = {}
+    for member in ("web", "api"):
+        cell = grp.call("create_cell", request_id=secrets.token_hex(16), ttl=300, network="project")
+        _cell_core(cell, network="project")
+        flags = _launched(worker, cell)
+        assert (flags["--network"], flags["--image"]) == ("project", "ubuntu:24.04"), flags
+        assert grp.run(cell["id"], 1, f"group-probe-{member}", "network-probe") == "project"
+        _assert_cells_match(grp.call("sandbox_status", cell_id=cell["id"]), cell)
+        cells[member] = cell
+    grp.call("create_cell", deny=True, request_id=secrets.token_hex(16), ttl=300, network="project")
+    assert len(worker.launches) == 3  # Quota three.
+
+    # 4. No project network on the internet, peer or ordinary runners.
+    net = _Client(*open_mcp(compute=_mkdir_private(tmp / "compute-net-group"), principal=NET_RUNNER))
+    peer = _Client(*open_mcp(compute=_mkdir_private(tmp / "compute-peer-group"), principal=PEER_RUNNER))
+    one = _Client(*open_mcp(compute=_mkdir_private(tmp / "compute-one-group"), principal="compute-one"))
+    for client in (net, peer, one):
+        client.call("create_cell", deny=True, request_id=secrets.token_hex(16), ttl=300, network="project")
+    assert len(worker.launches) == 3
+
+    # 5. A member that is not on the project network is never connected.
+    w = cells["web"]["id"]
+    mixed = {"web": w, "plain": plain["id"]}
+    assert _projects(grp.call("set_project", **_project_args("mixed", 0, mixed))) == {"mixed": (1, mixed)}
+    for rule in (_rule("web", "plain", 8000), _rule("plain", "web", 8000)):
+        grp.call("connect_project", deny=True, **_connect_args("mixed", 1, [rule]))
+    assert not project_calls()
+    assert _projects(grp.call("set_project", **_project_args("mixed", 1, delete=True))) == {}
+    assert grp.call("delete_cell", cell_id=plain["id"], generation=1)["cell_id"] == plain["id"]
+    cells["db"] = grp.call("create_cell", request_id=secrets.token_hex(16), ttl=300, network="project")
+    _cell_core(cells["db"], network="project")
+    assert _launched(worker, cells["db"])["--network"] == "project"
+    app = {m: c["id"] for m, c in cells.items()}
+    assert _projects(grp.call("set_project", **_project_args("app", 0, app))) == {"app": (1, app)}
+
+    # 6. Malformed, unknown, stale and cross-identity changes never reach the worker.
+    rules = [_rule("web", "api", 8000), _rule("api", "db", 5432)]
+    good = _connect_args("app", 1, rules)
+    for bad in (
+        {k: v for k, v in good.items() if k != "request_id"},
+        {k: v for k, v in good.items() if k != "seconds"},
+        {k: v for k, v in good.items() if k != "rules"},
+        {k: v for k, v in good.items() if k != "revision"},
+        dict(good, request_id="not-hex"),
+        dict(good, request_id="A" * 32),
+        dict(good, extra=True),
+        dict(good, name="App"),
+        dict(good, name=""),
+        dict(good, revision=-1),
+        dict(good, revision="1"),
+        dict(good, seconds=4),
+        dict(good, seconds=301),
+        dict(good, seconds=0),
+        dict(good, seconds="60"),
+        dict(good, rules=[]),
+        dict(good, rules=[_rule("web", "web", 8000)]),
+        dict(good, rules=[_rule("web", "cache", 8000)]),
+        dict(good, rules=[_rule("Web", "api", 8000)]),
+        dict(good, rules=[_rule("web", "api", 1023)]),
+        dict(good, rules=[_rule("web", "api", 3128)]),
+        dict(good, rules=[_rule("web", "api", 0)]),
+        dict(good, rules=[_rule("web", "api", 65536)]),
+        dict(good, rules=[_rule("web", "api", "8000")]),
+        dict(good, rules=[_rule("web", "api", 8000)] * 2),
+        dict(good, rules=[dict(_rule("web", "api", 8000), host="worker")]),
+        dict(good, rules=[{"from": "web", "port": 8000}]),
+        dict(good, rules=[_rule("web", "api", 1024 + i) for i in range(MAX_RULES + 1)]),
+    ):
+        grp.call("connect_project", deny=True, **bad)
+    for bad in (
+        dict(_disconnect_args("app", 1), seconds=0),
+        dict(_disconnect_args("app", 1), rules=[]),
+        {k: v for k, v in _disconnect_args("app", 1).items() if k != "revision"},
+        dict(_disconnect_args("app", 1), request_id="x"),
+    ):
+        grp.call("disconnect_project", deny=True, **bad)
+    for revision in (0, 2):
+        grp.call("connect_project", deny=True, **_connect_args("app", revision, rules))
+    for name in ("mixed", "other"):  # Retired and never-created.
+        grp.call("connect_project", deny=True, **_connect_args(name, 1, rules))
+    grp.call("disconnect_project", deny=True, **_disconnect_args("app", 1))  # Nothing open.
+    # Unlinked or another owner's runner, and the same owner's other runners.
+    for client in (one, net, peer):
+        client.call("connect_project", deny=True, **_connect_args("app", 1, rules))
+        client.call("disconnect_project", deny=True, **_disconnect_args("app", 1))
+    assert not project_calls() and not worker.connections
+
+    # 7. Open: one worker call carrying the full Policy for all three endpoints.
+    key_open = secrets.token_hex(16)
+    opened = _connection(grp.call("connect_project", **dict(good, request_id=key_open)), "app", 1, rules, 60)
+    ((op, wire_key),) = project_calls()
+    assert op == "project-open" and KEY_RE.match(wire_key), wire_key
+    conn = worker.connections[wire_key]
+    policy = conn["policy"]
+    assert conn["active"] and _policy_valid(policy), policy
+    assert (policy["owner"], policy["runner"]) == (NET_OWNER, PROJECT_RUNNER), policy
+    assert (policy["project"]["name"], policy["project"]["revision"]) == ("app", 1), policy
+    assert {m["name"]: m["cell_id"] for m in policy["project"]["members"]} == app, policy
+    assert {e["cell_id"]: (e["host"], e["generation"]) for e in policy["endpoints"]} == {
+        cid: (WORKER_HOST, 1) for cid in app.values()}, policy
+    assert policy["expires_at"] == opened["expires_at"], (policy, opened)
+    assert 0 < policy["expires_at"] - policy["issued_at"] <= 60, policy
+    assert _rule_keys(policy["rules"]) == _rule_keys(rules), policy
+
+    # 8. While active: replay, re-open and any group change are refused.
+    grp.call("connect_project", deny=True, **dict(good, request_id=key_open))
+    grp.call("connect_project", deny=True, **_connect_args("app", 1, rules))
+    grp.call("connect_project", deny=True, **_connect_args("app", 1, [_rule("web", "db", 5432)], 30))
+    grp.call("set_project", deny=True, **_project_args("app", 1, {"web": w, "api": app["api"]}))
+    grp.call("set_project", deny=True, **_project_args("app", 1, delete=True))
+    for revision in (0, 2):
+        grp.call("disconnect_project", deny=True, **_disconnect_args("app", revision))
+    grp.call("disconnect_project", deny=True, **_disconnect_args("other", 1))
+    for client in (one, net, peer):
+        client.call("disconnect_project", deny=True, **_disconnect_args("app", 1))
+    assert _projects(grp.call("list_projects")) == {"app": (1, app)}
+    assert project_calls() == [("project-open", wire_key)] and conn["active"]
+    assert grp.run(w, 1, "group-while-open", "network-probe") == "project"
+    grp.close()
+
+    # 9. A fresh client closes with the original open key; the reply is final.
+    grp = _Client(*open_mcp(compute=_mkdir_private(tmp / "compute-group-b"), principal=PROJECT_RUNNER))
+    assert _projects(grp.call("list_projects")) == {"app": (1, app)}
+    key_close = secrets.token_hex(16)
+    _connection(grp.call("disconnect_project", **_disconnect_args("app", 1, key=key_close)), "app", 1)
+    assert project_calls() == [("project-open", wire_key), ("project-close", wire_key)]
+    assert not conn["active"]
+    grp.call("disconnect_project", deny=True, **_disconnect_args("app", 1, key=key_close))
+    grp.call("connect_project", deny=True, **dict(good, request_id=key_open))
+    assert len(project_calls()) == 2
+
+    # 10. Direct hybrid HTTPS: identity, strict body, Idempotency-Key, open and close.
+    if curl:
+        path = "/v1/compute/connections"
+        status, body = _hybrid(curl, tmp, api, PROJECT_RUNNER, "GET", "/v1/me")
+        assert status == 200 and body.get("compute_network") == "project", body
+        assert body.get("compute_projects") is True, body
+        direct = {"name": "app", "revision": 1, "seconds": 30, "rules": rules}
+        close = {"name": "app", "revision": 1, "seconds": 0, "rules": []}
+        before = sql("select count(*) from operations")
+        for payload, extra in (
+            (direct, {"idempotency": False}),
+            (direct, {"key": "A" * 32}),
+            (direct, {"key": "a" * 31}),
+            (dict(direct, request_id=secrets.token_hex(16)), {}),
+            ({k: v for k, v in direct.items() if k != "seconds"}, {}),
+            ({k: v for k, v in direct.items() if k != "rules"}, {}),
+            (dict(direct, seconds=4), {}),
+            (dict(direct, seconds=301), {}),
+            (dict(direct, rules=[]), {}),
+            (dict(close, rules=rules), {}),
+            (dict(direct, rules=[_rule("api", "api", 8000)]), {}),
+            (dict(direct, name="App"), {}),
+            ({}, {}),
+        ):
+            status, _ = _hybrid(curl, tmp, api, PROJECT_RUNNER, "POST", path, payload, **extra)
+            assert status == 400, (payload, extra, status)
+        unlinked = [r for r in ("compute-one", "compute-two") if not accounts[r].get("compute_owner")]
+        for role in ("alice", NET_OWNER, *unlinked):
+            status, _ = _hybrid(curl, tmp, api, role, "POST", path, direct)
+            assert status == 403, (role, status)
+        for role in (NET_RUNNER, PEER_RUNNER):
+            status, _ = _hybrid(curl, tmp, api, role, "POST", path, direct)
+            assert 400 <= status < 500, (role, status)
+        for revision in (0, 2):
+            status, _ = _hybrid(curl, tmp, api, PROJECT_RUNNER, "POST", path, dict(direct, revision=revision))
+            assert 400 <= status < 500, (revision, status)
+        assert sql("select count(*) from operations") == before
+        assert len(project_calls()) == 2
+
+        key = secrets.token_hex(16)
+        status, posted = _hybrid(curl, tmp, api, PROJECT_RUNNER, "POST", path, direct, key)
+        assert status == 200, (status, posted)
+        _connection(posted, "app", 1, rules, 30)
+        op, direct_key = project_calls()[-1]
+        assert op == "project-open" and direct_key != wire_key, project_calls()
+        assert worker.connections[direct_key]["policy"]["expires_at"] == posted["expires_at"]
+        status, _ = _hybrid(curl, tmp, api, PROJECT_RUNNER, "POST", path, direct, key)
+        assert 400 <= status < 500, status  # Replayed key.
+        status, _ = _hybrid(curl, tmp, api, PROJECT_RUNNER, "POST", path, direct)
+        assert 400 <= status < 500, status  # Already active.
+        status, closed = _hybrid(curl, tmp, api, PROJECT_RUNNER, "POST", path, close)
+        assert status == 200, (status, closed)
+        _connection(closed, "app", 1)
+        assert project_calls()[-1] == ("project-close", direct_key) and len(project_calls()) == 4
+        assert not worker.connections[direct_key]["active"]
+
+    # 11. Retire the group, then delete its Cells; nothing stays open or assigned.
+    assert _projects(grp.call("set_project", **_project_args("app", 1, delete=True))) == {}
+    grp.call("connect_project", deny=True, **_connect_args("app", 1, rules))
+    for cell in cells.values():
+        assert grp.call("delete_cell", cell_id=cell["id"], generation=1)["cell_id"] == cell["id"]
+    assert _parse_inventory(grp.call("list_cells")) == {}
+    for client in (grp, net, peer, one):
+        client.close()
+    assert not worker.guests
+    assert not any(c["active"] for c in worker.connections.values())
+    opens = [k for op, k in worker.project_calls if op == "project-open"]
+    closes = [k for op, k in worker.project_calls if op == "project-close"]
+    assert opens == closes and len(set(opens)) == len(opens), worker.project_calls
+    assert [f["--network"] for f in worker.launches] == ["none", "project", "project", "project"]
+    assert sql(owner_ops) == owner_ops_before
+    assert sql("select count(*) from assignments") == "0"
+    assert sql("select count(*) from ownership where released_at is null") == "0"
+    print(
+        "PASS: RC26 project networking: project runner defaults none, launches explicit project "
+        "on private amd64 Ubuntu only, others refused; malformed/stale/replayed/cross-runner "
+        "changes refused; open sends a valid Policy for all three endpoints, group changes and "
+        "re-open refused while active, close uses the open key"
+        + (", direct hybrid identity/body/key checks and a second open/close" if curl else "")
+        + "; retired and cleaned up."
     )

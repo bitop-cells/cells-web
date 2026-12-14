@@ -68,6 +68,8 @@ def agent(sock):
                     "supports": ["microvm"],
                     "runtime": "fixture",
                 }
+                if "project" in getattr(project_worker, "NETWORKS", ()):
+                    value["project_host"] = "worker"
             elif op == "list":
                 value = list(cells.values())
             elif op in ("drain", "resume"):
@@ -810,6 +812,7 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             GuestComputeWorker,
             verify_compute,
             verify_compute_network,
+            verify_compute_project_network,
             verify_compute_projects,
             verify_network_api,
             verify_network_withdrawal,
@@ -825,6 +828,9 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         project_worker = ComputeWorker()
         verify_compute_projects(tmp, open_mcp, sql, project_worker, accounts, api,
                                 os.environ.get("CELLS_TEST_HYBRID_CURL"))
+        project_worker = ComputeWorker()
+        verify_compute_project_network(tmp, open_mcp, sql, project_worker, accounts, api,
+                                       os.environ.get("CELLS_TEST_HYBRID_CURL"))
         project_worker = GuestComputeWorker(docker, image, cleanup)
         verify_compute_processes(tmp, open_mcp, sql, project_worker)
 

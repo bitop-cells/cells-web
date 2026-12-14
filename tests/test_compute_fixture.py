@@ -6,6 +6,7 @@ import json
 import os
 import secrets
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -13,19 +14,43 @@ from compute_fixture import (
     CELL_ID_RE,
     CHUNK,
     EXPECTED_TOOLS,
+    KEY_RE,
+    MAX_RULES,
     NET_OWNER,
     NET_RUNNER,
     PEER_RUNNER,
+    PROJECT_RUNNER,
     PROJECT_VERBS,
+    WORKER_HOST,
     ComputeWorker,
     GuestComputeWorker,
     _assert_cells_match,
     _cell_core,
+    _connect_args,
+    _connection,
+    _disconnect_args,
     _hybrid,
+    _policy_valid,
     _project_args,
     _projects,
+    _rule,
     prepare_compute,
 )
+
+
+def _sample_policy(now=100):
+    """The cells-core tests/project_network.rs sample, shifted to `now`."""
+    members = [{"name": n, "cell_id": f"c-{i + 1:032x}"} for i, n in enumerate(("web", "api", "db"))]
+    return {
+        "owner": "alice",
+        "runner": "agent",
+        "issued_at": now,
+        "expires_at": now + 300,
+        "project": {"name": "store", "revision": 2, "members": members},
+        "endpoints": [{"cell_id": m["cell_id"], "host": "worker-a", "generation": 1,
+                       "expires_at": now + 400} for m in members],
+        "rules": [_rule("web", "api", 8000), _rule("api", "db", 5432), _rule("web", "api", 65535)],
+    }
 
 
 class ComputeFixtureTests(unittest.TestCase):
@@ -258,10 +283,17 @@ class ComputeFixtureTests(unittest.TestCase):
             accounts[PEER_RUNNER],
             {"kind": "service", "role": "runner", "quota": 2, "compute_owner": NET_OWNER},
         )
+        # RC26: a third runner of the same member opts into project networking only.
+        self.assertEqual(
+            accounts[PROJECT_RUNNER],
+            {"kind": "service", "role": "runner", "quota": 3,
+             "compute_owner": NET_OWNER, "compute_network": "project"},
+        )
+        self.assertEqual(len({NET_RUNNER, PEER_RUNNER, PROJECT_RUNNER, NET_OWNER}), 4)
         linked = sorted(n for n, a in accounts.items() if a.get("compute_owner") == NET_OWNER)
-        self.assertEqual(linked, [NET_RUNNER, PEER_RUNNER])
-        opted = sorted(n for n, a in accounts.items() if "compute_network" in a)
-        self.assertEqual(opted, [NET_RUNNER])
+        self.assertEqual(linked, sorted([NET_RUNNER, PEER_RUNNER, PROJECT_RUNNER]))
+        opted = {n: a["compute_network"] for n, a in accounts.items() if "compute_network" in a}
+        self.assertEqual(opted, {NET_RUNNER: "internet", PROJECT_RUNNER: "project"})
         for name in ("compute-one", "compute-two"):
             self.assertNotIn("compute_network", accounts[name])
             self.assertNotEqual(accounts[name].get("compute_owner"), NET_OWNER)
@@ -276,8 +308,9 @@ class ComputeFixtureTests(unittest.TestCase):
         self.assertEqual(worker.ops, ["run", "status", "exec", "delete"])
 
     def test_project_tools_and_inventory_shape(self):
-        self.assertEqual(len(EXPECTED_TOOLS), 20)
-        self.assertLessEqual({"list_projects", "set_project"}, EXPECTED_TOOLS)
+        self.assertEqual(len(EXPECTED_TOOLS), 22)
+        self.assertLessEqual({"list_projects", "set_project", "connect_project", "disconnect_project"},
+                             EXPECTED_TOOLS)
         self.assertEqual(PROJECT_VERBS, ("project-set", "project-delete"))
         a, b = ("c-" + secrets.token_hex(16) for _ in range(2))
         args = _project_args("web", 2, {"api": a, "db": b})
@@ -321,6 +354,194 @@ class ComputeFixtureTests(unittest.TestCase):
         ):
             with self.assertRaises(AssertionError, msg=bad):
                 _projects(bad)
+
+    def test_policy_mirrors_cells_core(self):
+        self.assertTrue(_policy_valid(_sample_policy()))
+
+        def mutate(change):
+            policy = json.loads(json.dumps(_sample_policy()))
+            change(policy)
+            return policy
+
+        bad = [
+            lambda p: p.update(extra=1),
+            lambda p: p.pop("rules"),
+            lambda p: p.update(owner="Alice"),
+            lambda p: p.update(runner="alice"),
+            lambda p: p.update(owner="operator"),
+            lambda p: p.update(runner="r" * 33),
+            lambda p: p.update(issued_at=0),
+            lambda p: p.update(issued_at=True),
+            lambda p: p.update(expires_at=p["issued_at"]),
+            lambda p: p.update(expires_at=p["issued_at"] + 301),
+            lambda p: p.update(expires_at=-1),
+            lambda p: p["project"].update(revision=0),
+            lambda p: p["project"].update(name="Store"),
+            lambda p: p["project"].update(retired=False),
+            lambda p: p["endpoints"].pop(),
+            lambda p: p["endpoints"].append(dict(p["endpoints"][0])),
+            lambda p: p["endpoints"][0].update(host="Worker"),
+            lambda p: p["endpoints"][0].update(generation=0),
+            lambda p: p["endpoints"][0].update(expires_at=p["expires_at"] - 1),
+            lambda p: p["endpoints"][0].update(cell_id="c-" + "f" * 32),
+            lambda p: p["endpoints"][0].update(port=1),
+            lambda p: p["endpoints"][1].update(cell_id=p["endpoints"][0]["cell_id"]),
+            # Two members whose derived guest aliases collide.
+            lambda p: (p["project"]["members"][2].update(cell_id="c-" + "1" * 26 + "000001"),
+                       p["endpoints"][2].update(cell_id="c-" + "1" * 26 + "000001")),
+            lambda p: p.update(rules=[]),
+            lambda p: p.update(rules=[_rule("web", "api", 8000)] * 2),
+            lambda p: p.update(rules=[_rule("web", "web", 8000)]),
+            lambda p: p.update(rules=[_rule("web", "cache", 8000)]),
+            lambda p: p.update(rules=[_rule("web", "api", 1023)]),
+            lambda p: p.update(rules=[_rule("web", "api", 3128)]),
+            lambda p: p.update(rules=[_rule("web", "api", 65536)]),
+            lambda p: p.update(rules=[_rule("web", "api", True)]),
+            lambda p: p.update(rules=[dict(_rule("web", "api", 8000), x=1)]),
+            lambda p: p.update(rules=[_rule("web", "api", 1024 + i) for i in range(MAX_RULES + 1)]),
+        ]
+        for change in bad:
+            self.assertFalse(_policy_valid(mutate(change)), change)
+        # Boundaries that cells-core accepts.
+        for change in (
+            lambda p: p.update(expires_at=p["issued_at"] + 300),
+            lambda p: p.update(rules=[_rule("web", "api", 1024 + i) for i in range(MAX_RULES)]),
+            lambda p: p["endpoints"].reverse(),
+            lambda p: p["project"]["members"].reverse(),
+            lambda p: p.update(owner="o" * 32),
+        ):
+            self.assertTrue(_policy_valid(mutate(change)), change)
+
+    def test_worker_project_open_close(self):
+        worker = ComputeWorker()
+        cells = {}
+
+        def run(network="project", image="ubuntu:24.04"):
+            return worker.handle("run", ["run", "sandbox-" + secrets.token_hex(6), "--ttl", "300",
+                                         "--image", image, "--network", network], cells)
+
+        self.assertEqual(run(image="busybox"), (None, "launch policy rejected"))
+        guests = {}
+        for name in ("web", "api", "db"):
+            rec, err = run()
+            self.assertIsNone(err)
+            self.assertEqual(rec["network"], "project")
+            guests[name] = rec
+        plain, _ = run("none")
+        probe, _ = worker.handle("exec", ["exec", f"{guests['web']['id']}@1", "network-probe"], cells)
+        self.assertEqual(probe["output"], "project\n")
+        status, err = worker.handle("status", ["status", f"{guests['api']['id']}@1"], cells)
+        self.assertEqual((err, status["id"]), (None, guests["api"]["id"]))
+
+        def policy(members=None, **over):
+            now = int(time.time())
+            members = members or guests
+            value = {
+                "owner": NET_OWNER, "runner": PROJECT_RUNNER, "issued_at": now, "expires_at": now + 60,
+                "project": {"name": "app", "revision": 1,
+                            "members": [{"name": n, "cell_id": r["id"]} for n, r in members.items()]},
+                "endpoints": [{"cell_id": r["id"], "host": WORKER_HOST, "generation": r["generation"],
+                               "expires_at": r["expires_at"]} for r in members.values()],
+                "rules": [_rule("web", "api", 8000), _rule("api", "db", 5432)],
+            }
+            value.update(over)
+            return value
+
+        def open_(key, value):
+            return worker.handle("project-open", ["project-open", key, json.dumps(value)], cells)
+
+        key = secrets.token_hex(16)
+        self.assertTrue(_policy_valid(policy()))
+        stale = policy()
+        stale["endpoints"][0]["generation"] = 2
+        elsewhere = policy()
+        elsewhere["endpoints"][1]["host"] = "worker-b"
+        now = int(time.time())
+        for bad_key, value, err in (
+            ("A" * 32, policy(), "invalid project request"),
+            ("a" * 31, policy(), "invalid project request"),
+            (key, dict(policy(), extra=1), "invalid project policy"),
+            (key, policy(issued_at=now - 120, expires_at=now - 60), "invalid project policy"),
+            (key, policy(issued_at=now + 60, expires_at=now + 120), "invalid project policy"),
+            (key, policy(expires_at=now + 301), "invalid project policy"),
+            (key, policy(rules=[_rule("web", "web", 8000)]), "invalid project policy"),
+            (key, stale, "stale project endpoint"),
+            (key, elsewhere, "stale project endpoint"),
+            (key, policy(dict(guests, plain=plain), rules=[_rule("web", "plain", 8000)]),
+             "stale project endpoint"),
+        ):
+            self.assertEqual(open_(bad_key, value), (None, err), value)
+        self.assertEqual(worker.handle("project-open", ["project-open", key, "{"], cells),
+                         (None, "invalid project policy"))
+        self.assertEqual(worker.handle("project-open", ["project-open", key], cells),
+                         (None, "invalid project request"))
+        self.assertFalse(worker.connections)
+
+        self.assertEqual(open_(key, policy()), ({"key": key, "active": True}, None))
+        self.assertTrue(KEY_RE.match(key) and worker.connections[key]["active"])
+        self.assertEqual(open_(key, policy())[1], "project connection key already used")
+        self.assertEqual(open_(secrets.token_hex(16), policy())[1], "project connection already active")
+        close = ["project-close", key]
+        self.assertEqual(worker.handle("project-close", ["project-close", secrets.token_hex(16)], cells)[1],
+                         "project connection not active")
+        self.assertEqual(worker.handle("project-close", close + ["x"], cells)[1], "project connection not active")
+        self.assertEqual(worker.handle("project-close", close, cells), ({"key": key, "active": False}, None))
+        self.assertEqual(worker.handle("project-close", close, cells)[1], "project connection not active")
+        # The open key is never reused; a new key may open once the old one is closed.
+        self.assertEqual(open_(key, policy())[1], "project connection key already used")
+        again = secrets.token_hex(16)
+        self.assertEqual(open_(again, policy()), ({"key": again, "active": True}, None))
+        self.assertEqual(worker.handle("project-close", ["project-close", again], cells)[0]["active"], False)
+        self.assertEqual(
+            [c[0] for c in worker.project_calls].count("project-open"), 17)
+        self.assertEqual(worker.project_calls[-1], ("project-close", again))
+        # A stopped member is not a live endpoint.
+        worker.handle("stop", ["stop", f"{guests['db']['id']}@1"], cells)
+        self.assertEqual(open_(secrets.token_hex(16), policy())[1], "stale project endpoint")
+        self.assertEqual(worker.handle("project-close", ["project-close", 7], cells)[1], "invalid project request")
+
+        # A real fixture container never gets the project network.
+        guest = GuestComputeWorker(["false"], "unused", None)
+        self.assertEqual(
+            ComputeWorker._run(guest, ["run", "sandbox-666666666666", "--image", "ubuntu:24.04",
+                                       "--ttl", "300", "--network", "project"], {}),
+            (None, "launch policy rejected"),
+        )
+
+    def test_connection_arguments_and_reply_shape(self):
+        rules = [_rule("web", "api", 8000), _rule("api", "db", 5432)]
+        args = _connect_args("app", 1, rules)
+        self.assertRegex(args.pop("request_id"), r"^[0-9a-f]{32}$")
+        self.assertEqual(args, {"name": "app", "revision": 1, "seconds": 60, "rules": rules})
+        self.assertIsNot(args["rules"][0], rules[0])
+        self.assertEqual(_connect_args("app", 2, [], 5, key="k")["request_id"], "k")
+        args = _disconnect_args("app", 3)
+        self.assertRegex(args.pop("request_id"), r"^[0-9a-f]{32}$")
+        self.assertEqual(args, {"name": "app", "revision": 3})
+
+        expires = int(time.time()) + 60
+        reply = {"name": "app", "revision": 1, "expires_at": expires, "rules": rules[::-1]}
+        self.assertEqual(_connection(reply, "app", 1, rules, 60), reply)
+        closed = {"name": "app", "revision": 1, "expires_at": 0, "rules": []}
+        self.assertEqual(_connection(closed, "app", 1), closed)
+        for bad, kwargs in (
+            (dict(reply, extra=1), {}),
+            (dict(reply, revision=2), {}),
+            (dict(reply, revision=True), {}),
+            (dict(reply, name="web"), {}),
+            (dict(reply, expires_at=60), {}),  # A duration, not an absolute time.
+            (dict(reply, expires_at=expires + 3600), {}),
+            (dict(reply, expires_at=float(expires)), {}),
+            (dict(reply, rules=rules[:1]), {}),
+            (dict(reply, rules=[dict(rules[0], host="worker"), rules[1]]), {}),
+            ({k: v for k, v in reply.items() if k != "rules"}, {}),
+            (closed, {"rules": rules, "seconds": 60}),
+            (dict(closed, expires_at=expires), {"rules": None}),
+            (dict(closed, rules=rules), {"rules": None}),
+        ):
+            kwargs = {"rules": rules, "seconds": 60, **kwargs}
+            with self.assertRaises(AssertionError, msg=bad):
+                _connection(bad, "app", 1, **kwargs)
 
     def test_hybrid_idempotency_header(self):
         with tempfile.TemporaryDirectory() as d:
