@@ -1,11 +1,13 @@
 """Isolated multi-Cell compute fixture using CELLS_COMPUTE_DIR and an in-memory multi-guest worker."""
 
 import base64
+from contextlib import ExitStack
 import hashlib
 import json
 import os
 import re
 import secrets
+import subprocess as sp
 import time
 from pathlib import Path
 
@@ -21,7 +23,16 @@ EXPECTED_TOOLS = {
     "download_file",
     "stop_cell",
     "start_cell",
+    "start_process",
+    "read_process",
+    "stop_process",
+    "send_process",
+    "upload_chunk",
+    "download_chunk",
+    "inspect_cell",
+    "check_port",
 }
+CHUNK = 49152
 CORE_CELL_FIELDS = (
     "id",
     "generation",
@@ -159,6 +170,8 @@ class ComputeWorker:
         if guest["record"]["state"] != "running":
             return None, "cell is not running"
         guest["commands"].append((guest["record"]["generation"], command))
+        if "# cells-quiesce-v1." in command:
+            return dict(id=cid, exit_code=0, output="quiet\n"), None
         out = []
         exit_code = 0
         for part in [segment.strip() for segment in command.split("&&")]:
@@ -251,6 +264,101 @@ class ComputeWorker:
             size=len(data),
             sha256=hashlib.sha256(data).hexdigest(),
             data=base64.b64encode(data).decode(),
+        ), None
+
+
+class GuestComputeWorker(ComputeWorker):
+    """Each Cell is a real network-none container from project_fixture.Worker.start().
+
+    Guest exec runs under bash in /work. put/get follow the guest helper:
+    48 KiB chunks appended to .cells-upload-<sha256>, verified, then linked.
+    """
+
+    def __init__(self, docker, image, cleanup):
+        super().__init__()
+        self.docker, self.image, self.cleanup = docker, image, cleanup
+        self.transfers = []
+
+    def handle(self, op, args, cells):
+        guest = self.guests.get(args[1].split("@")[0]) if op == "delete" else None
+        value, err = super().handle(op, args, cells)
+        if guest and err is None:
+            sp.run([*self.docker, "stop", "-t", "1", guest["inside"][-1]], check=True, stdout=sp.DEVNULL)
+            if "cleanup" in guest:
+                guest["cleanup"].pop_all()  # Disarm the fallback after confirmed removal.
+        return value, err
+
+    def _run(self, args, cells):
+        record, err = super()._run(args, cells)
+        if err is None:
+            from project_fixture import Worker
+
+            fallback = self.cleanup.enter_context(ExitStack())
+            box = Worker(self.docker, self.image, fallback)
+            box.expected_ttl = record["max_run_seconds"]
+            box.start(args)
+            self.guests[record["id"]].update(inside=box.inside, cleanup=fallback)
+        return record, err
+
+    def _sh(self, guest, script, *argv, data=b"", stderr=sp.PIPE):
+        return sp.run(
+            [*guest["inside"], "bash", "-c", script, "guest", *argv],
+            input=data, stdout=sp.PIPE, stderr=stderr, timeout=15,
+        )
+
+    def _exec(self, cid, guest, command):
+        if guest["record"]["state"] != "running":
+            return None, "cell is not running"
+        guest["commands"].append((guest["record"]["generation"], command))
+        p = self._sh(guest, command, stderr=sp.STDOUT)
+        assert len(p.stdout) <= 65536, len(p.stdout)
+        return dict(id=cid, exit_code=p.returncode, output=p.stdout.decode(errors="replace")), None
+
+    def _put(self, cid, guest, args):
+        if guest["record"]["state"] != "running":
+            return None, "cell is not running"
+        name, offset, size, digest = args[2], int(args[3]), int(args[4]), args[5]
+        data = base64.b64decode(args[6], validate=True)
+        if (
+            _guest_filename(name) != name
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or len(data) > CHUNK
+            or offset + len(data) > size
+        ):
+            return None, "invalid guest request"
+        self.transfers.append(("put", name, offset, len(data)))
+        tmp = ".cells-upload-" + digest
+        write = 'cat >"$2"' if offset == 0 else 'test "$(wc -c <"$2" | tr -d " ")" = "$3" && cat >>"$2"'
+        p = self._sh(
+            guest, f'set -C; test ! -e "$1" && test ! -L "$1" && {write} && wc -c <"$2"',
+            name, tmp, str(offset), data=data,
+        )
+        if p.returncode:
+            return None, "invalid guest request"
+        end = int(p.stdout)
+        if end == size:
+            whole = self._sh(guest, 'cat "$1"', tmp).stdout
+            if hashlib.sha256(whole).hexdigest() != digest:
+                return None, "invalid guest request"
+            if self._sh(guest, 'ln "$1" "$2" && rm "$1"', tmp, name).returncode:
+                return None, "invalid guest request"
+        return dict(id=cid, offset=end, complete=end == size), None
+
+    def _get(self, cid, guest, args):
+        if guest["record"]["state"] != "running":
+            return None, "cell is not running"
+        name, offset = args[2], int(args[3])
+        p = self._sh(guest, 'test -f "$1" && test ! -L "$1" && cat "$1"', name)
+        if _guest_filename(name) != name or p.returncode or offset > len(p.stdout):
+            return None, "artifact unavailable"
+        data = p.stdout
+        chunk = data[offset : offset + CHUNK]
+        self.transfers.append(("get", name, offset, len(chunk)))
+        return dict(
+            id=cid,
+            size=len(data),
+            data=base64.b64encode(chunk).decode(),
+            sha256=None if offset else hashlib.sha256(data).hexdigest(),
         ), None
 
 
@@ -875,3 +983,134 @@ def verify_compute(tmp, open_mcp, sql, worker, task_worker):
     print(
         "PASS: multi-Cell compute mode, two simultaneous runner Cells + second runner isolation, fresh compute dir discovery, status/commands/files, duplicate & task-worker & wrong-generation refusals, and verified teardown."
     )
+
+
+def _drain(client, cell, pid, until=None, offsets=(0, 0)):
+    """Poll read_process with both cursors until `until` (default: final and drained)."""
+    until = until or (lambda out, err, f: f["state"] in ("exited", "stopped") and not f["more"])
+    so, se = offsets
+    out = err = ""
+    frames = []
+    deadline = time.time() + 30
+    while True:
+        f = client.call("read_process", process_id=pid, stdout_offset=so, stderr_offset=se, **cell)
+        frames.append(f)
+        assert f["next_stdout_offset"] == so + len(f["untrusted_stdout"].encode()), f
+        assert f["next_stderr_offset"] == se + len(f["untrusted_stderr"].encode()), f
+        out, err = out + f["untrusted_stdout"], err + f["untrusted_stderr"]
+        so, se = f["next_stdout_offset"], f["next_stderr_offset"]
+        if until(out, err, f):
+            return out, err, frames
+        assert time.time() < deadline, frames[-3:]
+        if not f["more"]:
+            time.sleep(0.2)
+
+
+def verify_compute_processes(tmp, open_mcp, sql, worker):
+    """RC22 process and chunk tools against a real network-none PostgreSQL container guest."""
+    c = _Client(*open_mcp(compute=_mkdir_private(tmp / "compute-process-a"), principal="compute-one"))
+    assert {t["name"] for t in c.tools()} == EXPECTED_TOOLS
+    created = c.call("create_cell", request_id=secrets.token_hex(16), ttl=300)
+    _cell_core(created)
+    cid = created["id"]
+    cell = dict(cell_id=cid, generation=created["generation"])
+    assert worker.guests[cid]["inside"][:-1] == [*worker.docker, "exec", "-i"]
+
+    # 1. Background command: split stdout/stderr, 1200-byte cursor blocks, exit status.
+    c.call("start_process", process_id="job", command="printf 'out-1\\n'; echo err-1 >&2; "
+           "head -c 3000 /dev/zero | tr '\\0' a; echo; echo err-2 >&2; exit 7", **cell)
+    c.call("start_process", deny=True, process_id="job", command="true", **cell)
+    out, err, frames = _drain(c, cell, "job")
+    assert out == "out-1\n" + "a" * 3000 + "\n" and err == "err-1\nerr-2\n", (out, err)
+    assert frames[-1]["exit_code"] == 7 and frames[-1]["state"] == "exited", frames[-1]
+    assert any(f["more"] for f in frames) and len(frames) >= 3, frames
+    tail = c.call("read_process", process_id="job", stdout_offset=1200, stderr_offset=6, **cell)
+    assert (tail["untrusted_stdout"], tail["untrusted_stderr"]) == ("a" * 1200, "err-2\n"), tail
+    assert (tail["next_stdout_offset"], tail["next_stderr_offset"], tail["more"]) == (2400, 12, True)
+    c.call("read_process", deny=True, process_id="absent", **cell)
+    c.call("stop_process", deny=True, process_id="job", command_id="job-stop", **cell)
+
+    # 2. Persistent shell keeps state across an MCP reconnect with a fresh compute dir.
+    c.call("start_process", process_id="sh", **cell)
+    c.call("send_process", process_id="sh", command_id="sh-1", line="cd /work && x=41", **cell)
+    c.call("send_process", deny=True, process_id="sh", command_id="sh-bad", line="a\nb", **cell)
+    c.close()
+    c = _Client(*open_mcp(compute=_mkdir_private(tmp / "compute-process-b"), principal="compute-one"))
+    _assert_cells_match(c.call("sandbox_status", cell_id=cid), created)
+    c.call("send_process", process_id="sh", command_id="sh-2",
+           line="echo $((x+1)) $PWD; echo shell-err >&2", **cell)
+    out, err, frames = _drain(c, cell, "sh", until=lambda o, e, f: o and e)
+    assert (out, err, frames[-1]["state"]) == ("42 /work\n", "shell-err\n", "running"), (out, err, frames)
+    c.call("send_process", process_id="sh", command_id="sh-3", line="exit 3", **cell)
+    out, err, frames = _drain(c, cell, "sh", offsets=(len(out), len(err)))
+    assert (out, err, frames[-1]["exit_code"]) == ("", "", 3), frames[-1]
+    c.call("send_process", deny=True, process_id="sh", command_id="sh-4", line="true", **cell)
+
+    # 3. Stop a real background PostgreSQL server in the guest.
+    c.run(cid, cell["generation"], "pg-init",
+          "initdb -D /work/db -A trust --no-locale --wal-segsize=1 >/dev/null && echo ok")
+    c.call("start_process", process_id="pg", command="exec postgres -D /work/db -k /tmp -h 127.0.0.1", **cell)
+    _drain(c, cell, "pg", until=lambda o, e, f: "ready to accept connections" in e)
+    resources = c.call("inspect_cell", **cell)
+    assert resources["cpus"] > 0 and resources["disk_kib"] > 0 and resources["memory_kib"] > 0
+    assert " -D /work/db" not in resources["untrusted_processes"]
+    c.call("check_port", port=0, deny=True, **cell)
+    c.call("check_port", port=5432, host="localhost", deny=True, **cell)
+    assert c.call("check_port", port=5432, **cell) == {"port": 5432, "state": "open"}
+    psql = "psql -X -h 127.0.0.1 -d postgres -Atqc 'select 41+1'"
+    assert c.run(cid, cell["generation"], "pg-query", psql) == "42"
+    c.call("stop_process", process_id="pg", command_id="pg-stop", **cell)
+    _, _, frames = _drain(c, cell, "pg")
+    assert frames[-1]["state"] == "stopped" and frames[-1]["exit_code"] is None, frames[-1]
+    assert c.run(cid, cell["generation"], "pg-gone", psql + " >/dev/null 2>&1 && exit 1; echo gone") == "gone"
+    assert c.call("check_port", port=5432, **cell)["state"] == "closed"
+    c.call("stop_process", deny=True, process_id="pg", command_id="pg-stop-2", **cell)
+
+    # 4. Two-chunk binary round trip through controller transfer and guest put/get.
+    blob = secrets.token_bytes(CHUNK + 1000) + b"\x00\xff"
+    size, digest = len(blob), hashlib.sha256(blob).hexdigest()
+    puts = f"select count(*) from operations where cell_id='{cid}' and verb='put' and state='ok' and put_digest is not null"
+    gets = f"select count(*) from operations where cell_id='{cid}' and verb='get' and state='ok'"
+    puts_before, gets_before = int(sql(puts)), int(sql(gets))
+    worker.transfers.clear()
+
+    def up(offset, **extra):
+        part = blob[offset : offset + CHUNK]
+        return c.call("upload_chunk", command_id="blob", name="blob.bin", offset=offset, size=size,
+                      sha256=digest, data=base64.b64encode(part).decode(), **cell, **extra)
+
+    up(CHUNK, deny=True)  # Out of order: nothing claimed or sent.
+    assert not worker.transfers
+    first = up(0)
+    assert first == dict(offset=0, bytes=CHUNK, next_offset=CHUNK, size=size, complete=False,
+                         chunk_sha256=hashlib.sha256(blob[:CHUNK]).hexdigest(), sha256=digest,
+                         reconciled=False), first
+    assert c.run(cid, cell["generation"], "blob-partial", "ls -A | grep -c cells-upload; test ! -e blob.bin && echo absent") == "1\nabsent"
+    second = up(CHUNK)
+    assert (second["offset"], second["bytes"], second["next_offset"], second["complete"]) == (CHUNK, size - CHUNK, size, True)
+    up(CHUNK, deny=True)  # Confirmed chunks are never written twice.
+    assert worker.transfers == [("put", "blob.bin", 0, CHUNK), ("put", "blob.bin", CHUNK, size - CHUNK)]
+    assert c.run(cid, cell["generation"], "blob-check", "sha256sum blob.bin; ls -A | grep -c cells-upload || true") == f"{digest}  blob.bin\n0"
+    assert int(sql(puts)) == puts_before + 2
+
+    head = c.call("download_chunk", name="blob.bin", offset=0, **cell)
+    assert (head["bytes"], head["next_offset"], head["size"], head["complete"], head["sha256"]) == (CHUNK, CHUNK, size, False, digest), head
+    rest = c.call("download_chunk", name="blob.bin", offset=CHUNK, size=size, **cell)
+    assert rest["complete"] and "sha256" not in rest and rest["next_offset"] == size, rest
+    assert base64.b64decode(head["untrusted_base64"]) + base64.b64decode(rest["untrusted_base64"]) == blob
+    assert worker.transfers[2:] == [("get", "blob.bin", 0, CHUNK), ("get", "blob.bin", CHUNK, size - CHUNK)]
+    assert int(sql(gets)) == gets_before + 2
+    c.call("download_chunk", deny=True, name="blob.bin", offset=CHUNK, size=size + 1, **cell)
+
+    # A container has an unrelated PID 1 in the same root. Quiesce the
+    # managed job, but refuse to halt with that extra process still present.
+    c.call("start_process", process_id="linger", **cell)
+    c.call("stop_cell", deny=True, **cell)
+    _, _, frames = _drain(c, cell, "linger")
+    assert frames[-1]["state"] == "stopped"
+    assert c.call("sandbox_status", cell_id=cid)["state"] == "running"
+    assert c.call("delete_cell", **cell) == {"cell_id": cid, "disk_removed": True, "unit_removed": True}
+    assert _parse_inventory(c.call("list_cells")) == {} and not worker.guests
+    c.close()
+    assert sql("select count(*) from ownership where released_at is null") == "0"
+    print("PASS: RC22 compute processes (split cursors, reconnected shell, stopped PostgreSQL) and two-chunk binary round trip in a network-none container.")

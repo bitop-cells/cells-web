@@ -703,7 +703,10 @@ async fn only_a_bound_admin_reads_the_exact_service_inventory() {
     }
     // Only the startup-free login path has touched the fleet credential so far.
     assert!(registry.take_reads().is_empty());
-    let expected = registry.reply.lock().unwrap().clone();
+    // Sign-ins can outlast the five-second inventory freshness window.
+    // Model the snapshot taken at the authorized read.
+    let expected = inventory(now());
+    *registry.reply.lock().unwrap() = expected.clone();
     assert_eq!(
         body(app.call(SERVICES, &admin, &[csrf]).await).await,
         expected

@@ -3,11 +3,12 @@
 import base64
 import hashlib
 import json
+import secrets
 import tempfile
 import unittest
 from pathlib import Path
 
-from compute_fixture import CELL_ID_RE, ComputeWorker, prepare_compute
+from compute_fixture import CELL_ID_RE, CHUNK, ComputeWorker, GuestComputeWorker, prepare_compute
 
 
 class ComputeFixtureTests(unittest.TestCase):
@@ -93,6 +94,53 @@ class ComputeFixtureTests(unittest.TestCase):
         _, err = worker.handle("status", ["status", rec1["id"]], cells)
         self.assertEqual(err, "cell not found")
         self.assertIn(rec2["id"], cells)
+
+    def test_guest_worker_chunked_put_get_and_split_exec(self):
+        with tempfile.TemporaryDirectory() as d:
+            worker = GuestComputeWorker(["true"], "unused", None)
+            cells = {}
+            rec, err = ComputeWorker._run(
+                worker,
+                ["run", "sandbox-333333333333", "--class", "micro", "--image", "ubuntu:24.04", "--ttl", "300", "--network", "none"],
+                cells,
+            )
+            self.assertIsNone(err)
+            # Stand in for `docker exec -i <container>` with a local /work directory.
+            worker.guests[rec["id"]]["inside"] = ["bash", "-c", 'cd "$0" && exec "$@"', d]
+            ref = f"{rec['id']}@1"
+            r, err = worker.handle("exec", ["exec", ref, "echo out; echo err >&2; [[ -d . ]] && exit 4"], cells)
+            self.assertEqual((err, r["exit_code"], sorted(r["output"].split())), (None, 4, ["err", "out"]))
+
+            blob = secrets.token_bytes(CHUNK + 7)
+            digest = hashlib.sha256(blob).hexdigest()
+
+            def put(offset, name="blob.bin"):
+                part = base64.b64encode(blob[offset : offset + CHUNK]).decode()
+                return worker.handle("put", ["put", ref, name, str(offset), str(len(blob)), digest, part], cells)
+
+            self.assertEqual(put(CHUNK)[1], "invalid guest request")
+            self.assertEqual(put(0), ({"id": rec["id"], "offset": CHUNK, "complete": False}, None))
+            self.assertEqual(put(0)[1], "invalid guest request")
+            self.assertFalse((Path(d) / "blob.bin").exists())
+            self.assertEqual(put(CHUNK), ({"id": rec["id"], "offset": len(blob), "complete": True}, None))
+            self.assertEqual(sorted(p.name for p in Path(d).iterdir()), ["blob.bin"])
+            self.assertEqual((Path(d) / "blob.bin").read_bytes(), blob)
+            self.assertEqual(put(0)[1], "invalid guest request")
+            self.assertEqual(put(0, "../x")[1], "invalid guest request")
+
+            head, err = worker.handle("get", ["get", ref, "blob.bin", "0"], cells)
+            self.assertEqual((err, head["size"], head["sha256"]), (None, len(blob), digest))
+            tail, err = worker.handle("get", ["get", ref, "blob.bin", str(CHUNK)], cells)
+            self.assertIsNone(tail["sha256"])
+            self.assertEqual(base64.b64decode(head["data"]) + base64.b64decode(tail["data"]), blob)
+            self.assertEqual(worker.handle("get", ["get", ref, "absent", "0"], cells)[1], "artifact unavailable")
+            self.assertEqual(
+                [t[2:] for t in worker.transfers],
+                [(CHUNK, 7), (0, CHUNK), (0, CHUNK), (CHUNK, 7), (0, CHUNK), (0, CHUNK), (CHUNK, 7)],
+            )
+            deleted, err = worker.handle("delete", ["delete", ref], cells)
+            self.assertTrue(err is None and deleted["disk_removed"] and not worker.guests)
+
 
     def test_prepare_compute_standalone_and_durable(self):
         with tempfile.TemporaryDirectory() as d:

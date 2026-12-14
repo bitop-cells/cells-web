@@ -797,7 +797,14 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         verify_sandbox(tmp, open_mcp, sql, project_worker)
 
     if with_compute:
-        from compute_fixture import ComputeWorker, verify_compute
+        from compute_fixture import (
+            ComputeWorker,
+            GuestComputeWorker,
+            verify_compute,
+            verify_compute_processes,
+        )
 
         project_worker = ComputeWorker()
         verify_compute(tmp, open_mcp, sql, project_worker, compute_task_worker)
+        project_worker = GuestComputeWorker(docker, image, cleanup)
+        verify_compute_processes(tmp, open_mcp, sql, project_worker)
