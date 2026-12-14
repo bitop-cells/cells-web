@@ -110,7 +110,7 @@ fn valid_agent(a: &Agent, owner: &str, observed: u64) -> bool {
 
 /// `Err(FORBIDDEN)` for another owner, `Err(BAD_GATEWAY)` for anything else
 /// that is not one complete, current snapshot.
-fn checked(reply: Value, owner: &str, now: u64) -> Result<Value, StatusCode> {
+pub(super) fn checked(reply: Value, owner: &str, now: u64) -> Result<Value, StatusCode> {
     if !shape_ok(&reply) {
         return Err(StatusCode::BAD_GATEWAY);
     }
@@ -144,10 +144,6 @@ fn checked(reply: Value, owner: &str, now: u64) -> Result<Value, StatusCode> {
         agents: snapshot.agents,
     })
     .map_err(|_| StatusCode::BAD_GATEWAY)
-}
-
-pub(super) async fn read(State(app): State<Shared>, h: HeaderMap) -> Reply {
-    workspace::member_read(app, h, "/v1/workspace/streams", checked).await
 }
 
 #[cfg(test)]

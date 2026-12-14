@@ -813,6 +813,7 @@ async fn admin_service_inventory_fails_closed_on_identity_session_and_data() {
 }
 
 const WORKSPACE: &str = "/api/workspace";
+const STREAMS: (&str, &str) = ("x-cells-view", "streams");
 fn workspace(owner: &str, observed_at: u64) -> Value {
     json!({"task_owner":owner,"observed_at":observed_at,"agents":[
         {"name":format!("{owner}-agent"),"quota":1,"used":2,"cells":[
@@ -1042,12 +1043,8 @@ async fn fleet_grant_reads_workspace_only_through_the_member_credential() {
     assert_eq!(got["agents"][0]["name"], "alice-agent");
     assert!(got.get("task_owner").is_none());
     let streams = body(
-        app.call(
-            "/api/workspace/streams",
-            &admin,
-            &[("x-cells-csrf", &token)],
-        )
-        .await,
+        app.call(WORKSPACE, &admin, &[("x-cells-csrf", &token), STREAMS])
+            .await,
     )
     .await;
     assert_eq!(
@@ -1060,16 +1057,106 @@ async fn fleet_grant_reads_workspace_only_through_the_member_credential() {
 }
 
 #[tokio::test]
-async fn streams_bind_the_private_read_to_the_member_and_live_session() {
-    const PATH: &str = "/api/workspace/streams";
+async fn stream_selection_is_exact_and_cannot_replace_inventory() {
     let (app, desk) = Desk::app().await;
-    assert_eq!(app.call(PATH, "", &[]).await.status(), 401);
     let (cookie, token, _) = sign_in(&app, "alice").await;
     let csrf = ("x-cells-csrf", token.as_str());
     desk.take_reads();
-    assert_eq!(app.call(PATH, &cookie, &[]).await.status(), 403);
+    for bad in [
+        "",
+        "Streams",
+        "streams, streams",
+        "streams,bob",
+        "/v1/me",
+        "assignments",
+    ] {
+        let response = app
+            .call(WORKSPACE, &cookie, &[csrf, (STREAMS.0, bad)])
+            .await;
+        assert_eq!(response.status(), 400, "{bad}");
+    }
+    for extra in [STREAMS, ("X-Cells-View", "other")] {
+        assert_eq!(
+            app.call(WORKSPACE, &cookie, &[csrf, STREAMS, extra])
+                .await
+                .status(),
+            400
+        );
+    }
+    for extra in [
+        ("sec-fetch-site", "cross-site"),
+        ("origin", "https://other.example.test"),
+    ] {
+        assert_eq!(
+            app.call(WORKSPACE, &cookie, &[csrf, STREAMS, extra])
+                .await
+                .status(),
+            403
+        );
+    }
+    for (method, length, code) in [
+        (Method::HEAD, "0", 405),
+        (Method::POST, "0", 405),
+        (Method::GET, "1", 400),
+    ] {
+        let request = hyper::Request::builder()
+            .uri(WORKSPACE)
+            .method(method)
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .header("cookie", &cookie)
+            .header(csrf.0, csrf.1)
+            .header(STREAMS.0, STREAMS.1)
+            .header("content-length", length)
+            .body(Body::from(if length == "1" { "x" } else { "" }))
+            .unwrap();
+        assert_eq!(
+            app.routes.clone().oneshot(request).await.unwrap().status(),
+            code
+        );
+    }
     assert_eq!(
-        app.call(&format!("{PATH}?owner=bob"), &cookie, &[csrf])
+        app.call("/api/workspace/streams", &cookie, &[csrf])
+            .await
+            .status(),
+        404
+    );
+    assert!(desk.take_reads().is_empty());
+
+    let inventory = app.call(WORKSPACE, &cookie, &[csrf]).await;
+    assert_eq!(inventory.headers()["vary"], STREAMS.0);
+    assert!(body(inventory).await["agents"][0].get("cells").is_some());
+    // An older upstream or a mismatched reply cannot turn an inventory into an observation.
+    let mismatch = app.call(WORKSPACE, &cookie, &[csrf, STREAMS]).await;
+    assert_eq!(mismatch.status(), 502);
+    assert_eq!(mismatch.headers()["vary"], STREAMS.0);
+    *desk.legacy.lock().unwrap() = true;
+    assert_eq!(
+        app.call(WORKSPACE, &cookie, &[csrf, STREAMS])
+            .await
+            .status(),
+        503
+    );
+    assert_eq!(
+        desk.take_reads(),
+        [
+            "alice:/v1/workspace/observed",
+            "alice:/v1/workspace/streams",
+            "alice:/v1/workspace/streams"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn streams_bind_the_private_read_to_the_member_and_live_session() {
+    let (app, desk) = Desk::app().await;
+    assert_eq!(app.call(WORKSPACE, "", &[STREAMS]).await.status(), 401);
+    let (cookie, token, _) = sign_in(&app, "alice").await;
+    let csrf = ("x-cells-csrf", token.as_str());
+    desk.take_reads();
+    assert_eq!(app.call(WORKSPACE, &cookie, &[STREAMS]).await.status(), 403);
+    assert_eq!(
+        app.call(&format!("{WORKSPACE}?owner=bob"), &cookie, &[csrf, STREAMS])
             .await
             .status(),
         403
@@ -1083,20 +1170,25 @@ async fn streams_bind_the_private_read_to_the_member_and_live_session() {
     let set = |data: Value| *desk.reply.lock().unwrap() = Some(data);
     set(reply.clone());
     assert_eq!(
-        body(app.call(PATH, &cookie, &[csrf]).await).await,
+        body(app.call(WORKSPACE, &cookie, &[csrf, STREAMS]).await).await,
         stripped(reply.clone())
     );
     assert_eq!(desk.take_reads(), ["alice:/v1/workspace/streams"]);
     let mut other = reply.clone();
     other["task_owner"] = json!("bob");
     set(other);
-    let denied = app.call(PATH, &cookie, &[csrf]).await;
+    let denied = app.call(WORKSPACE, &cookie, &[csrf, STREAMS]).await;
     assert_eq!(denied.status(), 403);
     assert!(to_bytes(denied.into_body(), 4096).await.unwrap().is_empty());
     let mut leaked = reply.clone();
     leaked["agents"][0]["projects"][0]["host"] = json!("hidden-worker");
     set(leaked);
-    assert_eq!(app.call(PATH, &cookie, &[csrf]).await.status(), 502);
+    assert_eq!(
+        app.call(WORKSPACE, &cookie, &[csrf, STREAMS])
+            .await
+            .status(),
+        502
+    );
     set(reply);
     let state = app.state.clone();
     let mut headers = HeaderMap::new();
@@ -1105,9 +1197,14 @@ async fn streams_bind_the_private_read_to_the_member_and_live_session() {
     *desk.during.lock().unwrap() = Some(Box::new(move || {
         state.sessions.lock().unwrap().logout(&headers).unwrap()
     }));
-    let stale = app.call(PATH, &cookie, &[csrf]).await;
+    let stale = app.call(WORKSPACE, &cookie, &[csrf, STREAMS]).await;
     assert_eq!(stale.status(), 401);
     assert!(to_bytes(stale.into_body(), 4096).await.unwrap().is_empty());
-    assert_eq!(app.call(PATH, &cookie, &[csrf]).await.status(), 401);
+    assert_eq!(
+        app.call(WORKSPACE, &cookie, &[csrf, STREAMS])
+            .await
+            .status(),
+        401
+    );
     assert_eq!(desk.take_reads(), ["alice:/v1/workspace/streams"; 3]);
 }

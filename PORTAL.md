@@ -23,9 +23,12 @@ The portal checks the owner and session again before sending the result.
 The view hides assignments if refreshing fails or data ages past 35 seconds.
 Administration has a separate fleet overview, inventory and activity log.
 
-**Agents** also reads `GET /api/workspace/streams` with the same member
-session and CSRF protection. The upstream request uses only the member
-credential and the fixed `GET /v1/workspace/streams` path. Each project
+**Agents** also reads `GET /api/workspace` with `X-Cells-View: streams`
+and the same member session and CSRF protection. The gateway must pass
+this header through unchanged. Omitting it selects the original inventory.
+The portal rejects other values and duplicate headers. Both views use
+`Cache-Control: no-store` and `Vary: x-cells-view`.
+The upstream uses the member credential and the fixed `GET /v1/workspace/streams` path. Each project
 shows a receipt, revision, expiry and total across its rules. A confirmed
 receipt can have an unknown count. A zero is an observed idle project.
 Neither grant controls nor endpoint details are exposed. Upgrade the
@@ -36,11 +39,14 @@ provider integration or runner permission is needed.
 **Rollout order** matters. Deploy the controller first with the old roster.
 Verify the member endpoint, then link only reviewed dedicated runners with
 no task grant using `compute_owner`. Check the mapping before deploying
-the portal and enabling the two authenticated workspace reads on the member gateway.
+the portal. The existing exact workspace GET path serves both views.
+Keep subpaths and controller endpoints off the public gateway.
 An older upstream's refusal leaves compute unavailable and tasks accessible.
-An owner mismatch closes the browser workspace. For rollback, withdraw the route,
-revert the portal, restore the roster without the new field, then revert
-the controller. An old controller rejects a roster containing that field.
+An owner mismatch closes the browser workspace. To roll back stream
+visibility, revert the portal before the controller. Keep the inventory
+route in place. Only when removing the entire member workspace should
+you withdraw that route and remove the roster mapping before switching
+to a controller that predates `compute_owner`.
 
 **Tasks** groups the current page by what needs attention, what is in
 progress and what finished. Choose a project in the sidebar or the phone

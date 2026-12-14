@@ -97,6 +97,8 @@ workspace_data = [
     ]),
 ]
 workspace_status = 200
+workspace_views = []
+strip_streams_view = False
 streams_status = 200
 streams_age = 0
 streams_ttl = 90
@@ -117,6 +119,10 @@ def intercept(route):
         errors.append(req.url)
         return route.abort()
     assert "authorization" not in req.headers
+    view = req.headers.get("x-cells-view")
+    if view is not None:
+        assert path == "/api/workspace" and view == "streams"
+        assert urlsplit(req.frame.url).fragment == "agents"
     if path in ["/", "/work"]:
         return route.fulfill(
             path=DIST / "work.html", headers={"Content-Security-Policy": CSP}
@@ -144,10 +150,13 @@ def intercept(route):
     assert signed_in and req.method == "GET"
     assert req.headers["x-cells-csrf"] == "fixture"
     if path == "/api/workspace":
-        assert req.method == "GET" and not urlsplit(req.url).query
-        return route.fulfill(status=workspace_status, json=dict(observed_at=int(time.time()), agents=workspace_data))
-    if path == "/api/workspace/streams":
         assert req.url == ORIGIN + path and req.post_data is None
+        workspace_views.append(view)
+        if view is None or strip_streams_view:
+            return route.fulfill(
+                status=workspace_status,
+                json=dict(observed_at=int(time.time()), agents=workspace_data),
+            )
         at = int(time.time()) - streams_age
         agents = [
             dict(name="api-builder", projects=[dict(p, expires_at=at+streams_ttl) for p in stream_projects]),
@@ -287,17 +296,21 @@ with sync_playwright() as pw:
     sample.update(observed_at=int(time.time()), expires_at=int(time.time())+300)
     refresh.click()
     expect(page.locator(".machine-list .power-state")).to_have_text("Stopped")
-    assert "/api/workspace/streams" not in requests
+    assert workspace_views and all(view is None for view in workspace_views)
     nav.get_by_role("link", name="Agents").click()
     expect(page.locator(".runner-title")).to_have_count(2)
-    workspace_data[0]["used"] = 3
-    refresh = page.get_by_role("button", name="Refresh workspace")
-    refresh.click()
-    expect(page.get_by_text("1 other reservation", exact=False)).to_be_visible()
     panel = page.get_by_role("region", name="Project connections for api-builder")
     counts = panel.locator(".stream-count")
-    expect(counts).to_have_text(["0 established TCP streams", "5 established TCP streams",
-                                 "Unknown stream count", "Unknown stream count"])
+    initial_counts = [
+        "0 established TCP streams", "5 established TCP streams",
+        "Unknown stream count", "Unknown stream count",
+    ]
+    expect(counts).to_have_text(initial_counts)
+    assert "streams" in workspace_views
+    workspace_data[0]["used"] = 3
+    refresh.click()
+    expect(page.get_by_text("1 other reservation", exact=False)).to_be_visible()
+    expect(counts).to_have_text(initial_counts)
     expect(panel.locator(".open-receipt")).to_have_text([
         "Open receipt confirmed", "Open receipt confirmed", "Open receipt unconfirmed",
         "Open receipt confirmed"])
@@ -313,12 +326,22 @@ with sync_playwright() as pw:
     def unavailable():
         refresh.click()
         expect(panel.locator(".connections-unknown")).to_be_visible()
-        expect(counts).to_have_count(0)
+        expect(page.locator(".stream-count")).to_have_count(0)
         expect(page.locator(".runner-title")).to_have_count(2)
 
     def recovered():
         refresh.click()
         expect(counts).to_have_count(4)
+
+    # An intermediary drops X-Cells-View after the browser sends it. The
+    # resulting 200 inventory response must clear all previous stream counts.
+    workspace_views.clear()
+    strip_streams_view = True
+    unavailable()
+    assert None in workspace_views and "streams" in workspace_views
+    strip_streams_view = False
+    recovered()
+    expect(counts).to_have_text(initial_counts)
 
     streams_status = 503
     unavailable()

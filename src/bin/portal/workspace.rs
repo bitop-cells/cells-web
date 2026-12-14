@@ -148,13 +148,29 @@ fn checked(reply: Value, owner: &str, now: u64) -> Result<Value, StatusCode> {
     .map_err(|_| StatusCode::BAD_GATEWAY)
 }
 
-pub(super) async fn read(State(app): State<Shared>, h: HeaderMap) -> Reply {
-    member_read(app, h, "/v1/workspace/observed", checked).await
+pub(super) async fn read(State(app): State<Shared>, method: Method, h: HeaderMap) -> Response {
+    // The gateway allows only the exact workspace path. An absent selector
+    // preserves the original inventory read. Reject ambiguous selectors even
+    // if the proxy combined them into one comma-separated field.
+    // Validate the selector before authentication so a signed-out gateway
+    // check can detect a stripped header (400 for invalid, 401 for absent).
+    const VIEW: &str = "x-cells-view";
+    let result = match single(&h, VIEW) {
+        None if !h.contains_key(VIEW) => {
+            member_read(app, h, "/v1/workspace/observed", checked).await
+        }
+        Some("streams") if method == Method::GET => {
+            member_read(app, h, "/v1/workspace/streams", streams::checked).await
+        }
+        Some("streams") => Err(StatusCode::METHOD_NOT_ALLOWED),
+        _ => Err(StatusCode::BAD_REQUEST),
+    };
+    ([("vary", VIEW)], result).into_response()
 }
 
-// Both workspace routes bind a fixed path and its validator at the call site.
+// Both views bind a fixed path and its validator at the call site.
 // A browser cannot supply the controller path or choose a credential.
-pub(super) async fn member_read(
+async fn member_read(
     app: Shared,
     h: HeaderMap,
     path: &'static str,
