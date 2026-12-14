@@ -1,3 +1,4 @@
+import { linkedTask } from "./returnLink";
 import { Workspace, Navigation, section } from "./workspace";
 import { Spaces } from "../space";
 import { portalRequest } from "../session";
@@ -37,7 +38,6 @@ import {
   elapsed,
   matches,
   loadTasks,
-  linkedTask,
   duration,
   facets,
   submissionLabel,

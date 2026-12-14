@@ -10,7 +10,8 @@ import "@fontsource-variable/geist-mono";
 import { portalRequest } from "../session";
 import { Brand, Login, loginError } from "./brand";
 import { Work } from "./work";
-import { session, type Session, Unavailable, restoreLink } from "./tasks";
+import { session, type Session, Unavailable } from "./tasks";
+import { restoreLink } from "./returnLink";
 import "./style.css";
 
 type LocalSession = Session & { deadline: number };

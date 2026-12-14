@@ -10,7 +10,10 @@ cargo test --locked --quiet
 npm test
 node tests/boundaries.mjs
 python3 -B tests/test_compute_fixture.py
-[[ ${1:-full} == full ]] || exit 0
+if [[ ${1:-full} == fast ]]; then
+  node_modules/.bin/tsc --noEmit
+  exit 0
+fi
 python3 -B deploy/test_portal_release.py
 cargo clippy --locked --all-targets -- -D warnings
 node_modules/.bin/prettier --check ui index.html work.html vite.config.ts tests/boundaries.mjs
