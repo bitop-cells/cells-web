@@ -1,7 +1,31 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-case "${1:-full}" in fast|full) ;; *) echo 'usage: ./check [fast|full]' >&2; exit 2 ;; esac
+case "${1:-full}" in
+  fast|full) ;;
+  stack)
+    # Require the direct API probes. A missing dependency must never turn
+    # a release run into the smaller simulator-only suite.
+    : "${CELLS_TEST_PG_IMAGE:?Set a trusted local PostgreSQL 18 image ID}"
+    : "${CELLS_TEST_HYBRID_CURL:?Set the absolute path to curl with X25519MLKEM768 support}"
+    [[ "$CELLS_TEST_HYBRID_CURL" = /* && -x "$CELLS_TEST_HYBRID_CURL" ]] || {
+      echo 'CELLS_TEST_HYBRID_CURL must point to an executable' >&2; exit 2;
+    }
+    unset CELLS_TEST_PLANNER CELLS_TEST_LARGE_PROJECT CELLS_TEST_PROJECT
+    export CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$PWD/target/stack" CELLS_TEST_STACK_BUILD=1
+    (cd ../cells-controller && cargo build --locked --features pg --bin cells-controller)
+    (cd ../cells-agent && cargo build --locked --bin cells-link)
+    (cd ../cells-mcp && cargo build --locked --all-features --bin cells-mcp)
+    cargo build --locked --bins
+    dist=$(mktemp -d)
+    trap 'rm -rf "$dist"' EXIT
+    npm run build -- --outDir "$dist"
+    export CELLS_TEST_MCP=1 CELLS_TEST_SANDBOX=1 CELLS_TEST_COMPUTE=1
+    export CELLS_TEST_TASKS=1 CELLS_TEST_PORTAL=1 CELLS_TEST_DIST="$dist"
+    python3 -Bu tests/stack.py
+    exit 0 ;;
+  *) echo 'usage: ./check [fast|full|stack]' >&2; exit 2 ;;
+esac
 for dep in cells-core; do
   [[ -f "../$dep/Cargo.toml" ]] || { echo "Missing sibling ../$dep" >&2; exit 1; }
 done

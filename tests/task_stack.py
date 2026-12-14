@@ -1,5 +1,7 @@
 """Submit and quit. Only then start the separate executor and reconnect."""
 
+from stack_binary import stack_binary
+
 import hashlib
 import json
 import secrets
@@ -127,7 +129,7 @@ def prepare(tmp, root, env, accounts, provision):
         )
         plan = json.loads(
             sp.check_output(
-                [root / "cells-mcp/target/debug/cells-mcp", "task-plan"],
+                [stack_binary(root, "cells-mcp", "cells-mcp"), "task-plan"],
                 env=dict(
                     env, CELLS_PROJECT_DIR=str(directory), CELLS_RUNNER_PRINCIPAL=runner
                 ),
@@ -237,7 +239,7 @@ def verify_tasks(tmp, root, env, plan, api, open_mcp, sql, cleanup, stop, simula
     assert call("list_cell_tasks", {"before": other}) == {"tasks": []}
     assert len(call("list_cell_tasks")["tasks"]) == 2
     close()
-    binary = root / "cells-mcp/target/debug/cells-mcp"
+    binary = stack_binary(root, "cells-mcp", "cells-mcp")
     journal = tmp / "executor"
     worker_env = dict(
         env,
@@ -494,7 +496,7 @@ def verify_service(tmp, root, env, api, open_mcp, sql, stop, other, simulation, 
             CELLS_TASK_STEP_SECONDS="60",
         )
         worker = sp.Popen(
-            [root / "cells-mcp/target/debug/cells-mcp", "task-worker"],
+            [stack_binary(root, "cells-mcp", "cells-mcp"), "task-worker"],
             env=config,
             cwd=tmp,
         )
@@ -588,7 +590,7 @@ def verify_service(tmp, root, env, api, open_mcp, sql, stop, other, simulation, 
 
 def verify_extended_lease(tmp, root, env, api, open_mcp, sql, stop, other, simulation):
     """Supervised 7200-second offline plan with network=none and short script."""
-    binary = root / "cells-mcp/target/debug/cells-mcp"
+    binary = stack_binary(root, "cells-mcp", "cells-mcp")
     send, proc = open_mcp(submitter="agent-five")
     number = 2
 

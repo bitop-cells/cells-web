@@ -183,6 +183,23 @@ link and SQL are real. VM lifecycle and disk receipts are simulated.
 The fixture can run alongside the task and portal tests below using the
 sandbox build, which includes the workspace feature.
 
+### Verify the combined compute stack
+
+For one repeatable run, set `CELLS_TEST_PG_IMAGE` as above and
+`CELLS_TEST_HYBRID_CURL` to the absolute path to a curl with TLS 1.3 and
+X25519MLKEM768 support. With Cargo dependencies cached, run
+`./check stack`. The command builds the controller, link, web binaries
+and all-feature MCP under `target/stack`, then runs Chromium with a
+temporary frontend export. Existing debug clients and `dist` stay intact.
+The first build takes longer. Subsequent runs reuse the isolated target.
+
+This includes task submission, portal, sandbox and compute coverage with
+direct HTTPS checks. The test restarts its own controller to withdraw
+internet and project approvals. It checks that a linked runner can still
+disconnect an existing project after withdrawal. It exercises real
+PostgreSQL and container processes, with simulated VM networking.
+The pinned archive and large-transfer fixtures remain separate.
+
 Set `CELLS_TEST_COMPUTE=1` with the sandbox build to exercise two
 dedicated runners and three simultaneous Cells. This option runs on its
 own or alongside `CELLS_TEST_SANDBOX=1`. The controller, PostgreSQL and

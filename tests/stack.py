@@ -1,7 +1,10 @@
 """Ephemeral loopback controller/PG/paired console. Only the Linux VM supervisor is simulated."""
 
+from stack_binary import stack_binary
+
 import contextlib
 import datetime as dt
+import errno
 import fcntl
 import hashlib
 import http.client
@@ -40,7 +43,15 @@ os.umask(0o077)
 
 def port(n=0):
     with socket.socket() as s:
-        s.bind(("127.0.0.1", n))
+        try:
+            s.bind(("127.0.0.1", n))
+        except OSError as exc:
+            if not n or exc.errno != errno.EADDRINUSE:
+                raise
+            raise SystemExit(
+                f"Loopback port {n} is busy. Run one stack at a time and "
+                "leave ports 7841 and 5432 free. No service was stopped."
+            ) from None
         return "127.0.0.1:" + str(s.getsockname()[1])
 
 
@@ -479,7 +490,7 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
 
     def launch_controller():
         controller = sp.Popen(
-            [root / "cells-controller/target/debug/cells-controller"],
+            [stack_binary(root, "cells-controller", "cells-controller")],
             cwd=d,
             env=dict(
                 env,
@@ -506,7 +517,7 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         return controller
 
     controller = launch_controller()
-    child = sp.Popen([root / "cells-agent/target/debug/cells-link"], env=env, cwd=d)
+    child = sp.Popen([stack_binary(root, "cells-agent", "cells-link")], env=env, cwd=d)
     cleanup.callback(stop, child)
     master, slave = pty.openpty()
     cleanup.callback(os.close, master)
@@ -516,7 +527,7 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         (tmp / "dist").symlink_to(Path(os.environ["CELLS_TEST_DIST"]).resolve())
         console_root = tmp
     console = sp.Popen(
-        [root / "cells-web/target/debug/cells-web"],
+        [stack_binary(root, "cells-web", "cells-web")],
         cwd=console_root,
         stdin=slave,
         preexec_fn=attach,  # noqa: PLW1509 - attach the TTY before starting any threads
@@ -552,7 +563,7 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         extra_env=None,
         expect_error=False,
     ):
-        binary = root / "cells-mcp/target/debug/cells-mcp"
+        binary = stack_binary(root, "cells-mcp", "cells-mcp")
         settings = dict(
             env,
             CELLS_API_ADDRESS=address,

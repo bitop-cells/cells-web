@@ -1,4 +1,6 @@
 """Fault injection against disposable identities, SQL and worker processes only."""
+
+from stack_binary import stack_binary
 import contextlib
 import threading
 import json
@@ -68,7 +70,7 @@ def lost_replies(api, worker, drops=None):
 
 
 def verify_faults(tmp, root, env, api, open_mcp, sql, stop):
-    binary = root / "cells-mcp/target/debug/cells-mcp"
+    binary = stack_binary(root, "cells-mcp", "cells-mcp")
     source = tmp / "plan-one"
     wrong = tmp / "mismatched-plan"
     shutil.copytree(source, wrong)

@@ -1,5 +1,7 @@
 """Optional supervised run of a separately verified offline planner bundle."""
 
+from stack_binary import stack_binary
+
 import hashlib
 import json
 import os
@@ -24,7 +26,7 @@ def settings(tmp, env, api):
 def provision_plan(root, tmp, env, accounts, provision):
     plan = json.loads(
         sp.check_output(
-            [root / "cells-mcp/target/debug/cells-mcp", "task-plan"],
+            [stack_binary(root, "cells-mcp", "cells-mcp"), "task-plan"],
             env=settings(tmp, env, "127.0.0.1:1"),
         )
     )
@@ -68,7 +70,7 @@ def verify(root, tmp, env, api, open_mcp, sql, stop, plan):
     proc.stdin.close()
     assert proc.wait(timeout=6) == 0
     executor = sp.Popen(
-        [root / "cells-mcp/target/debug/cells-mcp", "task-worker"],
+        [stack_binary(root, "cells-mcp", "cells-mcp"), "task-worker"],
         env=settings(tmp, env, api),
         cwd=tmp,
     )

@@ -1,5 +1,7 @@
 """Loopback-only signed OIDC and ingress fixtures. All portal requests use real binaries."""
 
+from stack_binary import stack_binary
+
 import base64
 import datetime as dt
 import hashlib
@@ -278,7 +280,7 @@ def verify_portal(tmp, root, env, api, task_id, other, cleanup, stop, port, sql)
     )
     (tmp / "portal.json").write_text(json.dumps(config))
     proc = sp.Popen(
-        [root / "cells-web/target/debug/cells-portal"],
+        [stack_binary(root, "cells-web", "cells-portal")],
         cwd=tmp,
         env=dict(
             env, CELLS_PORTAL_CONFIG=str(tmp / "portal.json"), CELLS_API_ADDRESS=api
