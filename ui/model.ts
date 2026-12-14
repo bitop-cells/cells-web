@@ -105,6 +105,18 @@ export function total(hosts: Host[], key: Resource) {
     pool: hosts.reduce((a, h) => a + h.pool![key], 0),
   };
 }
+// Reserved share of the reported pool. Unknown when any host cannot report,
+// because a missing reading does not mean the resources are free.
+export function reserved(hosts: Host[], key: Resource) {
+  if (!hosts.length || hosts.some((h) => !h.pool || !h.available || h.error))
+    return null;
+  const pool = hosts.reduce((a, h) => a + h.pool![key], 0);
+  const used = hosts.reduce(
+    (a, h) => a + Math.max(0, h.pool![key] - h.available![key]),
+    0,
+  );
+  return { used, pool, share: pool ? used / pool : 0 };
+}
 export const sizes = {
   nano: [1, 512, 1],
   micro: [1, 1024, 4],

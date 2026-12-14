@@ -187,8 +187,8 @@ export function Login({ message }: { message: string | null }) {
         <div className="prompt">
           <h1>Welcome to Cells</h1>
           <p>
-            Follow your agents’ work, check progress and review results from
-            your projects.
+            See your agents, their Cells and the results of runs across your
+            projects.
           </p>
           {message && (
             <p className="alert" role="alert">

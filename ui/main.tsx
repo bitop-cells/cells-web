@@ -15,15 +15,18 @@ import {
   Sun,
   Terminal,
   Command,
+  ShieldCheck,
+  Eye,
+  ChevronRight,
 } from "lucide-react";
 import { overview, account, cell, type Account, fetchData } from "./model";
-import { Home, Inventory, Details, Status } from "./fleet";
+import { Inventory, Details, Status } from "./fleet";
+import { Overview } from "./overview";
 import "@fontsource-variable/geist";
 import "@fontsource-variable/geist-mono";
 import "./style.css";
 
-import { pages, Sidebar, Tabs } from "./navigation";
-import { Tasks } from "./activity";
+import { pages, Sidebar, roleName, initials } from "./navigation";
 import { recentRequests } from "./serviceActivity";
 import { Charts, useHistory } from "./history";
 import { api, signOut, minutesLeft, remoteFleet, beginFleet } from "./session";
@@ -155,12 +158,26 @@ function App({ me }: { me: Account }) {
   useEffect(() => {
     document.title = heading + " · Bitop Cells";
   }, [heading]);
-  const initials = me.principal
-    .split("-")
-    .map((p) => p[0])
-    .join("")
-    .toUpperCase()
-    .slice(0, 2);
+  const role = roleName(
+    me.role === "manager" ? me.fleet_role : undefined,
+    manager,
+  );
+  const Scope = manager ? ShieldCheck : Eye;
+  const scope = (
+    <span className={"scope" + (manager ? "" : " readonly")} title={role}>
+      <Scope />
+      <span className="long">{role}</span>
+      <span className="short">
+        {!manager
+          ? "Read-only"
+          : operator
+            ? "Operator"
+            : me.fleet_role
+              ? "Admin"
+              : "Manager"}
+      </span>
+    </span>
+  );
   const incomplete =
     data && (data.cells === null || data.hosts.some((h) => h.error));
   const actions =
@@ -205,6 +222,7 @@ function App({ me }: { me: Account }) {
                 Bitop Cells
               </a>
             )}
+            {scope}
           </div>
           <button
             className="lookup"
@@ -244,7 +262,7 @@ function App({ me }: { me: Account }) {
               aria-label="Console account"
               onClick={() => open("account")}
             >
-              {initials || "…"}
+              {initials(me.principal)}
             </button>
           </div>
         </header>
@@ -261,14 +279,23 @@ function App({ me }: { me: Account }) {
           close={() => {
             if (matchMedia("(max-width: 820px)").matches) setNav(false);
           }}
-          manager={manager}
           services={services}
-          fleetRole={me.role === "manager" ? me.fleet_role : undefined}
+          principal={me.principal}
+          detail={
+            manager
+              ? "Session ends in " + minutesLeft() + " min"
+              : "Local console"
+          }
           account={() => open("account")}
         />
         <div className="work">
-          <Tabs path={path || "overview"} data={data} />
           <main>
+            {id && (
+              <nav className="crumbs" aria-label="Breadcrumb">
+                <a href={"#" + page}>{title}</a>
+                <ChevronRight />
+              </nav>
+            )}
             <div className="row intro">
               <div className="inline">
                 <h1>{heading}</h1>
@@ -362,18 +389,17 @@ function App({ me }: { me: Account }) {
               (id ? (
                 <Details page={page} id={id} data={detail ?? data} />
               ) : page === "overview" ? (
-                <Home data={data}>
+                <Overview data={data}>
                   <Charts
                     hosts={data.hosts}
                     history={history}
                     end={info.dataUpdatedAt}
                   />
-                </Home>
+                </Overview>
               ) : (
                 <Inventory page={page} key={page} data={data} />
               ))}
           </main>
-          {!listed && data && <Tasks events={data.events} />}
         </div>
       </div>
       {panel && (

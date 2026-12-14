@@ -2,6 +2,7 @@
 
 import os
 import random
+import re
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -144,6 +145,36 @@ with sync_playwright() as playwright:
     pair()
     nav = page.get_by_role("navigation", name="Fleet navigation")
     assert not service_reads
+
+    def region(name):
+        return page.get_by_role("region", name=name, exact=True)
+
+    # The overview leads with availability and links every item to its source.
+    expect(page.locator("header .scope")).to_contain_text("Fleet manager")
+    expect(page.get_by_role("navigation", name="Open views")).to_have_count(0)
+    expect(region("Recent tasks")).to_have_count(0)
+    for section in ("Monitor", "Resources", "Access"):
+        expect(nav.get_by_role("heading", name=section)).to_be_visible()
+    hosts_panel = region("Host availability")
+    expect(hosts_panel.get_by_role("link", name=HOST)).to_have_attribute("href", "#hosts/" + HOST)
+    expect(hosts_panel).to_contain_text("Accepting")
+    expect(page.locator(".kpi").first).to_contain_text("1 / 1")
+    attention = region("Needs attention")
+    expect(attention.get_by_role("link")).to_have_count(1)
+    expect(attention.get_by_role("link", name="fetch unconfirmed")).to_have_attribute("href", "#activity/" + f"{3:032x}")
+    expect(region("Active Cells")).to_contain_text("No Cells are running.")
+    feed = region("Recent activity")
+    expect(feed.locator("li")).to_have_count(4)
+    expect(feed.locator("li a").first).to_have_attribute("href", "#activity/" + f"{4:032x}")
+    expect(feed).to_contain_text("In progress")
+    expect(region("Capacity by pool").get_by_role("link", name="test")).to_have_attribute("href", "#pools/test:local:test")
+    for width in [1440, 1024, 768, 390, 320]:
+        page.set_viewport_size({"width": width, "height": 900})
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), width
+        assert page.evaluate("[...document.querySelectorAll('.panel,.kpis')].every(e => e.scrollWidth <= e.clientWidth + 1)"), width
+        if os.environ.get("CELLS_OVERVIEW_CAPTURES"):
+            page.screenshot(path=Path(os.environ["CELLS_OVERVIEW_CAPTURES"]) / f"overview-{width}.png", full_page=True)
+    page.set_viewport_size({"width": 1440, "height": 900})
     service_rows = [
         dict(cell_id=CELL, host=HOST, port=3001, access="unused", expires_at=int(time.time())+160),
         dict(cell_id="c-"+"2"*32, host=HOST, port=8080, access="consumed", expires_at=int(time.time())+180),
@@ -331,6 +362,12 @@ with sync_playwright() as playwright:
     expect(button("Create Cell")).to_be_disabled()
     expect(button("Start Cell")).to_be_enabled()
     page.goto(ORIGIN + "#overview")
+    # Unknown capacity stays unknown and the unreachable host leads.
+    expect(region("Active Cells")).to_contain_text("Inventory incomplete")
+    expect(region("Needs attention").get_by_role("link", name="offline")).to_have_attribute("href", "#hosts/offline")
+    expect(region("Host availability").locator("li").first).to_contain_text("Unavailable")
+    expect(page.locator(".kpi").nth(2)).to_contain_text("Unknown")
+    expect(page.locator(".meter.unknown")).not_to_have_count(0)
     button("Search fleet").click()
     page.locator("dialog input").fill(CELL)
     page.get_by_text("Check owner").click()
@@ -339,6 +376,11 @@ with sync_playwright() as playwright:
     viewer = True
     page.reload()
     button("Plan Cell").wait_for()
+    expect(page.locator("header .scope")).to_contain_text("Read-only viewer")
+    expect(nav.get_by_role("heading", name="Access")).to_have_count(0)
+    page.goto(ORIGIN + "#overview")
+    expect(region("Host availability")).to_be_visible()
+    expect(page.get_by_role("button", name=re.compile("Drain|Start|Delete"))).to_have_count(0)
     expect(nav.get_by_role("link", name="Services")).to_have_count(0)
     page.goto(ORIGIN+"#services")
     expect(page).to_have_url(ORIGIN+"#overview")

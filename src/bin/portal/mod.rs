@@ -1,6 +1,7 @@
 mod fleet;
 mod identity;
 mod session;
+mod workspace;
 
 use axum::{
     Json, Router,
@@ -327,6 +328,7 @@ fn router(app: Shared, dist: PathBuf) -> Router {
         .route("/api/tasks", get(list))
         .route("/api/tasks/{id}", get(detail))
         .route("/api/tasks/before/{id}", get(older))
+        .route("/api/workspace", get(workspace::read))
         .layer(middleware::from_fn_with_state(app.clone(), protect))
         .with_state(app)
 }

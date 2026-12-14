@@ -1,7 +1,6 @@
 import { Events, verbs } from "./activity";
 import { useState } from "react";
 import {
-  ArrowUpRight,
   Box,
   Cpu,
   HardDrive,
@@ -77,21 +76,16 @@ export function Status({ good, label }: { good: boolean; label: string }) {
     </span>
   );
 }
+export const hostState = (h: Host) =>
+  h.error
+    ? "Unavailable"
+    : h.draining
+      ? "Draining"
+      : h.accepting
+        ? "Accepting"
+        : "Paused";
 function HostStatus({ host: h }: { host: Host }) {
-  return (
-    <Status
-      good={h.accepting}
-      label={
-        h.error
-          ? "Unavailable"
-          : h.draining
-            ? "Draining"
-            : h.accepting
-              ? "Accepting"
-              : "Paused"
-      }
-    />
-  );
+  return <Status good={h.accepting} label={hostState(h)} />;
 }
 function Hosts({ hosts }: { hosts: Host[] }) {
   return (
@@ -262,39 +256,6 @@ export function Cells({ cells }: { cells: Cell[] | null }) {
 }
 function Head({ title }: { title: string }) {
   return <h2 className="section">{title}</h2>;
-}
-export function Home({
-  data,
-  children,
-}: {
-  data: Fleet;
-  children: React.ReactNode;
-}) {
-  const [view, setView] = useState(data.cells?.length ? "cells" : "hosts");
-  return (
-    <>
-      <Capacity hosts={data.hosts} />
-      {children}
-      <div className="switcher">
-        {["cells", "hosts"].map((k) => (
-          <button key={k} aria-pressed={view === k} onClick={() => setView(k)}>
-            {k === "hosts" ? "Hosts" : "Cells"}{" "}
-            <small>
-              {k === "hosts" ? data.hosts.length : (data.cells?.length ?? "—")}
-            </small>
-          </button>
-        ))}
-        <a href={"#" + view}>
-          View all <ArrowUpRight />
-        </a>
-      </div>
-      {view === "hosts" ? (
-        <Hosts hosts={data.hosts} />
-      ) : (
-        <Cells cells={data.cells} />
-      )}
-    </>
-  );
 }
 export function Inventory({ page, data }: { page: string; data: Fleet }) {
   const [term, setTerm] = useState("");

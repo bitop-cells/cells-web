@@ -10,7 +10,26 @@ routes. An explicit fleet mapping enables the separate Administration
 workspace. Neither workspace accepts guest commands or raw file requests. A browser cannot choose an owner or supply
 an upstream identity. Files in the web distribution must be public assets.
 
-**My work** groups the current page by what needs attention, what is in
+**My work** opens on Overview. The map groups assigned Cells by agent.
+Lines show ownership. Cells supports search and Agents shows quota usage,
+including reservations without a confirmed sandbox assignment. Members
+can copy a Cell ID and ask the agent for live status. The browser reads
+only assignment metadata from GET /api/workspace with the member session
+and CSRF header. No host, guest output or command access is included.
+The portal checks the owner and session again before sending the result.
+The view hides assignments if refreshing fails or data ages past 35 seconds.
+Administration has a separate fleet overview, inventory and activity log.
+
+**Rollout order** matters. Deploy the controller first with the old roster.
+Verify the member endpoint, then link only reviewed dedicated runners with
+no task grant using `compute_owner`. Check the mapping before deploying
+the portal and enabling exactly GET /api/workspace on the member gateway.
+An older upstream's refusal leaves compute unavailable and tasks accessible.
+An owner mismatch closes the browser workspace. For rollback, withdraw the route,
+revert the portal, restore the roster without the new field, then revert
+the controller. An old controller rejects a roster containing that field.
+
+**Tasks** groups the current page by what needs attention, what is in
 progress and what finished. Choose a project in the sidebar or the phone
 picker. By default search, project names and counts use the current page.
 Filters persist while paging and reset on reload. Submission time includes

@@ -1,12 +1,7 @@
-import { useState } from "react";
 import {
   Activity,
-  ArrowUpRight,
   Box,
   Check,
-  ChevronDown,
-  ChevronUp,
-  ListChecks,
   Terminal,
   Camera,
   Square,
@@ -17,7 +12,7 @@ import {
   Clock,
 } from "lucide-react";
 import type { Operation } from "./model";
-function relative(start: number) {
+export function relative(start: number) {
   const s = Math.max(0, Math.floor(Date.now() / 1000) - start);
   return s < 60
     ? s + "s ago"
@@ -106,33 +101,5 @@ export function Events({ events }: { events: Operation[] }) {
         </tbody>
       </table>
     </div>
-  );
-}
-export function Tasks({ events }: { events: Operation[] }) {
-  const [expanded, setExpanded] = useState(
-    () =>
-      localStorage.getItem("tasks") === "open" ||
-      (localStorage.getItem("tasks") !== "closed" &&
-        window.innerHeight >= 680 &&
-        window.innerWidth > 620),
-  );
-  function toggle() {
-    localStorage.setItem("tasks", expanded ? "closed" : "open");
-    setExpanded(!expanded);
-  }
-  return (
-    <section className="tasks" aria-label="Recent tasks">
-      <div className="row">
-        <button onClick={toggle} aria-expanded={expanded}>
-          <ListChecks />
-          Recent tasks <small>{events.length}</small>
-          {expanded ? <ChevronDown /> : <ChevronUp />}
-        </button>
-        <a href="#activity">
-          Activity <ArrowUpRight />
-        </a>
-      </div>
-      {expanded && <Events events={events} />}
-    </section>
   );
 }

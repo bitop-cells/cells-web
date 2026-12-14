@@ -1,5 +1,13 @@
 import { it, expect } from "vitest";
-import { total, overview, fits, lease, validName, type Host } from "./model";
+import {
+  total,
+  reserved,
+  overview,
+  fits,
+  lease,
+  validName,
+  type Host,
+} from "./model";
 const pool = { vcpu: 2, memory_mib: 6144, scratch_gib: 48 };
 const h: Host = {
   host: "abc",
@@ -53,4 +61,18 @@ it("keeps user input a single safe CLI label", () => {
 it("does not infer deletion from the client clock", () => {
   expect(lease(2, 3000)).toBe("Due for expiry");
   expect(lease(64, 4000)).toBe("1m");
+});
+it("reports reservations only when every host reports", () => {
+  const busy = { ...h, available: { ...pool, vcpu: 0.5 } };
+  expect(reserved([h, busy], "vcpu")).toEqual({
+    used: 1.5,
+    pool: 4,
+    share: 0.375,
+  });
+  // Paused hosts still hold their reservations.
+  expect(reserved([{ ...busy, accepting: false }], "vcpu")?.used).toBe(1.5);
+  expect(
+    reserved([h, { host: "x", accepting: false, error: "offline" }], "vcpu"),
+  ).toBeNull();
+  expect(reserved([], "vcpu")).toBeNull();
 });

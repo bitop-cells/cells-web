@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
   Activity,
   Box,
@@ -9,8 +9,6 @@ import {
   Network,
   Plug,
   Server,
-  ShieldCheck,
-  X,
 } from "lucide-react";
 import { groupBy, poolLink } from "./fleet";
 import type { Fleet } from "./model";
@@ -21,6 +19,12 @@ export const pages = [
   ["pools", "Pools", Layers3],
   ["activity", "Activity", Activity],
   ["services", "Services", Plug],
+] as const;
+// Grouped for the sidebar. Every page belongs to exactly one section.
+const sections = [
+  ["Monitor", ["overview", "activity"]],
+  ["Resources", ["cells", "hosts", "pools"]],
+  ["Access", ["services"]],
 ] as const;
 // Services stay out of every menu unless the account may read them.
 export const pagesFor = (services: boolean) =>
@@ -107,24 +111,34 @@ function Tree({ data, path }: { data: Fleet; path: string }) {
     </div>
   );
 }
+export function roleName(fleetRole?: "operator" | "admin", manager = true) {
+  return fleetRole === "admin"
+    ? "Platform admin"
+    : fleetRole === "operator"
+      ? "Fleet operator"
+      : manager
+        ? "Fleet manager"
+        : "Read-only viewer";
+}
 export function Sidebar({
   path,
   data,
   close,
-  manager,
   services,
-  fleetRole,
+  principal,
+  detail,
   account,
 }: {
   path: string;
   data?: Fleet;
   close: () => void;
-  manager: boolean;
   services: boolean;
-  fleetRole?: "operator" | "admin";
+  principal: string;
+  detail: string;
   account: () => void;
 }) {
   const [treeOpen, setTreeOpen] = useState(false);
+  const allowed = pagesFor(services);
   return (
     <aside
       id="inventory"
@@ -133,115 +147,86 @@ export function Sidebar({
       }}
     >
       <nav aria-label="Fleet navigation">
-        {pagesFor(services).map(([key, name, Icon]) => (
-          <div key={key}>
-            <div className="nav-row">
-              <a
-                href={"#" + key}
-                aria-current={
-                  path === key
-                    ? "page"
-                    : path.startsWith(key + "/") &&
-                        !(treeOpen && (key === "hosts" || key === "cells"))
-                      ? "location"
-                      : undefined
-                }
-              >
-                <Icon />
-                {name}
-                {data && (key === "cells" || key === "hosts") && (
-                  <small>{data[key]?.length ?? "—"}</small>
-                )}
-              </a>
-              {data && key === "hosts" && (
-                <button
-                  className="tree-toggle"
-                  aria-label="Host hierarchy"
-                  title={
-                    treeOpen ? "Hide host hierarchy" : "Show host hierarchy"
-                  }
-                  aria-controls="host-hierarchy"
-                  aria-expanded={treeOpen}
-                  onClick={() => setTreeOpen((open) => !open)}
-                >
-                  <ChevronRight />
-                </button>
-              )}
+        {sections.map(([section, keys]) => {
+          const items = allowed.filter((p) =>
+            (keys as readonly string[]).includes(p[0]),
+          );
+          if (!items.length) return null;
+          return (
+            <div className="nav-section" key={section}>
+              <h2>{section}</h2>
+              {items.map(([key, name, Icon]) => (
+                <div key={key}>
+                  <div className="nav-row">
+                    <a
+                      href={"#" + key}
+                      aria-current={
+                        path === key
+                          ? "page"
+                          : path.startsWith(key + "/") &&
+                              !(
+                                treeOpen &&
+                                (key === "hosts" || key === "cells")
+                              )
+                            ? "location"
+                            : undefined
+                      }
+                    >
+                      <Icon />
+                      {name}
+                      {data && (key === "cells" || key === "hosts") && (
+                        <small>{data[key]?.length ?? "—"}</small>
+                      )}
+                    </a>
+                    {data && key === "hosts" && (
+                      <button
+                        className="tree-toggle"
+                        aria-label="Host hierarchy"
+                        title={
+                          treeOpen
+                            ? "Hide host hierarchy"
+                            : "Show host hierarchy"
+                        }
+                        aria-controls="host-hierarchy"
+                        aria-expanded={treeOpen}
+                        onClick={() => setTreeOpen((open) => !open)}
+                      >
+                        <ChevronRight />
+                      </button>
+                    )}
+                  </div>
+                  {key === "hosts" && data && (
+                    <div id="host-hierarchy" hidden={!treeOpen}>
+                      <Tree data={data} path={path} />
+                    </div>
+                  )}
+                </div>
+              ))}
             </div>
-            {key === "hosts" && data && (
-              <div id="host-hierarchy" hidden={!treeOpen}>
-                <Tree data={data} path={path} />
-              </div>
-            )}
-          </div>
-        ))}
+          );
+        })}
       </nav>
-      <button className="account" onClick={account}>
-        <ShieldCheck />
-        {fleetRole === "operator"
-          ? "Fleet operator"
-          : fleetRole === "admin"
-            ? "Fleet administrator"
-            : manager
-              ? "Fleet manager"
-              : "Read-only viewer"}
+      <button
+        className="account"
+        aria-label="Console account"
+        onClick={account}
+      >
+        <span className="avatar" aria-hidden="true">
+          {initials(principal)}
+        </span>
+        <span className="who">
+          {principal}
+          <small>{detail}</small>
+        </span>
         <ChevronRight />
       </button>
     </aside>
   );
 }
-function tabName(path: string, data?: Fleet) {
-  const [key, id] = path.split("/");
-  const [, , Icon] = pages.find((p) => p[0] === key) ?? pages[0];
-  const name = !id
-    ? pages.find((p) => p[0] === key)?.[1]
-    : key === "pools"
-      ? id.split(":").at(-1)
-      : key === "hosts"
-        ? data?.hosts.find((h) => h.host === id)?.hostname
-        : key === "cells"
-          ? data?.cells?.find((c) => c.id === id)?.name
-          : "Task " + id.slice(0, 6);
-  return { Icon, label: name || id?.slice(0, 14) || "Overview" };
-}
-export function Tabs({ path, data }: { path: string; data?: Fleet }) {
-  const [tabs, setTabs] = useState(["overview"]);
-  useEffect(() => {
-    setTabs((old) => (old.includes(path) ? old : [...old, path]));
-  }, [path]);
-  useEffect(() => {
-    document
-      .querySelector(".tabs [aria-current]")
-      ?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [tabs, path]);
-  function remove(tab: string, index: number) {
-    if (tab === path) location.hash = tabs[index - 1];
-    setTabs((old) => old.filter((t) => t !== tab));
-  }
-  return (
-    <nav className="tabs" aria-label="Open views">
-      {tabs.map((tab, i) => {
-        const { label, Icon } = tabName(tab, data);
-        return (
-          <div key={tab} className={tab === path ? "active" : ""}>
-            <a
-              href={"#" + tab}
-              aria-current={tab === path ? "page" : undefined}
-            >
-              <Icon />
-              {label}
-            </a>
-            {i > 0 && (
-              <button
-                aria-label={"Close " + label}
-                onClick={() => remove(tab, i)}
-              >
-                <X />
-              </button>
-            )}
-          </div>
-        );
-      })}
-    </nav>
-  );
-}
+export const initials = (principal: string) =>
+  principal
+    .split("-")
+    .map((p) => p[0])
+    .join("")
+    .toUpperCase()
+    .slice(0, 2) || "…";

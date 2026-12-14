@@ -85,6 +85,18 @@ session_ttl = 1800
 session_fault = None
 
 
+workspace_data = [
+    dict(name="api-builder", quota=3, used=2, cells=[
+        dict(id="c-"+"a"*32, name="sandbox-02a34bde8922", created_at=NOW-144),
+        dict(id="c-"+"b"*32, name="sandbox-9e2f48c191af", created_at=NOW-1836),
+    ]),
+    dict(name="review", quota=2, used=1, cells=[
+        dict(id="c-"+"c"*32, name="sandbox-af28c6215d51", created_at=NOW-757),
+    ]),
+]
+workspace_status = 200
+
+
 def intercept(route):
     req = route.request
     path = urlsplit(req.url).path
@@ -119,6 +131,9 @@ def intercept(route):
         return route.fulfill(status=204)
     assert signed_in and req.method == "GET"
     assert req.headers["x-cells-csrf"] == "fixture"
+    if path == "/api/workspace":
+        assert req.method == "GET" and not urlsplit(req.url).query
+        return route.fulfill(status=workspace_status, json=dict(observed_at=int(time.time()), agents=workspace_data))
     if path in history_pages:
         data = history_pages[path]
         if data is None:
@@ -192,6 +207,52 @@ with sync_playwright() as pw:
     expect(page.get_by_role("alert")).to_contain_text("doesn’t have access")
     signed_in = True
     page.goto(ORIGIN + "/work")
+    nav = page.get_by_role("navigation", name="Personal workspace")
+    expect(page.get_by_role("heading", name="My work")).to_be_visible()
+    expect(page.locator(".cell-node")).to_have_count(3)
+    expect(page.locator(".task-shortcut")).to_have_count(5)
+    widths("overview")
+    page.emulate_media(color_scheme="dark")
+    widths("overview-dark")
+    page.emulate_media(color_scheme="light")
+    page.get_by_label("Filter compute by agent").select_option("review")
+    expect(page.locator(".cell-node")).to_have_count(1)
+    page.locator(".cell-node").click()
+    inspector = page.get_by_role("dialog", name="Cell details")
+    expect(inspector).to_contain_text("sandbox_status")
+    expect(inspector).to_contain_text("c-"+"c"*32)
+    widths("inspector")
+    page.keyboard.press("Escape")
+    expect(inspector).to_have_count(0)
+    page.get_by_role("button", name="List", exact=True).click()
+    expect(page.locator(".machine-list details")).to_have_count(1)
+    page.get_by_label("Filter compute by agent").select_option("")
+    expect(page.locator(".machine-list details")).to_have_count(3)
+    page.get_by_role("button", name="Map", exact=True).click()
+    expect(page.locator(".cell-node")).to_have_count(3)
+    nav.get_by_role("link", name="Cells").click()
+    page.get_by_role("searchbox").fill("9e2f48")
+    expect(page.locator(".machine-list details")).to_have_count(1)
+    page.locator(".machine-list summary").click()
+    page.get_by_role("button", name="Copy ID").click()
+    assert page.evaluate("navigator.clipboard.readText()") == "c-"+"b"*32
+    widths("cell-assignment")
+    nav.get_by_role("link", name="Agents").click()
+    expect(page.locator(".runner-title")).to_have_count(2)
+    workspace_data[0]["used"] = 3
+    refresh = page.get_by_role("button", name="Refresh workspace")
+    refresh.click()
+    expect(page.get_by_text("1 other reservation", exact=False)).to_be_visible()
+    widths("agents")
+    workspace_status = 503
+    refresh.click()
+    expect(page.get_by_role("alert")).to_contain_text("inventory unavailable")
+    expect(page.locator(".runner-title")).to_have_count(0)
+    workspace_status = 200
+    workspace_data.clear()
+    refresh.click()
+    expect(page.get_by_text("No compute agents linked")).to_be_visible()
+    nav.get_by_role("link", name="Tasks", exact=True).click()
     rows = page.locator("li.row")
     project_list = page.get_by_role("navigation", name="Projects")
     picker = page.get_by_label("Project", exact=True)
@@ -209,7 +270,7 @@ with sync_playwright() as pw:
     expect(rows.last).to_contain_text("Documentation")
     expect(rows.first.locator(".took")).to_have_text("10s")
     expect(rows.nth(3).locator(".took")).to_have_count(0)
-    expect(page.get_by_role("heading", name="My work")).to_be_visible()
+    expect(page.get_by_role("heading", name="Tasks", exact=True)).to_be_visible()
     # More tasks exist on another page, so every count is scoped to this one.
     expect(page.locator(".heading p")).to_contain_text("3 tasks need attention and 1 task is in progress on this page")
     choices = project_list.get_by_role("button")
@@ -375,7 +436,8 @@ with sync_playwright() as pw:
     expect(rows).to_have_count(0)
     response = 200
     page.clock.install()
-    page.goto(ORIGIN + "/work")
+    page.reload()
+    nav.get_by_role("link", name="Tasks", exact=True).click()
     build = rows.get_by_role("button", name="Linux build", exact=False)
     build.click()
     output = page.get_by_role("region", name="Latest output from build.sh")
@@ -558,6 +620,7 @@ with sync_playwright() as pw:
     expect(picker).to_have_count(0)
     # Replacing a session in another tab must revoke an idle snapshot too.
     page.reload()
+    nav.get_by_role("link", name="Tasks", exact=True).click()
     expect(rows).to_have_count(6)
     history.click()
     expect(rows).to_have_count(10)
@@ -571,6 +634,7 @@ with sync_playwright() as pw:
     session_csrf = "fixture"
     for fault in ("invalid", "unavailable", "offline"):
         page.reload()
+        nav.get_by_role("link", name="Tasks", exact=True).click()
         history.click()
         expect(rows).to_have_count(10)
         session_fault = fault
@@ -582,6 +646,7 @@ with sync_playwright() as pw:
     # A later check reporting more time cannot extend this login.
     session_ttl = 22
     page.reload()
+    nav.get_by_role("link", name="Tasks", exact=True).click()
     expect(rows).to_have_count(6)
     session_ttl = 1800
     history.click()
@@ -599,6 +664,7 @@ with sync_playwright() as pw:
     print("PASS: bounded history, cross-page filters, refresh and denial")
     TASKS.clear()
     page.reload()
+    nav.get_by_role("link", name="Tasks", exact=True).click()
     expect(page.get_by_text("No tasks yet")).to_be_visible()
     page.get_by_role("button", name="Sign out").click()
     expect(login).to_be_visible()

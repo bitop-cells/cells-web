@@ -1,3 +1,4 @@
+import { Workspace, Navigation, section } from "./workspace";
 import { Spaces } from "../space";
 import { portalRequest } from "../session";
 import { useState, useEffect, useRef } from "react";
@@ -178,9 +179,11 @@ function Row({
 }
 
 export function Work({ me, signOut }: { me: Session; signOut: () => void }) {
+  const [page, setPage] = useState(section);
   const [linked, setLinked] = useState(linkedTask);
   useEffect(() => {
     const navigate = () => {
+      setPage(section());
       setLinked(linkedTask());
       window.scrollTo(0, 0);
     };
@@ -192,7 +195,7 @@ export function Work({ me, signOut }: { me: Session; signOut: () => void }) {
   const [archive, setArchive] = useState<Archive | null>(null);
   const tasks = useQuery({
     // History replaces the live list, but session expiry still applies.
-    enabled: !linked && !archive,
+    enabled: page === "tasks" && !linked && !archive,
     queryKey: ["tasks", before],
     queryFn: ({ signal }) => loadTasks(me.csrf, signal, before),
   });
@@ -323,8 +326,9 @@ export function Work({ me, signOut }: { me: Session; signOut: () => void }) {
   return (
     <>
       <header>
-        <div className={"wrap bar" + (linked ? " narrow" : "")}>
+        <div className="wrap bar">
           {me.fleet_role ? <Spaces /> : <Brand />}
+          <Navigation page={page} />
           <div className="identity">
             <span className="avatar" aria-hidden="true">
               {initials}
@@ -345,17 +349,19 @@ export function Work({ me, signOut }: { me: Session; signOut: () => void }) {
       <main className={"wrap work" + (linked ? " narrow" : "")}>
         {linked ? (
           <section className="permalink">
-            <a href="#">
+            <a href="#tasks">
               <ArrowLeft size={16} />
               Back to My work
             </a>
             <TaskDetails key={linked} id={linked} csrf={me.csrf} />
           </section>
+        ) : page !== "tasks" ? (
+          <Workspace csrf={me.csrf} page={page} />
         ) : (
           <>
             <section className="heading">
               <div>
-                <h1>My work</h1>
+                <h1>Tasks</h1>
                 <p>
                   {archive && !snapshot ? (
                     "Task history"

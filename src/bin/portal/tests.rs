@@ -147,6 +147,7 @@ impl Tasks for Controller {
                 Ok(json!({"principal":self.0,"kind":"user","role":"member","task_owner":self.0}))
             }
             "/v1/tasks" => Ok(json!({"task_owner":self.0,"tasks":[self.0]})),
+            "/v1/workspace" => Ok(workspace(self.0, now())),
             _ if path == format!("/v1/tasks/{TASK}") => {
                 Ok(json!({"task_owner":"alice","task_id":TASK}))
             }
@@ -166,6 +167,12 @@ impl App {
         Self::with_grant(None).await
     }
     async fn with_grant(grant: Option<Arc<fleet::Fleet>>) -> Self {
+        Self::with_tasks(grant, |p| Box::new(Controller(p))).await
+    }
+    async fn with_tasks(
+        grant: Option<Arc<fleet::Fleet>>,
+        tasks: impl Fn(&'static str) -> Box<dyn Tasks>,
+    ) -> Self {
         let issuer = Arc::new(Issuer::default());
         let provider = Provider::discover(
             ISSUER,
@@ -184,7 +191,7 @@ impl App {
                     Arc::new(Member {
                         fleet: if p == "alice" { grant.clone() } else { None },
                         principal: p.into(),
-                        tasks: Box::new(Controller(p)),
+                        tasks: tasks(p),
                     }),
                 )
             })
@@ -800,4 +807,237 @@ async fn admin_service_inventory_fails_closed_on_identity_session_and_data() {
     assert_eq!(stale.status(), 401);
     assert!(to_bytes(stale.into_body(), 4096).await.unwrap().is_empty());
     assert_eq!(app.call(SERVICES, &cookie, &[csrf]).await.status(), 401);
+}
+
+const WORKSPACE: &str = "/api/workspace";
+fn workspace(owner: &str, observed_at: u64) -> Value {
+    json!({"task_owner":owner,"observed_at":observed_at,"agents":[
+        {"name":format!("{owner}-agent"),"quota":1,"used":2,"cells":[
+            {"id":format!("c-{}","a".repeat(32)),"name":"sandbox-0123456789ab","created_at":observed_at - 30},
+        ]},
+    ]})
+}
+fn stripped(mut reply: Value) -> Value {
+    reply.as_object_mut().unwrap().remove("task_owner").unwrap();
+    reply
+}
+#[derive(Default)]
+struct Desk {
+    legacy: Mutex<bool>,
+    reply: Mutex<Option<Value>>,
+    during: Mutex<Option<Hook>>,
+    reads: Mutex<Vec<String>>,
+}
+struct DeskTasks(&'static str, Arc<Desk>);
+#[async_trait::async_trait]
+impl Tasks for DeskTasks {
+    async fn get(&self, path: &str) -> Result<Value, StatusCode> {
+        self.1
+            .reads
+            .lock()
+            .unwrap()
+            .push(format!("{}:{path}", self.0));
+        match path {
+            "/v1/me" => {
+                Ok(json!({"principal":self.0,"kind":"user","role":"member","task_owner":self.0}))
+            }
+            "/v1/workspace" => {
+                if *self.1.legacy.lock().unwrap() {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+                if let Some(hook) = self.1.during.lock().unwrap().take() {
+                    hook();
+                }
+                let reply = self.1.reply.lock().unwrap().clone();
+                Ok(reply.unwrap_or_else(|| workspace(self.0, now())))
+            }
+            _ => panic!("request outside the member workspace"),
+        }
+    }
+}
+impl Desk {
+    async fn app() -> (App, Arc<Self>) {
+        let desk = Arc::new(Self::default());
+        let shared = desk.clone();
+        let app = App::with_tasks(None, move |p| Box::new(DeskTasks(p, shared.clone()))).await;
+        (app, desk)
+    }
+    fn take_reads(&self) -> Vec<String> {
+        std::mem::take(&mut *self.reads.lock().unwrap())
+    }
+}
+
+#[tokio::test]
+async fn member_reads_only_their_own_workspace_behind_the_session() {
+    let (app, desk) = Desk::app().await;
+    assert_eq!(app.call(WORKSPACE, "", &[]).await.status(), 401);
+    let (alice, token, _) = sign_in(&app, "alice").await;
+    let (bob, bob_token, _) = sign_in(&app, "bob").await;
+    desk.take_reads();
+    let csrf = ("x-cells-csrf", token.as_str());
+    let got = body(app.call(WORKSPACE, &alice, &[csrf]).await).await;
+    let expected = stripped(workspace("alice", got["observed_at"].as_u64().unwrap()));
+    assert_eq!(got, expected);
+    assert_eq!(desk.take_reads(), ["alice:/v1/workspace"]);
+    assert_eq!(app.call(WORKSPACE, &alice, &[]).await.status(), 403);
+    let got = body(
+        app.call(WORKSPACE, &bob, &[("x-cells-csrf", &bob_token)])
+            .await,
+    )
+    .await;
+    assert_eq!(got["agents"][0]["name"], "bob-agent");
+    assert_eq!(desk.take_reads(), ["bob:/v1/workspace"]);
+
+    // Nothing below reaches the controller.
+    for (cookie, headers) in [
+        ("", vec![csrf]),
+        (alice.as_str(), vec![("x-cells-csrf", bob_token.as_str())]),
+        (alice.as_str(), vec![csrf, csrf]),
+        ("", vec![("x-authentik-username", "alice")]),
+        (bob.as_str(), vec![csrf]),
+    ] {
+        assert_eq!(app.call(WORKSPACE, cookie, &headers).await.status(), 401);
+    }
+    assert_eq!(
+        app.call(WORKSPACE, &format!("{alice}; {bob}"), &[])
+            .await
+            .status(),
+        401
+    );
+    for headers in [
+        vec![csrf, ("sec-fetch-site", "cross-site")],
+        vec![csrf, ("origin", "https://evil.example.test")],
+        vec![csrf, ("host", "attacker.example.test")],
+    ] {
+        assert_eq!(app.call(WORKSPACE, &alice, &headers).await.status(), 403);
+    }
+    for path in [
+        format!("{WORKSPACE}?owner=bob"),
+        format!("{WORKSPACE}?"),
+        format!("{WORKSPACE}/bob"),
+        "/api/workspaces".into(),
+    ] {
+        assert!(matches!(
+            app.call(&path, &alice, &[csrf]).await.status().as_u16(),
+            403 | 404
+        ));
+    }
+    let request = |method: Method, length: Option<&str>, chunked: bool, content: &'static str| {
+        let mut req = hyper::Request::builder()
+            .uri(WORKSPACE)
+            .method(method)
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .header("cookie", &alice)
+            .header(csrf.0, csrf.1);
+        if let Some(length) = length {
+            req = req.header("content-length", length);
+        }
+        if chunked {
+            req = req.header("transfer-encoding", "chunked");
+        }
+        req.body(Body::from(content)).unwrap()
+    };
+    for req in [
+        request(Method::GET, Some("2"), false, "{}"),
+        request(Method::GET, None, true, "{}"),
+        request(Method::GET, Some("0"), true, ""),
+    ] {
+        assert_eq!(app.routes.clone().oneshot(req).await.unwrap().status(), 400);
+    }
+    for method in [Method::POST, Method::PUT, Method::DELETE] {
+        let req = request(method, None, false, "");
+        assert_eq!(app.routes.clone().oneshot(req).await.unwrap().status(), 405);
+    }
+    assert!(desk.take_reads().is_empty());
+    let req = request(Method::GET, Some("0"), false, "");
+    assert_eq!(app.routes.clone().oneshot(req).await.unwrap().status(), 200);
+    assert_eq!(desk.take_reads(), ["alice:/v1/workspace"]);
+}
+
+#[tokio::test]
+async fn member_workspace_fails_closed_on_owner_data_and_session() {
+    let (app, desk) = Desk::app().await;
+    let (alice, token, _) = sign_in(&app, "alice").await;
+    let csrf = ("x-cells-csrf", token.as_str());
+    *desk.legacy.lock().unwrap() = true;
+    assert_eq!(app.call(WORKSPACE, &alice, &[csrf]).await.status(), 503);
+    *desk.legacy.lock().unwrap() = false;
+    let set = |reply: Value| *desk.reply.lock().unwrap() = Some(reply);
+
+    // Another member's snapshot is never shown, even well formed.
+    for owner in ["bob", "alice-agent", ""] {
+        set(workspace(owner, now()));
+        let got = app.call(WORKSPACE, &alice, &[csrf]).await;
+        assert_eq!(got.status(), 403, "{owner}");
+        assert!(to_bytes(got.into_body(), 4096).await.unwrap().is_empty());
+    }
+    let mut extra = workspace("alice", now());
+    extra["agents"][0]["cells"][0]["host"] = json!("worker");
+    let mut bad_name = workspace("alice", now());
+    bad_name["agents"][0]["cells"][0]["name"] = json!("sandbox-0123");
+    let mut bad_quota = workspace("alice", now());
+    bad_quota["agents"][0]["quota"] = json!(9);
+    let mut many = workspace("alice", now());
+    many["agents"][0]["cells"] = json!(vec![many["agents"][0]["cells"][0].clone(); 9]);
+    let mut unowned = workspace("alice", now());
+    unowned.as_object_mut().unwrap().remove("task_owner");
+    for reply in [
+        workspace("alice", now() - 3600),
+        workspace("alice", now() + 3600),
+        extra,
+        bad_name,
+        bad_quota,
+        many,
+        unowned,
+        json!({"error":"offline"}),
+        json!([]),
+    ] {
+        set(reply.clone());
+        let got = app.call(WORKSPACE, &alice, &[csrf]).await;
+        assert_eq!(got.status(), 502, "{reply}");
+        assert!(to_bytes(got.into_body(), 4096).await.unwrap().is_empty());
+    }
+    // A lowered quota below the reserved and listed count is still current data.
+    let mut lowered = workspace("alice", now());
+    lowered["agents"][0]["used"] = json!(5);
+    set(lowered.clone());
+    assert_eq!(
+        body(app.call(WORKSPACE, &alice, &[csrf]).await).await,
+        stripped(lowered)
+    );
+    *desk.reply.lock().unwrap() = None;
+    desk.take_reads();
+
+    // Another tab signs out while the reply is in flight.
+    let state = app.state.clone();
+    let mut headers = HeaderMap::new();
+    headers.insert("cookie", alice.parse().unwrap());
+    headers.insert("x-cells-csrf", token.parse().unwrap());
+    *desk.during.lock().unwrap() = Some(Box::new(move || {
+        state.sessions.lock().unwrap().logout(&headers).unwrap()
+    }));
+    let stale = app.call(WORKSPACE, &alice, &[csrf]).await;
+    assert_eq!(stale.status(), 401);
+    assert!(to_bytes(stale.into_body(), 4096).await.unwrap().is_empty());
+    assert_eq!(app.call(WORKSPACE, &alice, &[csrf]).await.status(), 401);
+    assert_eq!(desk.take_reads(), ["alice:/v1/workspace"]);
+}
+
+#[tokio::test]
+async fn fleet_grant_reads_workspace_only_through_the_member_credential() {
+    let registry = Registry::new();
+    let (app, _tmp) = registry.app(fleet::Role::Admin).await;
+    let (admin, token, info) = sign_in(&app, "admin").await;
+    assert_eq!(info["fleet_role"], "admin");
+    registry.take_reads();
+    let got = body(
+        app.call(WORKSPACE, &admin, &[("x-cells-csrf", &token)])
+            .await,
+    )
+    .await;
+    assert_eq!(got["agents"][0]["name"], "alice-agent");
+    assert!(got.get("task_owner").is_none());
+    // The fleet manager certificate is never used for the member workspace.
+    assert!(registry.take_reads().is_empty());
 }

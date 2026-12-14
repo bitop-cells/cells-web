@@ -317,6 +317,22 @@ def verify_portal(tmp, root, env, api, task_id, other, cleanup, stop, port, sql)
                 page.close()
                 continue
             expect(page.get_by_role("heading", name="My work")).to_be_visible()
+            if os.environ.get("CELLS_TEST_COMPUTE") == "1":
+                expect(page.locator(".owner-node")).to_have_count(1)
+                expect(page.locator(".owner-node")).to_contain_text("compute-" + subject)
+                scope = page.evaluate("""async () => {
+                    const session = await (await fetch('/api/session')).json();
+                    const headers = {'X-Cells-CSRF':session.csrf};
+                    const data = await (await fetch('/api/workspace',{headers})).json();
+                    return [Object.keys(data).sort(), data.agents,
+                        (await fetch('/api/workspace')).status,
+                        (await fetch('/api/workspace?owner=other',{headers})).status];
+                }""")
+                assert scope == [["agents", "observed_at"], [
+                    dict(name="compute-" + subject, quota=2, used=0, cells=[])], 403, 403], scope
+            else:
+                expect(page.get_by_text("No compute agents linked")).to_be_visible()
+            page.get_by_role("navigation", name="Personal workspace").get_by_role("link", name="Tasks", exact=True).click()
             if subject == "one":
                 rows = page.locator("li.row")
                 expect(rows).to_have_count(4)

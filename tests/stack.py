@@ -445,6 +445,9 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         compute_task_worker = prepare_compute(
             tmp, env, accounts, provision, durable=durable
         )
+        if durable:
+            for person in ("one", "two"):
+                accounts["compute-" + person]["compute_owner"] = "member-" + person
     (ctrl / "accounts.json").write_text(json.dumps(accounts))
     (tmp / "sites").write_text(
         json.dumps(

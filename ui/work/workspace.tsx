@@ -1,0 +1,571 @@
+import { useEffect, useState, useRef } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { z } from "zod";
+import {
+  ArrowRight,
+  X,
+  ChevronRight,
+  Workflow,
+  List,
+  Bot,
+  Box,
+  Boxes,
+  Check,
+  ChevronDown,
+  CircleAlert,
+  ClipboardList,
+  Copy,
+  LayoutGrid,
+  RefreshCw,
+  Search,
+  Terminal,
+} from "lucide-react";
+import { portalRequest } from "../session";
+import {
+  dateLabel,
+  elapsed,
+  group,
+  loadTasks,
+  states,
+  Unavailable,
+} from "./tasks";
+import "./workspace.css";
+
+const sections = [
+  ["overview", "Overview", LayoutGrid],
+  ["cells", "Cells", Box],
+  ["agents", "Agents", Bot],
+  ["tasks", "Tasks", ClipboardList],
+] as const;
+type Page = (typeof sections)[number][0];
+export function section(): Page {
+  if (location.hash.startsWith("#task/")) return "tasks";
+  return sections.find(([id]) => location.hash === "#" + id)?.[0] ?? "overview";
+}
+
+export function Navigation({ page }: { page: Page }) {
+  return (
+    <nav className="personal-nav" aria-label="Personal workspace">
+      {sections.map(([id, title, Icon]) => (
+        <a
+          key={id}
+          href={"#" + id}
+          aria-current={page === id ? "page" : undefined}
+        >
+          <Icon size={16} />
+          {title}
+        </a>
+      ))}
+    </nav>
+  );
+}
+
+const epoch = z.int().positive().max(253402300799);
+const cell = z.strictObject({
+  id: z.string().regex(/^c-[a-f0-9]{32}$/),
+  name: z.string().regex(/^sandbox-[a-f0-9]{12}$/),
+  created_at: epoch,
+});
+const agent = z
+  .strictObject({
+    name: z.string().regex(/^[a-z](?:[a-z0-9-]{0,30}[a-z0-9])?$/),
+    quota: z.int().min(1).max(8),
+    used: z.int().nonnegative(),
+    cells: z.array(cell).max(8),
+  })
+  .refine((a) => a.used >= a.cells.length);
+export const workspace = z
+  .strictObject({ observed_at: epoch, agents: z.array(agent).max(32) })
+  .refine((data) => {
+    const names = new Set(data.agents.map((a) => a.name));
+    const cells = data.agents.flatMap((a) => a.cells);
+    return (
+      names.size === data.agents.length &&
+      new Set(cells.map((c) => c.id)).size === cells.length &&
+      new Set(cells.map((c) => c.name)).size === cells.length &&
+      cells.every((c) => c.created_at <= data.observed_at)
+    );
+  });
+type Agent = z.infer<typeof agent>;
+type Cell = z.infer<typeof cell> & { agent: string };
+
+function CopyId({ id }: { id: string }) {
+  const [label, setLabel] = useState("Copy ID");
+  return (
+    <button
+      onClick={async () => {
+        try {
+          await navigator.clipboard.writeText(id);
+          setLabel("Copied");
+        } catch {
+          setLabel("Select the ID to copy");
+        }
+      }}
+    >
+      {label === "Copied" ? <Check size={14} /> : <Copy size={14} />}
+      {label}
+    </button>
+  );
+}
+
+function Machines({ cells }: { cells: Cell[] }) {
+  return (
+    <div className="machine-list">
+      {cells.map((c) => (
+        <details key={c.id}>
+          <summary>
+            <span className="machine-glyph">
+              <Box size={21} />
+            </span>
+            <span className="machine-name">
+              <b>{c.name}</b>
+              <span>
+                <Bot size={14} />
+                {c.agent}
+              </span>
+            </span>
+            <span className="assignment">Assigned</span>
+            <span className="created" title={dateLabel(c.created_at)}>
+              {elapsed(c.created_at)}
+            </span>
+            <ChevronDown size={16} />
+          </summary>
+          <div className="machine-info">
+            <div>
+              <code>{c.id}</code>
+              <CopyId id={c.id} />
+            </div>
+            <p>
+              Created {dateLabel(c.created_at)}. An assignment can include a
+              stopped Cell.
+            </p>
+            <p>
+              Ask {c.agent} to check the current state, generation and lease
+              with <code>sandbox_status</code>.
+            </p>
+          </div>
+        </details>
+      ))}
+    </div>
+  );
+}
+
+function Agents({ agents, expanded }: { agents: Agent[]; expanded: boolean }) {
+  return (
+    <div className="runner-list">
+      {agents.map((a) => {
+        const outstanding = a.used - a.cells.length;
+        return (
+          <article key={a.name}>
+            <div className="runner-title">
+              <Bot size={19} />
+              <b>{a.name}</b>
+              <span>
+                {a.used} / {a.quota} used
+              </span>
+            </div>
+            <div className="slots" aria-hidden="true">
+              {Array.from({ length: a.quota }, (_, i) => (
+                <i key={i} className={i < a.used ? "taken" : ""} />
+              ))}
+            </div>
+            {outstanding > 0 && (
+              <p className="reserve">
+                <CircleAlert size={14} />
+                {outstanding} other reservation{outstanding === 1 ? "" : "s"}.
+                Check with the runner before launching again.
+              </p>
+            )}
+            {expanded &&
+              (a.cells.length ? (
+                <Machines
+                  cells={a.cells.map((c) => ({ ...c, agent: a.name }))}
+                />
+              ) : (
+                <p>No assigned Cells</p>
+              ))}
+          </article>
+        );
+      })}
+    </div>
+  );
+}
+
+function Recent({ csrf }: { csrf: string }) {
+  const tasks = useQuery({
+    queryKey: ["tasks", undefined],
+    queryFn: ({ signal }) => loadTasks(csrf, signal),
+    networkMode: "always",
+  });
+  const recent = tasks.data?.tasks
+    .slice()
+    .sort((a, b) => b.updated_at - a.updated_at)
+    .slice(0, 5);
+  return (
+    <section className="cloud-panel recent-work">
+      <div className="panel-heading">
+        <h2>Recent tasks</h2>
+        <a href="#tasks">
+          All tasks
+          <ArrowRight size={15} />
+        </a>
+      </div>
+      {tasks.isError ? (
+        <p role="alert">Task updates unavailable.</p>
+      ) : !recent ? (
+        <p>Checking tasks…</p>
+      ) : !recent.length ? (
+        <p>No tasks yet</p>
+      ) : (
+        recent.map((t) => (
+          <a
+            className="task-shortcut"
+            href={"#task/" + t.task_id}
+            key={t.task_id}
+          >
+            <span className={"signal " + group(t) + " " + t.state} />
+            <b>{t.project}</b>
+            <span>{t.agent}</span>
+            <span>{states[t.state]}</span>
+            <time>{elapsed(t.updated_at)}</time>
+            <ArrowRight size={15} />
+          </a>
+        ))
+      )}
+    </section>
+  );
+}
+
+function Inspector({ cell, close }: { cell: Cell; close: () => void }) {
+  const panel = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const dialog = panel.current!;
+    dialog.showModal();
+    return () => dialog.close();
+  }, []);
+  return (
+    <dialog
+      className="inspector"
+      ref={panel}
+      aria-label="Cell details"
+      onCancel={close}
+      onClick={(e) => {
+        if (e.target === panel.current) close();
+      }}
+    >
+      <div>
+        <div className="panel-heading">
+          <h2>Cell details</h2>
+          <button aria-label="Close Cell details" onClick={close}>
+            <X size={18} />
+          </button>
+        </div>
+        <div className="inspect-body">
+          <Box size={26} />
+          <h3>{cell.name}</h3>
+          <dl>
+            <dt>Assigned to</dt>
+            <dd>{cell.agent}</dd>
+            <dt>Created</dt>
+            <dd>{dateLabel(cell.created_at)}</dd>
+            <dt>Cell ID</dt>
+            <dd>
+              <code>{cell.id}</code>
+            </dd>
+          </dl>
+          <CopyId id={cell.id} />
+          <h4>Check this machine</h4>
+          <p>
+            The controller records the assignment even when a Cell is stopped.
+            Ask {cell.agent} to run <code>sandbox_status</code> to confirm its
+            current state, generation and lease.
+          </p>
+          <pre>{JSON.stringify({ cell_id: cell.id }, null, 2)}</pre>
+        </div>
+      </div>
+    </dialog>
+  );
+}
+
+function Ownership({ agents }: { agents: Agent[] }) {
+  const [filter, setFilter] = useState("");
+  const [mode, setMode] = useState<"map" | "list">("map");
+  const [selected, select] = useState<string>();
+  const filtered = agents.filter((a) => !filter || a.name === filter);
+  const cells = filtered.flatMap((a) =>
+    a.cells.map((c) => ({ ...c, agent: a.name })),
+  );
+  const current = cells.find((c) => c.id === selected);
+  useEffect(() => {
+    if (!current) select(undefined);
+  }, [current?.id]);
+  const used = filtered.reduce((n, a) => n + a.used, 0);
+  const quota = filtered.reduce((n, a) => n + a.quota, 0);
+  return (
+    <section className="cloud-panel compute-map" aria-label="Cell ownership">
+      <div className="panel-heading">
+        <div className="choose-agent">
+          <Bot size={17} />
+          <select
+            aria-label="Filter compute by agent"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+          >
+            <option value="">All agents</option>
+            {filter && !filtered.length && (
+              <option value={filter}>{filter} (unlinked)</option>
+            )}
+            {agents.map((a) => (
+              <option value={a.name} key={a.name}>
+                {a.name}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div
+          className="map-controls"
+          role="group"
+          aria-label="View assignments"
+        >
+          <button aria-pressed={mode === "map"} onClick={() => setMode("map")}>
+            <Workflow size={15} />
+            Map
+          </button>
+          <button
+            aria-pressed={mode === "list"}
+            onClick={() => setMode("list")}
+          >
+            <List size={16} />
+            List
+          </button>
+        </div>
+      </div>
+      {!filtered.length ? (
+        <p>That agent is no longer linked.</p>
+      ) : mode === "list" ? (
+        cells.length ? (
+          <Machines cells={cells} />
+        ) : (
+          <p>No assigned Cells</p>
+        )
+      ) : (
+        <div className="ownership-canvas">
+          {filtered.map((a) => (
+            <div className="map-branch" key={a.name}>
+              <div className="owner-node">
+                <div className="runner-title">
+                  <span className="node-icon">
+                    <Bot size={21} />
+                  </span>
+                  <div>
+                    <small>Compute agent</small>
+                    <b>{a.name}</b>
+                  </div>
+                </div>
+                <div className="slots" aria-hidden="true">
+                  {Array.from({ length: a.quota }, (_, i) => (
+                    <i key={i} className={i < a.used ? "taken" : ""} />
+                  ))}
+                </div>
+                <span>
+                  {a.used} of {a.quota} slots used
+                </span>
+                {a.used > a.cells.length && (
+                  <p className="reserve">
+                    {a.used - a.cells.length} other reservation
+                    {a.used - a.cells.length === 1 ? "" : "s"}
+                  </p>
+                )}
+              </div>
+              <div className="owned">
+                {a.cells.length ? (
+                  a.cells.map((c) => (
+                    <div key={c.id} className="destination">
+                      <button
+                        className="cell-node"
+                        onClick={() => select(c.id)}
+                      >
+                        <span className="node-icon">
+                          <Box size={20} />
+                        </span>
+                        <span>
+                          <b>{c.name}</b>
+                          <small>
+                            Assigned · Created{" "}
+                            {elapsed(c.created_at).toLowerCase()}
+                          </small>
+                        </span>
+                        <ChevronRight size={16} />
+                      </button>
+                    </div>
+                  ))
+                ) : (
+                  <div className="destination empty-node">
+                    <div>
+                      <Terminal size={19} />
+                      <b>No assigned Cells</b>
+                      <p>
+                        {a.used
+                          ? "Check the runner before retrying a launch."
+                          : "Ask your agent to launch a Linux VM when needed."}
+                      </p>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="map-caption">
+        <span>
+          {cells.length} assigned {cells.length === 1 ? "Cell" : "Cells"} ·{" "}
+          {used} / {quota} slots used
+        </span>
+        {mode === "map" && <span>Lines show ownership</span>}
+        <a href="#cells">
+          Find a Cell
+          <ArrowRight size={14} />
+        </a>
+      </div>
+      {current && <Inspector cell={current} close={() => select(undefined)} />}
+    </section>
+  );
+}
+
+export function Workspace({
+  csrf,
+  page,
+}: {
+  csrf: string;
+  page: Exclude<Page, "tasks">;
+}) {
+  const [search, setSearch] = useState("");
+  const [clock, setClock] = useState(Date.now);
+  useEffect(() => {
+    const t = setInterval(() => setClock(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+  useEffect(() => setSearch(""), [page]);
+  const query = useQuery({
+    queryKey: ["workspace"],
+    networkMode: "always",
+    retry: false,
+    queryFn: async ({ signal }) => {
+      const response = await portalRequest({ csrf, workspace: true }, signal);
+      if (!response.ok) throw new Unavailable(response.status);
+      return workspace.parse(await response.json());
+    },
+  });
+  const view =
+    query.isError || clock - query.dataUpdatedAt > 35000
+      ? undefined
+      : query.data;
+  const home = page === "overview";
+  const agents = view?.agents ?? [];
+  const cells = agents
+    .flatMap((a) => a.cells.map((c) => ({ ...c, agent: a.name })))
+    .sort((a, b) => b.created_at - a.created_at);
+  const term = search.toLowerCase().trim();
+  const filtered = cells.filter((c) =>
+    [c.name, c.agent, c.id].some((s) => s.includes(term)),
+  );
+  const matched = agents.filter((a) => a.name.includes(term));
+  return (
+    <div className="cloud">
+      <div className="cloud-top">
+        <div>
+          <h1>{home ? "My work" : page === "cells" ? "Cells" : "Agents"}</h1>
+          <p>
+            {home
+              ? "Compute assigned to your agents."
+              : page === "cells"
+                ? "Recorded assignments across your compute agents."
+                : "Dedicated compute runners linked to your account."}
+          </p>
+        </div>
+        <div className="sync-line">
+          {view && (
+            <span>
+              Updated {new Date(view.observed_at * 1000).toLocaleTimeString()}
+            </span>
+          )}
+          <button
+            aria-label="Refresh workspace"
+            disabled={query.isFetching}
+            onClick={() => query.refetch()}
+          >
+            <RefreshCw size={15} />
+            Refresh
+          </button>
+        </div>
+      </div>
+      {!view ? (
+        query.isPending ? (
+          <p role="status">Checking assignments…</p>
+        ) : (
+          <p className="cloud-warning" role="alert">
+            <CircleAlert size={17} />
+            Compute inventory unavailable. Refresh to check your assignments.
+          </p>
+        )
+      ) : !agents.length ? (
+        <section className="cloud-panel connect">
+          <Boxes size={34} />
+          <div>
+            <h2>No compute agents linked</h2>
+            <p>
+              Ask a platform administrator to link a dedicated runner to your
+              account. You can still review approved tasks.
+            </p>
+          </div>
+        </section>
+      ) : home ? (
+        <Ownership agents={agents} />
+      ) : (
+        <>
+          <label className="search cloud-search">
+            <Search size={17} />
+            <input
+              type="search"
+              aria-label={"Search " + page}
+              placeholder={
+                page === "cells"
+                  ? "Find a Cell by name, ID or agent"
+                  : "Find an agent"
+              }
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+          </label>
+          {page === "cells" ? (
+            <section className="cloud-panel">
+              <div className="panel-heading">
+                <h2>Assignments ({filtered.length})</h2>
+              </div>
+              {filtered.length ? (
+                <Machines cells={filtered} />
+              ) : (
+                <p>
+                  {cells.length ? "No matching Cells." : "No assigned Cells"}
+                </p>
+              )}
+            </section>
+          ) : (
+            <section className="cloud-panel">
+              <div className="panel-heading">
+                <h2>Agent quotas</h2>
+              </div>
+              {matched.length ? (
+                <Agents agents={matched} expanded />
+              ) : (
+                <p>No matching agents.</p>
+              )}
+            </section>
+          )}
+        </>
+      )}
+      {home && <Recent csrf={csrf} />}
+    </div>
+  );
+}
