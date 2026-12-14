@@ -44,6 +44,18 @@ FETCH = """async path => {
 }"""
 
 
+def wait_for_worker(client):
+    # Listening on the API port precedes worker reconnection. Wait
+    # for a read-only placement preview before any subsequent launch.
+    until = time.monotonic() + 30
+    while True:
+        preview = client.call("preview_cell", **{"class": "micro", "image": "ubuntu", "ttl": 300})
+        if preview["decision"] == "fits":
+            break
+        assert time.monotonic() < until, preview
+        time.sleep(0.5)
+
+
 def verify_streams(tmp, portal, open_mcp, sql, worker, provision, restart_controller):
     origin, pin, enter = portal
     assert not worker.launches and not worker.guests and not worker.connections
@@ -133,15 +145,7 @@ def verify_streams(tmp, portal, open_mcp, sql, worker, provision, restart_contro
             stranger(other)
 
             grp = _Client(*open_mcp(compute=_mkdir_private(tmp / "compute-stream-a"), principal=STREAM))
-            # Listening on the API port precedes worker reconnection. Wait
-            # for a read-only placement preview before issuing either write.
-            until = time.monotonic() + 30
-            while True:
-                preview = grp.call("preview_cell", **{"class": "micro", "image": "ubuntu", "ttl": 300})
-                if preview["decision"] == "fits":
-                    break
-                assert time.monotonic() < until, preview
-                time.sleep(0.5)
+            wait_for_worker(grp)
             cells = {m: grp.call("create_cell", request_id=secrets.token_hex(16), ttl=300,
                                  network="project") for m in ("web", "api")}
             members = {m: c["id"] for m, c in cells.items()}
@@ -217,6 +221,13 @@ def verify_streams(tmp, portal, open_mcp, sql, worker, provision, restart_contro
 
             # The disposable link is gone again: nothing permanent was granted.
             restart_controller(lambda roster: roster.pop(STREAM))
+            # The next withdrawal scenario starts with a non-repeatable
+            # launch. Hand it a connected link after this final restart.
+            ready = _Client(*open_mcp(compute=_mkdir_private(tmp / "streams-ready"), principal=RUNNER))
+            try:
+                wait_for_worker(ready)
+            finally:
+                ready.close()
             assert read(owner, None) == [dict(name=RUNNER, projects=[])]
             assert workspace(owner) == [(RUNNER, 2, 0, 0)]
             stranger(other)
