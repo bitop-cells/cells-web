@@ -454,19 +454,28 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
                 (tmp / (name + "-journal")).mkdir(mode=0o700)
     firecracker = os.environ.get("CELLS_TEST_FIRECRACKER")
     with_forward = os.environ.get("CELLS_TEST_FORWARD") == "1"
+    with_previews = os.environ.get("CELLS_TEST_PREVIEWS") == "1"
+    if with_previews:
+        assert with_mcp and firecracker and not (with_compute or with_forward or durable)
+        for who in ("one", "two"):
+            provision("member-" + who)
+            accounts["member-" + who] = dict(kind="user", role="member", quota=0)
+            provision("fleet-" + who)
+            accounts["fleet-" + who] = dict(kind="user", role="manager", quota=1)
+            (tmp / ("fleet-" + who + "-journal")).mkdir(mode=0o700)
     terminal_guest = os.environ.get("CELLS_TEST_TERMINAL_GUEST")
     assert not (terminal_guest and (with_forward or firecracker))
-    if firecracker and not with_forward:
+    if firecracker and not (with_forward or with_previews):
         terminal_guest = firecracker
     if terminal_guest:
         assert with_mcp and not with_compute and not durable
-    if with_compute or terminal_guest:
+    if with_compute or terminal_guest or with_previews:
         from compute_fixture import prepare_compute
 
         compute_task_worker = prepare_compute(
             tmp, env, accounts, provision, durable=durable
         )
-        if durable:
+        if durable or with_previews:
             for person in ("one", "two"):
                 accounts["compute-" + person]["compute_owner"] = "member-" + person
         if terminal_guest:
@@ -536,8 +545,12 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         return controller
 
     controller = launch_controller()
-    child = sp.Popen([stack_binary(root, "cells-agent", "cells-link")], env=env, cwd=d)
-    cleanup.callback(stop, child)
+    def launch_link():
+        link_child = sp.Popen([stack_binary(root, "cells-agent", "cells-link")], env=env, cwd=d)
+        cleanup.callback(stop, link_child)
+        return link_child
+
+    child = launch_link()
     master, slave = pty.openpty()
     cleanup.callback(os.close, master)
     cleanup.callback(os.close, slave)
@@ -836,7 +849,7 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         project_worker = SandboxWorker(docker, image, cleanup)
         verify_sandbox(tmp, open_mcp, sql, project_worker)
 
-    if with_compute or terminal_guest:
+    if with_compute or terminal_guest or with_previews:
         def restart_controller(change):
             global controller
             stop(controller)
@@ -845,6 +858,20 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             (ctrl / "accounts.json").write_text(json.dumps(roster))
             controller = launch_controller()
 
+    if with_previews:
+        from portal_fixture import launch_portal
+        from preview.renderer import Renderer
+        from preview.workspace import PreviewWorker, verify_previews
+        portal = launch_portal(tmp, root, env, api, cleanup, stop, port)
+        renderer = Renderer(tmp, docker, cleanup)
+        def replace_link():
+            global child
+            stop(child)
+            child = launch_link()
+
+        project_worker = PreviewWorker(cleanup, firecracker)
+        verify_previews(tmp, portal, open_mcp, sql, project_worker, renderer,
+                        api, os.environ["CELLS_TEST_HYBRID_CURL"], restart_controller, replace_link)
     if terminal_guest:
         from terminal_worker import TerminalWorker
         from terminal_fixture import verify_terminal

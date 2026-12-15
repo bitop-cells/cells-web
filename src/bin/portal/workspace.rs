@@ -163,6 +163,12 @@ pub(super) async fn read(State(app): State<Shared>, method: Method, h: HeaderMap
             member_read(app, h, "/v1/workspace/streams", streams::checked).await
         }
         Some("streams") => Err(StatusCode::METHOD_NOT_ALLOWED),
+        #[cfg(feature = "previews")]
+        Some("previews") if method == Method::GET => {
+            member_read(app, h, "/v1/workspace/previews", previews::checked_list).await
+        }
+        #[cfg(feature = "previews")]
+        Some("previews") => Err(StatusCode::METHOD_NOT_ALLOWED),
         _ => Err(StatusCode::BAD_REQUEST),
     };
     ([("vary", VIEW)], result).into_response()

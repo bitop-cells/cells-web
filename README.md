@@ -302,6 +302,35 @@ Both tests use fixture scheduling, membership and unit management.
 They do not enroll a worker, open a project connection or test fleet
 deployment. Remove the private lab directory after the runs.
 
+### Verify member app snapshots
+
+Use the [Firecracker prerequisites](#verify-agent-terminals-in-firecracker)
+with a new private output directory. Install Pillow in the Playwright
+environment and cache the exact ARM64 Playwright image named in
+`tests/preview/renderer.py`. The test does not pull images.
+
+```sh
+python3 -B tests/firecracker/prepare.py --with-previews \
+  --stage "$worker" --receipt "$receipt" --public "$public" \
+  --boot "$boot" --registry "$registry" --output "$lab"
+CELLS_TEST_FIRECRACKER="$lab" ./check previews
+```
+
+The test uses disposable member accounts, signed OIDC login, a real
+controller, PostgreSQL, an encrypted worker link and an isolated Ubuntu
+VM. The worker simulates scheduling and service units. A fixed service
+checks every guest request. Chromium checks two different responses,
+one-use access, owner isolation, withdrawal, expiry and teardown.
+No application listener is exposed outside guest loopback.
+
+The renderer is **lab-only**. Each render runs a fresh, unprivileged
+container without networking, host mounts or credentials. The Docker
+profile prevents the inner Chromium sandbox, so this fixture uses
+`--no-sandbox` inside that container. Use only the supplied test data.
+JavaScript and external fetches are disabled. The bridge accepts a fixed
+number of RGB scanlines and builds a new PNG. A production renderer
+needs its own reviewed sandbox, resource controls and release process.
+
 ### Verify the combined compute stack
 
 For one repeatable run, set `CELLS_TEST_PG_IMAGE` as above and

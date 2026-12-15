@@ -1,4 +1,4 @@
-"""Exercise a fixed HTTP service in Ubuntu over the RAM-only private TAP."""
+"""Exercise a fixed HTTP service in Ubuntu on loopback or the RAM-only private TAP."""
 import base64
 from contextlib import contextmanager
 import secrets
@@ -8,20 +8,21 @@ from .client import exchange, machine
 
 
 class PrivateVM:
-    def __init__(self, lab, cleanup):
-        self.host = cleanup.enter_context(machine(lab, forward=True))
+    def __init__(self, lab, cleanup, *, loopback=False):
+        self.host = cleanup.enter_context(machine(lab, forward=not loopback))
+        self.network = "none" if loopback else "private"
         self.ref = None
 
     def launch(self, args):
         assert len(args) == 10
         flags = dict(zip(args[2::2], args[3::2]))
-        assert flags == {"--network": "private", "--image": "ubuntu:24.04",
+        assert flags == {"--network": self.network, "--image": "ubuntu:24.04",
                          "--ttl": "300", "--class": "nano"}
         cid = "c-" + secrets.token_hex(16)
         expires = int(time.time()) + 300
-        assert exchange(self.host, ["run", cid, args[1], "private", str(expires)], 35) == "booted"
+        assert exchange(self.host, ["run", cid, args[1], self.network, str(expires)], 35) == "booted"
         self.ref = cid + "@1"
-        return dict(id=cid, name=args[1], state="running", generation=1, network="private",
+        return dict(id=cid, name=args[1], state="running", generation=1, network=self.network,
                     image="ubuntu:24.04", vcpu=1, memory_mib=512, disk_mib=1024,
                     max_run_seconds=300, expires_at=expires)
 
@@ -59,8 +60,9 @@ class PrivateVM:
         assert tty("open", "24", "100")["open"]
         # Only the fixed script is sent to the PTY. The ready text cannot
         # be satisfied by shell echo. No guest bytes are printed.
+        address = b"127.0.0.1" if self.network == "none" else b"192.0.2.2"
         command = (b"stty -echo; perl -MIO::Socket::INET -e \"$(printf %s "
-                   + base64.b64encode(script.encode()) + b" | base64 -d)\" 192.0.2.2 "
+                   + base64.b64encode(script.encode()) + b" | base64 -d)\" " + address + b" "
                    + self.ref[-1].encode() + b"\n")
         wait_for(b"service-ready", command)
 

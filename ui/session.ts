@@ -1,5 +1,14 @@
 import { z } from "zod";
 
+declare global {
+  interface ImportMetaEnv {
+    readonly VITE_CELLS_PREVIEWS?: string;
+  }
+  interface ImportMeta {
+    readonly env: ImportMetaEnv;
+  }
+}
+
 export const remoteFleet =
   typeof location !== "undefined" && location.pathname === "/admin";
 let csrf = "";
@@ -110,7 +119,11 @@ export async function signOut() {
 export function portalRequest(
   request:
     | "session"
-    | { csrf: string; workspace: true }
+    | {
+        csrf: string;
+        workspace: true;
+        previews?: true | { preview_id: string };
+      }
     | { csrf: string; streams: true }
     | { csrf: string; task?: string; before?: string }
     | { logout: string },
@@ -135,6 +148,24 @@ export function portalRequest(
   options.headers = { "X-Cells-CSRF": request.csrf };
   if ("workspace" in request || "streams" in request) {
     if ("streams" in request) options.headers["X-Cells-View"] = "streams";
+    if (
+      import.meta.env.VITE_CELLS_PREVIEWS === "1" &&
+      "workspace" in request &&
+      request.previews
+    ) {
+      options.headers["X-Cells-View"] = "previews";
+      if (request.previews !== true) {
+        const { preview_id } = request.previews;
+        if (
+          typeof preview_id !== "string" ||
+          !/^[a-f0-9]{32}$/.test(preview_id)
+        )
+          throw new Error("Invalid preview ID");
+        options.method = "POST";
+        options.headers["Content-Type"] = "application/json";
+        options.body = JSON.stringify({ preview_id });
+      }
+    }
     return fetch("/api/workspace", options);
   }
   if (request.before !== undefined) {

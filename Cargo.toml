@@ -5,7 +5,11 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+previews = ["dep:base64"]
+
 [dependencies]
+base64 = { version = "0.22", optional = true }
 openidconnect = "4.1"
 async-trait = "0.1"
 getrandom = "0.4"

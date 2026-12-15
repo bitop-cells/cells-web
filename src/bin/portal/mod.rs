@@ -1,5 +1,7 @@
 mod fleet;
 mod identity;
+#[cfg(feature = "previews")]
+mod previews;
 mod session;
 mod streams;
 mod workspace;
@@ -57,6 +59,23 @@ struct Mapping {
 #[async_trait::async_trait]
 trait Tasks: Send + Sync {
     async fn get(&self, path: &str) -> Result<Value, StatusCode>;
+    #[cfg(feature = "previews")]
+    async fn open_preview(&self, _preview_id: &str) -> Result<Value, StatusCode> {
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    }
+}
+#[cfg(feature = "previews")]
+fn open_preview_request(preview_id: &str) -> Result<hyper::Request<Full<Bytes>>, StatusCode> {
+    if !cells_web::hex_id(preview_id) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let body = serde_json::to_vec(&json!({ "preview_id": preview_id }))
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    hyper::Request::post("/v1/workspace/previews/open")
+        .header("host", NAME)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(body)))
+        .map_err(|_| StatusCode::BAD_REQUEST)
 }
 #[async_trait::async_trait]
 impl Tasks for Remote {
@@ -70,6 +89,20 @@ impl Tasks for Remote {
             .map_err(|status| match status.as_u16() {
                 401 | 403 => StatusCode::FORBIDDEN,
                 404 => StatusCode::NOT_FOUND,
+                503 | 504 => status,
+                _ => StatusCode::BAD_GATEWAY,
+            })
+    }
+    #[cfg(feature = "previews")]
+    async fn open_preview(&self, preview_id: &str) -> Result<Value, StatusCode> {
+        let request = open_preview_request(preview_id)?;
+        self.send(request, 15)
+            .await
+            .map_err(|status| match status.as_u16() {
+                401 | 403 => StatusCode::FORBIDDEN,
+                404 => StatusCode::NOT_FOUND,
+                409 => StatusCode::CONFLICT,
+                410 => StatusCode::GONE,
                 503 | 504 => status,
                 _ => StatusCode::BAD_GATEWAY,
             })
@@ -313,6 +346,10 @@ fn router(app: Shared, dist: PathBuf) -> Router {
     if app.members.values().any(|m| m.fleet.is_some()) {
         routes = routes.merge(fleet::routes(app.clone(), shell.clone()));
     }
+    #[cfg(not(feature = "previews"))]
+    let workspace_route = get(workspace::read);
+    #[cfg(feature = "previews")]
+    let workspace_route = get(workspace::read).post(previews::open);
     routes
         .route_service("/", shell.clone())
         .route_service("/work", shell)
@@ -329,7 +366,7 @@ fn router(app: Shared, dist: PathBuf) -> Router {
         .route("/api/tasks", get(list))
         .route("/api/tasks/{id}", get(detail))
         .route("/api/tasks/before/{id}", get(older))
-        .route("/api/workspace", get(workspace::read))
+        .route("/api/workspace", workspace_route)
         .layer(middleware::from_fn_with_state(app.clone(), protect))
         .with_state(app)
 }

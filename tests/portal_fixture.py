@@ -123,7 +123,8 @@ def verify_history(page, sql):
     print("PASS: owner-scoped search reaches page six through the personal portal and real ledger.")
 
 
-def verify_portal(tmp, root, env, api, task_id, other, cleanup, stop, port, sql):
+def launch_portal(tmp, root, env, api, cleanup, stop, port):
+    subject, groups = "denied", []
     ctx, pin = certificates(tmp)
     backend = port()
     signing = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -299,10 +300,13 @@ def verify_portal(tmp, root, env, api, task_id, other, cleanup, stop, port, sql)
     else:
         raise RuntimeError("Isolated portal failed to start")
 
-    def enter(browser, who, roles):
-        """Sign one more member in on a separate page, after the checks below."""
+    def identity(who, roles):
         nonlocal subject, groups
         subject, groups = who, roles
+
+    def enter(browser, who, roles):
+        """Sign a member in through the disposable provider."""
+        identity(who, roles)
         page = browser.new_page()
         page.set_default_timeout(7500)
         page.goto(origin + "/work")
@@ -310,6 +314,11 @@ def verify_portal(tmp, root, env, api, task_id, other, cleanup, stop, port, sql)
         expect(page.get_by_role("heading", name="My work")).to_be_visible()
         return page
 
+    return origin, pin, enter, identity
+
+
+def verify_portal(tmp, root, env, api, task_id, other, cleanup, stop, port, sql):
+    origin, pin, enter, identity = launch_portal(tmp, root, env, api, cleanup, stop, port)
     with sync_playwright() as pw:
         browser = pw.chromium.launch(
             args=["--ignore-certificate-errors-spki-list=" + pin]
@@ -320,6 +329,7 @@ def verify_portal(tmp, root, env, api, task_id, other, cleanup, stop, port, sql)
             ("one", ["cells-users", "cells-admins"]),
             ("two", ["cells-users", "cells-operators"]),
         ]:
+            identity(subject, groups)
             page = browser.new_page()
             page.set_default_timeout(7500)
             page.goto(origin + "/work")

@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef } from "react";
+import { lazy, Suspense, useEffect, useState, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { z } from "zod";
 import {
@@ -31,6 +31,11 @@ import {
   Unavailable,
 } from "./tasks";
 import "./workspace.css";
+
+const Previews =
+  import.meta.env.VITE_CELLS_PREVIEWS === "1"
+    ? lazy(() => import("./previews"))
+    : null;
 
 const sections = [
   ["overview", "Overview", LayoutGrid],
@@ -852,6 +857,17 @@ export function Workspace({
                 <p>No matching agents.</p>
               )}
             </section>
+          )}
+          {Previews && page === "cells" && (
+            <Suspense fallback={null}>
+              <Previews
+                csrf={csrf}
+                inventory={view}
+                refreshing={query.isFetching}
+                cells={filtered}
+                filter={search}
+              />
+            </Suspense>
           )}
         </>
       )}

@@ -141,6 +141,20 @@ fn vm(dir: &Path, reference: &str, private: bool, expiry: u64) -> io::Result<()>
                     )?;
                     send(json!({"body":body}))?;
                 }
+                #[cfg(feature = "previews")]
+                ["app-preview", target, _, _] if !private && *target == reference => {
+                    require(
+                        child.try_wait()?.is_none() && now()? < expiry,
+                        "stale preview",
+                    )?;
+                    let result = managed::dispatch(Path::new(STORE), &command)
+                        .unwrap_or_else(|_| json!({"error":"application preview refused"}));
+                    require(
+                        child.try_wait()?.is_none() && now()? < expiry,
+                        "stale reply",
+                    )?;
+                    send(result)?;
+                }
                 ["tty", target, ..] if *target == reference => {
                     let reply =
                         managed::dispatch(Path::new(STORE), &command).unwrap_or_else(|err| {

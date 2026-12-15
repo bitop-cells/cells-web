@@ -66,6 +66,26 @@ An unsuccessful session check closes the history view. A local timer
 also clears My work at the original session deadline, including offline.
 Task detail still requires a separate authorized request.
 
+## One-use snapshots in the disposable stack
+
+Only the lab builds the portal with `previews` and its browser bundle
+with `VITE_CELLS_PREVIEWS=1`. It uses the same personal session, CSRF
+token and linked runner as the workspace. The default build and public
+gateway remain unchanged. Keep the existing OIDC issuer, scopes and
+roles. Do not enable workspace writes on the live gateway.
+
+**Cells** lists offers via `GET /api/workspace` with the exact
+`X-Cells-View: previews` header. An explicit click sends one same-origin
+POST with that header and only the preview ID in the JSON body. The
+portal rechecks the session after reading the request and again before
+returning the image. No retries or identity parameters are accepted.
+The panel only displays the bounded RGB PNG for the matching assignment
+and generation. Closing the panel, losing the session or reaching expiry
+clears it. A member who already saw the image may have saved a copy.
+
+See [Verify member app snapshots](README.md#verify-member-app-snapshots)
+for prerequisites and the remaining renderer limitations.
+
 ## Identity contract
 
 Register the portal as a confidential client with your OpenID Connect (OIDC) provider. The pilot

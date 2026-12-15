@@ -1208,3 +1208,642 @@ async fn streams_bind_the_private_read_to_the_member_and_live_session() {
     );
     assert_eq!(desk.take_reads(), ["alice:/v1/workspace/streams"; 3]);
 }
+
+#[cfg(feature = "previews")]
+mod preview_tests {
+    use super::*;
+    use http_body_util::BodyExt;
+
+    const PREVIEWS: (&str, &str) = ("x-cells-view", "previews");
+    const PID: &str = "0123456789abcdef0123456789abcdef";
+
+    #[tokio::test]
+    async fn stalled_or_logged_out_body_cannot_spend_a_grant() {
+        struct Stalled;
+        impl hyper::body::Body for Stalled {
+            type Data = Bytes;
+            type Error = std::convert::Infallible;
+
+            fn poll_frame(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>>
+            {
+                std::task::Poll::Pending
+            }
+        }
+
+        let (app, desk) = PreviewDesk::app().await;
+        let (cookie, token) = short_session(&app, "subject-a", Duration::from_secs(30));
+        let headers = [
+            ("origin", ORIGIN),
+            ("x-cells-csrf", token.as_str()),
+            PREVIEWS,
+            ("content-type", "application/json"),
+        ];
+        desk.take_calls();
+        let timeout = post_workspace(&app, WORKSPACE, &cookie, &headers, Body::new(Stalled)).await;
+        assert_eq!(timeout.status(), StatusCode::REQUEST_TIMEOUT);
+        let state = app.state.clone();
+        let mut h = HeaderMap::new();
+        h.insert("cookie", cookie.parse().unwrap());
+        h.insert("x-cells-csrf", token.parse().unwrap());
+        let body = Full::new(Bytes::from(json!({"preview_id": PID}).to_string())).map_frame(
+            move |frame| {
+                state.sessions.lock().unwrap().logout(&h).unwrap();
+                frame
+            },
+        );
+        let reply = post_workspace(&app, WORKSPACE, &cookie, &headers, Body::new(body)).await;
+        assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+        assert!(desk.take_calls().is_empty());
+    }
+
+    fn preview_item(owner: &str, id: &str, cell_hex: char, expires_at: u64) -> Value {
+        json!({
+            "preview_id": id,
+            "agent": format!("{owner}-agent"),
+            "cell_id": format!("c-{}", cell_hex.to_string().repeat(32)),
+            "generation": 1,
+            "port": 8080,
+            "expires_at": expires_at,
+        })
+    }
+
+    fn preview_list_reply(owner: &str, observed_at: u64) -> Value {
+        json!({
+            "task_owner": owner,
+            "observed_at": observed_at,
+            "previews": [preview_item(owner, PID, 'a', observed_at + 30)],
+        })
+    }
+
+    fn preview_open_reply(owner: &str, observed_at: u64, id: &str) -> Value {
+        json!({
+            "task_owner": owner,
+            "observed_at": observed_at,
+            "preview": preview_item(owner, id, 'a', observed_at + 30),
+            "png": previews::test_png_b64(),
+        })
+    }
+
+    #[derive(Default)]
+    struct PreviewDesk {
+        list_result: Mutex<Option<Result<Value, StatusCode>>>,
+        open_result: Mutex<Option<Result<Value, StatusCode>>>,
+        during: Mutex<Option<Hook>>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    struct PreviewTasks(&'static str, Arc<PreviewDesk>);
+
+    #[async_trait::async_trait]
+    impl Tasks for PreviewTasks {
+        async fn get(&self, path: &str) -> Result<Value, StatusCode> {
+            self.1
+                .calls
+                .lock()
+                .unwrap()
+                .push(format!("{}:GET:{path}", self.0));
+            match path {
+                "/v1/me" => Ok(
+                    json!({"principal":self.0,"kind":"user","role":"member","task_owner":self.0}),
+                ),
+                "/v1/workspace/previews" => {
+                    if let Some(hook) = self.1.during.lock().unwrap().take() {
+                        hook();
+                    }
+                    self.1
+                        .list_result
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_else(|| Ok(preview_list_reply(self.0, now())))
+                }
+                _ => panic!("unexpected GET path: {path}"),
+            }
+        }
+
+        async fn open_preview(&self, preview_id: &str) -> Result<Value, StatusCode> {
+            self.1
+                .calls
+                .lock()
+                .unwrap()
+                .push(format!("{}:POST:{preview_id}", self.0));
+            if let Some(hook) = self.1.during.lock().unwrap().take() {
+                hook();
+            }
+            self.1
+                .open_result
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| Ok(preview_open_reply(self.0, now(), preview_id)))
+        }
+    }
+
+    impl PreviewDesk {
+        async fn app() -> (App, Arc<Self>) {
+            let desk = Arc::new(Self::default());
+            let shared = desk.clone();
+            let app =
+                App::with_tasks(None, move |p| Box::new(PreviewTasks(p, shared.clone()))).await;
+            (app, desk)
+        }
+
+        fn take_calls(&self) -> Vec<String> {
+            std::mem::take(&mut *self.calls.lock().unwrap())
+        }
+    }
+
+    async fn post_workspace(
+        app: &App,
+        uri: &str,
+        cookie: &str,
+        headers: &[(&str, &str)],
+        payload: impl Into<Body>,
+    ) -> Response {
+        let mut req = hyper::Request::builder()
+            .uri(uri)
+            .method(Method::POST)
+            .header("host", HOST);
+        if !cookie.is_empty() {
+            req = req.header("cookie", cookie);
+        }
+        for &(k, v) in headers {
+            req = req.header(k, v);
+        }
+        let reply = app
+            .routes
+            .clone()
+            .oneshot(req.body(payload.into()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(reply.headers()["cache-control"], "no-store");
+        assert_eq!(reply.headers()["referrer-policy"], "no-referrer");
+        reply
+    }
+
+    fn short_session(app: &App, subject: &str, ttl: Duration) -> (String, String) {
+        let member = app.state.members[subject].clone();
+        let mut headers = HeaderMap::new();
+        let set_cookie = app
+            .state
+            .sessions
+            .lock()
+            .unwrap()
+            .open(&headers, member, ttl, None)
+            .unwrap();
+        let cookie = set_cookie
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        headers.insert("cookie", cookie.parse().unwrap());
+        let csrf = app
+            .state
+            .sessions
+            .lock()
+            .unwrap()
+            .current(&headers)
+            .unwrap()
+            .csrf
+            .clone();
+        (cookie, csrf)
+    }
+
+    #[tokio::test]
+    async fn open_preview_request_shape_and_default_trait_fail_closed() {
+        let req = open_preview_request(PID).unwrap();
+        assert_eq!(req.method(), Method::POST);
+        assert_eq!(req.uri(), "/v1/workspace/previews/open");
+        assert_eq!(req.headers()["host"], NAME);
+        assert_eq!(req.headers()["content-type"], "application/json");
+        for forbidden in ["idempotency-key", "cookie", "x-cells-csrf", "authorization"] {
+            assert!(!req.headers().contains_key(forbidden), "{forbidden}");
+        }
+        let raw = req.into_body().collect().await.unwrap().to_bytes();
+        let parsed: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(parsed, json!({"preview_id": PID}));
+        assert_eq!(
+            open_preview_request("not-hex").unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // Default Tasks::open_preview on Controller mock fails closed with 503.
+        let app = App::new().await;
+        let (cookie, token, _) = sign_in(&app, "alice").await;
+        let payload = format!(r#"{{"preview_id":"{PID}"}}"#);
+        let resp = post_workspace(
+            &app,
+            WORKSPACE,
+            &cookie,
+            &[
+                ("origin", ORIGIN),
+                ("x-cells-csrf", &token),
+                PREVIEWS,
+                ("content-type", "application/json"),
+            ],
+            payload,
+        )
+        .await;
+        assert_eq!(resp.status(), 503);
+        assert_eq!(resp.headers()["vary"], PREVIEWS.0);
+        assert!(to_bytes(resp.into_body(), 4096).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn previews_list_enforces_selector_validation_and_session() {
+        let (app, desk) = PreviewDesk::app().await;
+        assert_eq!(app.call(WORKSPACE, "", &[PREVIEWS]).await.status(), 401);
+        let (cookie, token, _) = sign_in(&app, "alice").await;
+        let csrf = ("x-cells-csrf", token.as_str());
+        desk.take_calls();
+
+        for bad in ["Previews", "previews, previews", "previews,streams"] {
+            let r = app
+                .call(WORKSPACE, &cookie, &[csrf, (PREVIEWS.0, bad)])
+                .await;
+            assert_eq!(r.status(), 400, "{bad}");
+            assert_eq!(r.headers()["vary"], PREVIEWS.0);
+        }
+        assert_eq!(
+            app.call(WORKSPACE, &cookie, &[csrf, PREVIEWS, PREVIEWS])
+                .await
+                .status(),
+            400
+        );
+        assert_eq!(
+            app.call(WORKSPACE, &cookie, &[PREVIEWS]).await.status(),
+            403
+        );
+        assert_eq!(
+            app.call("/api/workspace/previews", &cookie, &[csrf])
+                .await
+                .status(),
+            404
+        );
+        assert_eq!(
+            app.call("/api/workspace/previews/open", &cookie, &[csrf])
+                .await
+                .status(),
+            404
+        );
+        let head = hyper::Request::builder()
+            .uri(WORKSPACE)
+            .method(Method::HEAD)
+            .header("host", HOST)
+            .header("cookie", &cookie)
+            .header(csrf.0, csrf.1)
+            .header(PREVIEWS.0, PREVIEWS.1)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.routes.clone().oneshot(head).await.unwrap().status(),
+            405
+        );
+        assert!(desk.take_calls().is_empty());
+
+        // Valid GET hides expired-in-transit items and strips task_owner.
+        let at = now();
+        let observed = at - 2;
+        let expired_id = "00000000000000000000000000000001";
+        let live_id = "00000000000000000000000000000002";
+        *desk.list_result.lock().unwrap() = Some(Ok(json!({
+            "task_owner": "alice",
+            "observed_at": observed,
+            "previews": [
+                preview_item("alice", expired_id, '1', at),
+                preview_item("alice", live_id, '2', at + 10),
+            ],
+        })));
+        let resp = app.call(WORKSPACE, &cookie, &[csrf, PREVIEWS]).await;
+        assert_eq!(resp.headers()["vary"], PREVIEWS.0);
+        let got = body(resp).await;
+        assert!(got.get("task_owner").is_none());
+        assert_eq!(
+            got,
+            json!({
+                "observed_at": observed,
+                "previews": [preview_item("alice", live_id, '2', at + 10)],
+            })
+        );
+        assert_eq!(desk.take_calls(), ["alice:GET:/v1/workspace/previews"]);
+
+        // Upstream denial maps to 503 without leaking data.
+        *desk.list_result.lock().unwrap() = Some(Err(StatusCode::FORBIDDEN));
+        let denied = app.call(WORKSPACE, &cookie, &[csrf, PREVIEWS]).await;
+        assert_eq!(denied.status(), 503);
+        assert!(to_bytes(denied.into_body(), 4096).await.unwrap().is_empty());
+
+        // Session expiry in flight fails closed with 401.
+        *desk.list_result.lock().unwrap() = None;
+        let (short_cookie, short_csrf) =
+            short_session(&app, "subject-a", Duration::from_millis(80));
+        *desk.during.lock().unwrap() = Some(Box::new(|| {
+            std::thread::sleep(Duration::from_millis(120));
+        }));
+        let expired = app
+            .call(
+                WORKSPACE,
+                &short_cookie,
+                &[("x-cells-csrf", &short_csrf), PREVIEWS],
+            )
+            .await;
+        assert_eq!(expired.status(), 401);
+        assert!(
+            to_bytes(expired.into_body(), 4096)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Logout in flight fails closed with 401.
+        let state = app.state.clone();
+        let mut logout_headers = HeaderMap::new();
+        logout_headers.insert("cookie", cookie.parse().unwrap());
+        logout_headers.insert("x-cells-csrf", token.parse().unwrap());
+        *desk.during.lock().unwrap() = Some(Box::new(move || {
+            state
+                .sessions
+                .lock()
+                .unwrap()
+                .logout(&logout_headers)
+                .unwrap();
+        }));
+        let logged_out = app.call(WORKSPACE, &cookie, &[csrf, PREVIEWS]).await;
+        assert_eq!(logged_out.status(), 401);
+        assert!(
+            to_bytes(logged_out.into_body(), 4096)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn previews_open_enforces_origin_csrf_body_validation_refusals_and_session() {
+        let (app, desk) = PreviewDesk::app().await;
+        let (cookie, token, _) = sign_in(&app, "alice").await;
+        let (_, bob_token, _) = sign_in(&app, "bob").await;
+        desk.take_calls();
+
+        let valid_body = format!(r#"{{"preview_id":"{PID}"}}"#);
+        let origin = ("origin", ORIGIN);
+        let csrf = ("x-cells-csrf", token.as_str());
+        let json_ct = ("content-type", "application/json");
+
+        // Selector enforcement on POST /api/workspace.
+        for (extra, expected) in [
+            (vec![], 405),
+            (vec![STREAMS], 405),
+            (vec![(PREVIEWS.0, "Previews")], 400),
+            (vec![(PREVIEWS.0, "previews, previews")], 400),
+            (vec![PREVIEWS, PREVIEWS], 400),
+        ] {
+            let mut hdrs = vec![origin, csrf, json_ct];
+            hdrs.extend(extra);
+            let r = post_workspace(&app, WORKSPACE, &cookie, &hdrs, valid_body.clone()).await;
+            assert_eq!(r.status(), expected);
+            assert_eq!(r.headers()["vary"], PREVIEWS.0);
+        }
+
+        // Auth, CSRF, and same-origin enforcement.
+        assert_eq!(
+            post_workspace(
+                &app,
+                WORKSPACE,
+                "",
+                &[origin, csrf, PREVIEWS, json_ct],
+                valid_body.clone()
+            )
+            .await
+            .status(),
+            401
+        );
+        for (uri, hdrs) in [
+            (WORKSPACE, vec![csrf, PREVIEWS, json_ct]),
+            (
+                WORKSPACE,
+                vec![
+                    ("origin", "https://evil.example.test"),
+                    csrf,
+                    PREVIEWS,
+                    json_ct,
+                ],
+            ),
+            (
+                WORKSPACE,
+                vec![
+                    origin,
+                    ("sec-fetch-site", "cross-site"),
+                    csrf,
+                    PREVIEWS,
+                    json_ct,
+                ],
+            ),
+            ("/api/workspace?x=1", vec![origin, csrf, PREVIEWS, json_ct]),
+            (WORKSPACE, vec![origin, PREVIEWS, json_ct]),
+            (
+                WORKSPACE,
+                vec![
+                    origin,
+                    ("x-cells-csrf", bob_token.as_str()),
+                    PREVIEWS,
+                    json_ct,
+                ],
+            ),
+            (WORKSPACE, vec![origin, csrf, csrf, PREVIEWS, json_ct]),
+        ] {
+            assert_eq!(
+                post_workspace(&app, uri, &cookie, &hdrs, valid_body.clone())
+                    .await
+                    .status(),
+                403,
+                "{uri}"
+            );
+        }
+
+        // Content-Type enforcement.
+        for bad_ct in [
+            vec![],
+            vec![("content-type", "text/plain")],
+            vec![("content-type", "application/x-www-form-urlencoded")],
+            vec![("content-type", "application/json; charset=latin1")],
+            vec![json_ct, json_ct],
+        ] {
+            let mut hdrs = vec![origin, csrf, PREVIEWS];
+            hdrs.extend(bad_ct);
+            let r = post_workspace(&app, WORKSPACE, &cookie, &hdrs, valid_body.clone()).await;
+            assert_eq!(r.status(), 415);
+            assert_eq!(r.headers()["vary"], PREVIEWS.0);
+        }
+
+        // Strict JSON body and 256-byte limit enforcement.
+        for bad_body in [
+            format!(r#"{{"preview_id":"{PID}","preview_id":"{PID}"}}"#),
+            format!(r#"{{"preview_id":"{PID}","extra":1}}"#),
+            format!(r#"["{PID}"]"#),
+            r#"{"preview_id":"0123456789ABCDEF0123456789abcdef"}"#.to_owned(),
+            r#"{"preview_id":"short"}"#.to_owned(),
+            "{}".to_owned(),
+            "".to_owned(),
+        ] {
+            let r = post_workspace(
+                &app,
+                WORKSPACE,
+                &cookie,
+                &[origin, csrf, PREVIEWS, json_ct],
+                bad_body.clone(),
+            )
+            .await;
+            assert_eq!(r.status(), 400, "{bad_body}");
+            assert_eq!(r.headers()["vary"], PREVIEWS.0);
+        }
+        let oversized = format!(r#"{{"preview_id":"{PID}"}}{}"#, " ".repeat(256));
+        assert!(oversized.len() > 256);
+        let r = post_workspace(
+            &app,
+            WORKSPACE,
+            &cookie,
+            &[origin, csrf, PREVIEWS, json_ct],
+            oversized,
+        )
+        .await;
+        assert_eq!(r.status(), 413);
+        assert_eq!(r.headers()["vary"], PREVIEWS.0);
+
+        // Nothing rejected above reached the controller.
+        assert!(desk.take_calls().is_empty());
+
+        // Valid open returns stripped payload, Vary header, and calls controller once.
+        let r = post_workspace(
+            &app,
+            WORKSPACE,
+            &cookie,
+            &[
+                origin,
+                csrf,
+                PREVIEWS,
+                ("content-type", "application/json; charset=utf-8"),
+            ],
+            valid_body.clone(),
+        )
+        .await;
+        assert_eq!(r.headers()["vary"], PREVIEWS.0);
+        let got = body(r).await;
+        assert!(got.get("task_owner").is_none());
+        assert_eq!(got["preview"]["preview_id"], PID);
+        assert_eq!(got["png"], previews::test_png_b64());
+        assert_eq!(desk.take_calls(), [format!("alice:POST:{PID}")]);
+
+        // Upstream denial/replay/error mapping with empty body and no retries.
+        for (upstream, expected) in [
+            (StatusCode::FORBIDDEN, 503),
+            (StatusCode::UNAUTHORIZED, 503),
+            (StatusCode::CONFLICT, 409),
+            (StatusCode::GONE, 409),
+            (StatusCode::NOT_FOUND, 409),
+            (StatusCode::SERVICE_UNAVAILABLE, 503),
+            (StatusCode::GATEWAY_TIMEOUT, 504),
+            (StatusCode::INTERNAL_SERVER_ERROR, 502),
+        ] {
+            *desk.open_result.lock().unwrap() = Some(Err(upstream));
+            let r = post_workspace(
+                &app,
+                WORKSPACE,
+                &cookie,
+                &[origin, csrf, PREVIEWS, json_ct],
+                valid_body.clone(),
+            )
+            .await;
+            assert_eq!(r.status(), expected, "{upstream}");
+            assert_eq!(r.headers()["vary"], PREVIEWS.0);
+            assert!(to_bytes(r.into_body(), 4096).await.unwrap().is_empty());
+            assert_eq!(desk.take_calls(), [format!("alice:POST:{PID}")]);
+        }
+
+        // Wrong owner, mismatched ID, expired-in-transit POST, bad PNG fail closed.
+        let at = now();
+        let mut expired = preview_open_reply("alice", at - 3, PID);
+        expired["preview"]["expires_at"] = json!(at);
+        let mut bad_png = preview_open_reply("alice", at, PID);
+        bad_png["png"] = json!("not-valid-png");
+        for (reply, expected) in [
+            (preview_open_reply("bob", at, PID), 403),
+            (
+                preview_open_reply("alice", at, "fedcba9876543210fedcba9876543210"),
+                502,
+            ),
+            (expired, 409),
+            (bad_png, 502),
+        ] {
+            *desk.open_result.lock().unwrap() = Some(Ok(reply));
+            let r = post_workspace(
+                &app,
+                WORKSPACE,
+                &cookie,
+                &[origin, csrf, PREVIEWS, json_ct],
+                valid_body.clone(),
+            )
+            .await;
+            assert_eq!(r.status(), expected);
+            assert!(to_bytes(r.into_body(), 4096).await.unwrap().is_empty());
+        }
+        *desk.open_result.lock().unwrap() = None;
+        desk.take_calls();
+
+        // Session expiry in flight denies returning the PNG.
+        let (short_cookie, short_csrf) =
+            short_session(&app, "subject-a", Duration::from_millis(80));
+        *desk.during.lock().unwrap() = Some(Box::new(|| {
+            std::thread::sleep(Duration::from_millis(120));
+        }));
+        let expired = post_workspace(
+            &app,
+            WORKSPACE,
+            &short_cookie,
+            &[origin, ("x-cells-csrf", &short_csrf), PREVIEWS, json_ct],
+            valid_body.clone(),
+        )
+        .await;
+        assert_eq!(expired.status(), 401);
+        assert!(
+            to_bytes(expired.into_body(), 4096)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Logout in flight denies returning the PNG.
+        let state = app.state.clone();
+        let mut logout_headers = HeaderMap::new();
+        logout_headers.insert("cookie", cookie.parse().unwrap());
+        logout_headers.insert("x-cells-csrf", token.parse().unwrap());
+        *desk.during.lock().unwrap() = Some(Box::new(move || {
+            state
+                .sessions
+                .lock()
+                .unwrap()
+                .logout(&logout_headers)
+                .unwrap();
+        }));
+        let logged_out = post_workspace(
+            &app,
+            WORKSPACE,
+            &cookie,
+            &[origin, csrf, PREVIEWS, json_ct],
+            valid_body,
+        )
+        .await;
+        assert_eq!(logged_out.status(), 401);
+        assert!(
+            to_bytes(logged_out.into_body(), 4096)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
+unset CELLS_TEST_PREVIEWS VITE_CELLS_PREVIEWS
 case "${1:-full}" in
   fast|full) ;;
-  stack|forward|relay|terminal)
+  stack|forward|relay|terminal|previews)
     # Require the direct API probes. A missing dependency must never turn
     # a release run into the smaller simulator-only suite.
     : "${CELLS_TEST_PG_IMAGE:?Set a trusted local PostgreSQL 18 image ID}"
-    if [[ $1 == stack || $1 == terminal ]]; then
+    if [[ $1 == stack || $1 == terminal || $1 == previews ]]; then
       : "${CELLS_TEST_HYBRID_CURL:?Set the absolute path to curl with X25519MLKEM768 support}"
       [[ "$CELLS_TEST_HYBRID_CURL" = /* && -x "$CELLS_TEST_HYBRID_CURL" ]] || {
         echo 'CELLS_TEST_HYBRID_CURL must point to an executable' >&2; exit 2;
@@ -15,7 +16,7 @@ case "${1:-full}" in
     fi
     controller_features=pg
     mcp_features=sandbox,probe
-    if [[ $1 == terminal || $1 == forward ]]; then
+    if [[ $1 == terminal || $1 == forward || $1 == previews ]]; then
       if [[ -n ${CELLS_TEST_FIRECRACKER:-} ]]; then
         [[ -z ${CELLS_TEST_TERMINAL_GUEST:-} && "$CELLS_TEST_FIRECRACKER" = /* &&
            -x "$CELLS_TEST_FIRECRACKER/runner" ]] || exit 2
@@ -33,6 +34,12 @@ case "${1:-full}" in
     else
       unset CELLS_TEST_TERMINAL_GUEST
     fi
+    if [[ $1 == previews ]]; then
+      : "${CELLS_TEST_FIRECRACKER:?Prepare an isolated Firecracker fixture with --with-previews}"
+      export CELLS_TEST_PREVIEWS=1 VITE_CELLS_PREVIEWS=1
+      controller_features=previews
+      mcp_features=previews,probe
+    fi
     unset CELLS_TEST_FORWARD CELLS_TEST_RELAY
     unset CELLS_TEST_PLANNER CELLS_TEST_LARGE_PROJECT CELLS_TEST_PROJECT
     export CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$PWD/target/stack" CELLS_TEST_STACK_BUILD=1
@@ -43,7 +50,11 @@ case "${1:-full}" in
     else
       (cd ../cells-mcp && cargo build --locked --features "$mcp_features" --bin cells-mcp)
     fi
-    cargo build --locked --bins
+    if [[ $1 == previews ]]; then
+      cargo build --locked --bins --features previews
+    else
+      cargo build --locked --bins
+    fi
     dist=$(mktemp -d)
     trap 'rm -rf "$dist"' EXIT
     npm run build -- --outDir "$dist"
@@ -52,7 +63,7 @@ case "${1:-full}" in
       CELLS_TEST_MCP=0 CELLS_TEST_FORWARD=1 CELLS_TEST_DIST="$dist" python3 -Bu tests/stack.py
       exit 0
     fi
-    if [[ $1 == terminal ]]; then
+    if [[ $1 == terminal || $1 == previews ]]; then
       unset CELLS_TEST_TASKS CELLS_TEST_PORTAL CELLS_TEST_SANDBOX CELLS_TEST_COMPUTE
       CELLS_TEST_MCP=1 CELLS_TEST_DIST="$dist" python3 -Bu tests/stack.py
       exit 0
@@ -66,23 +77,26 @@ case "${1:-full}" in
     export CELLS_TEST_TASKS=1 CELLS_TEST_PORTAL=1 CELLS_TEST_DIST="$dist"
     python3 -Bu tests/stack.py
     exit 0 ;;
-  *) echo 'usage: ./check [fast|full|stack|forward|relay|terminal]' >&2; exit 2 ;;
+  *) echo 'usage: ./check [fast|full|stack|forward|relay|terminal|previews]' >&2; exit 2 ;;
 esac
 for dep in cells-core; do
   [[ -f "../$dep/Cargo.toml" ]] || { echo "Missing sibling ../$dep" >&2; exit 1; }
 done
 cargo fmt --check
 cargo test --locked --quiet
+cargo test --locked --quiet --features previews --bin cells-portal
 npm test
 node tests/boundaries.mjs
 python3 -B tests/test_compute_fixture.py
 python3 -B tests/test_firecracker.py
+python3 -B tests/test_preview.py
 if [[ ${1:-full} == fast ]]; then
   node_modules/.bin/tsc --noEmit
   exit 0
 fi
 python3 -B deploy/test_portal_release.py
 cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --all-targets --all-features -- -D warnings
 node_modules/.bin/prettier --check ui index.html work.html vite.config.ts tests/boundaries.mjs
 # Do not replace the bundle the local viewer may be serving.
 dist=$(mktemp -d)
@@ -90,3 +104,9 @@ trap 'rm -rf "$dist"' EXIT
 npm run build -- --outDir "$dist"
 CELLS_TEST_DIST="$dist" python3 -B tests/console.py
 CELLS_TEST_DIST="$dist" python3 -B tests/work.py
+if grep -R -F -q 'App snapshots' "$dist/assets"; then
+  echo "Experimental snapshots leaked into the default bundle" >&2
+  exit 1
+fi
+VITE_CELLS_PREVIEWS=1 npm run build -- --outDir "$dist/lab"
+CELLS_TEST_DIST="$dist/lab" python3 -B tests/preview/browser.py
