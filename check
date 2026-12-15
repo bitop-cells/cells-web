@@ -6,14 +6,14 @@ unset CELLS_TEST_INSIGHTS VITE_CELLS_INSIGHTS
 unset CELLS_TEST_LIFECYCLE VITE_CELLS_LIFECYCLE
 unset CELLS_TEST_POLICY VITE_CELLS_POLICY CELLS_TEST_DEVELOPMENT CELLS_TEST_TEMPLATES CELLS_TEST_CACHE
 unset CELLS_TEST_VOLUMES CELLS_TEST_SNAPSHOTS CELLS_TEST_BUDGETS CELLS_TEST_SNAPSHOT_BUDGETS
-unset CELLS_TEST_SECRETS CELLS_TEST_PROJECT_READER CELLS_TEST_HANDOFF
+unset CELLS_TEST_SECRETS CELLS_TEST_PROJECT_READER CELLS_TEST_HANDOFF CELLS_TEST_SDK
 if [[ ${1:-} == budget-snapshots ]]; then
   export CELLS_TEST_SNAPSHOT_BUDGETS=1
   set -- snapshots
 fi
 case "${1:-full}" in
   fast|full) ;;
-  stack|forward|relay|terminal|previews|member|insights|lifecycle|policy|development|templates|cache|volumes|snapshots|budgets|secrets|project-reader|handoff)
+  stack|forward|relay|terminal|previews|member|insights|lifecycle|policy|development|templates|cache|volumes|snapshots|budgets|secrets|project-reader|handoff|sdk)
     # Require the direct API probes. A missing dependency must never turn
     # a release run into the smaller simulator-only suite.
     : "${CELLS_TEST_PG_IMAGE:?Set a trusted local PostgreSQL 18 image ID}"
@@ -25,6 +25,12 @@ case "${1:-full}" in
     fi
     controller_features=pg
     mcp_features=sandbox,probe
+    if [[ $1 == sdk ]]; then
+      : "${CELLS_TEST_FIRECRACKER:?Prepare the isolated --with-lifecycle fixture}"
+      export CELLS_TEST_SDK=1
+      # Use only the ARM64 placement probe to wait for the worker link.
+      controller_features=templates
+    fi
     if [[ $1 == handoff ]]; then
       : "${CELLS_TEST_FIRECRACKER:?Prepare the isolated --with-lifecycle fixture}"
       export CELLS_TEST_HANDOFF=1
@@ -152,7 +158,7 @@ case "${1:-full}" in
       CELLS_TEST_MCP=0 CELLS_TEST_FORWARD=1 CELLS_TEST_DIST="$dist" python3 -Bu tests/stack.py
       exit 0
     fi
-    if [[ $1 == terminal || $1 == previews || $1 == member || $1 == insights || $1 == lifecycle || $1 == policy || $1 == development || $1 == templates || $1 == cache || $1 == volumes || $1 == snapshots || $1 == budgets || $1 == secrets || $1 == project-reader || $1 == handoff ]]; then
+    if [[ $1 == terminal || $1 == previews || $1 == member || $1 == insights || $1 == lifecycle || $1 == policy || $1 == development || $1 == templates || $1 == cache || $1 == volumes || $1 == snapshots || $1 == budgets || $1 == secrets || $1 == project-reader || $1 == handoff || $1 == sdk ]]; then
       unset CELLS_TEST_TASKS CELLS_TEST_PORTAL CELLS_TEST_SANDBOX CELLS_TEST_COMPUTE
       CELLS_TEST_MCP=1 CELLS_TEST_DIST="$dist" python3 -Bu tests/stack.py
       exit 0
@@ -166,7 +172,7 @@ case "${1:-full}" in
     export CELLS_TEST_TASKS=1 CELLS_TEST_PORTAL=1 CELLS_TEST_DIST="$dist"
     python3 -Bu tests/stack.py
     exit 0 ;;
-  *) echo 'usage: ./check [fast|full|stack|forward|relay|terminal|previews|member|insights|lifecycle|policy|development|templates|cache|volumes|snapshots|budgets|budget-snapshots|secrets|project-reader|handoff]' >&2; exit 2 ;;
+  *) echo 'usage: ./check [fast|full|stack|forward|relay|terminal|previews|member|insights|lifecycle|policy|development|templates|cache|volumes|snapshots|budgets|budget-snapshots|secrets|project-reader|handoff|sdk]' >&2; exit 2 ;;
 esac
 for dep in cells-core; do
   [[ -f "../$dep/Cargo.toml" ]] || { echo "Missing sibling ../$dep" >&2; exit 1; }

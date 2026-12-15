@@ -596,6 +596,22 @@ database and test credentials. The controller's
 [budget feature](https://github.com/bitop-cells/cells-controller#shared-team-budgets-in-a-disposable-installation)
 is disabled by default.
 
+### Verify Python and TypeScript clients
+
+With a matching `cells-mcp` checkout, Python 3.9 or later, Node 22 and
+the ordinary isolated ARM64 lifecycle lab, run
+`CELLS_TEST_FIRECRACKER=/absolute/path/to/lab ./check sdk`. Use the same
+PostgreSQL image and hybrid TLS client as the other signed suites.
+First run `./sdk/check` in cells-mcp to validate both installable packages.
+
+The SDK check runs both clients against one disposable, quota-one
+runner. Each launches a Cell directly and loses a separate successful
+reply through a test-only stdio relay. The other SDK recovers by the
+original request ID. The suite checks the guest boot, a UTF-8 transfer,
+lease and generation across controller and guest restarts, rejection of
+a stale command and release of the original reservation. Placement
+inspection is simulated. The VM commands and transfers are real.
+
 ### Verify an agent handoff
 
 Use the ordinary isolated `--with-lifecycle` Firecracker fixture, the

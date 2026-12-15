@@ -475,6 +475,7 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
     with_snapshots = os.environ.get("CELLS_TEST_SNAPSHOTS") == "1"
     with_volumes = os.environ.get("CELLS_TEST_VOLUMES") == "1"
     with_budgets = os.environ.get("CELLS_TEST_BUDGETS") == "1"
+    with_sdk = os.environ.get("CELLS_TEST_SDK") == "1"
     with_handoff = os.environ.get("CELLS_TEST_HANDOFF") == "1"
     with_reader = os.environ.get("CELLS_TEST_PROJECT_READER") == "1"
     with_secrets = os.environ.get("CELLS_TEST_SECRETS") == "1"
@@ -482,9 +483,9 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
     assert not budget_snapshots or with_snapshots
     assert sum((with_member, with_previews, with_insights, with_lifecycle, with_policy,
                 with_development, with_templates, with_cache, with_volumes, with_snapshots,
-                with_budgets, with_secrets, with_reader, with_handoff)) <= 1
+                with_budgets, with_secrets, with_reader, with_handoff, with_sdk)) <= 1
     with_guest_compute = any((with_development, with_templates, with_cache, with_volumes,
-                              with_snapshots, with_budgets, with_secrets, with_reader, with_handoff))
+                              with_snapshots, with_budgets, with_secrets, with_reader, with_handoff, with_sdk))
     if with_guest_compute:
         assert with_mcp and firecracker and not (with_compute or with_forward or durable or with_sandbox)
     with_guest_portal = with_previews or with_member or with_insights or with_lifecycle or with_policy
@@ -508,12 +509,12 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         compute_task_worker = prepare_compute(
             tmp, env, accounts, provision, durable=durable
         )
-        if with_handoff or with_templates or with_cache or with_volumes or (with_snapshots and not budget_snapshots):
+        if with_sdk or with_handoff or with_templates or with_cache or with_volumes or (with_snapshots and not budget_snapshots):
             accounts["compute-one"]["quota"] = 1
         if durable or with_guest_portal:
             for person in ("one", "two"):
                 accounts["compute-" + person]["compute_owner"] = "member-" + person
-        if terminal_guest or with_volumes or with_snapshots or with_secrets or with_reader or with_handoff:
+        if terminal_guest or with_volumes or with_snapshots or with_secrets or with_reader or with_handoff or with_sdk:
             for person in ("one", "two"):
                 accounts["compute-" + person]["compute_owner"] = "compute-owner"
         if with_budgets:
@@ -977,6 +978,9 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         project_worker = ComputeWorker()
         project_worker.budget_inspections = 0
         verify_budgets(tmp, sql, project_worker, api, os.environ["CELLS_TEST_HYBRID_CURL"])
+    if with_sdk:
+        from sdk_fixture import verify_preview
+        verify_preview(tmp, root, api, stack_binary(root, "cells-mcp", "cells-mcp"), sql)
     if with_lifecycle or with_guest_compute or (with_policy and firecracker):
         # The nested supervisor only accepts explicit ARM64 placement.
         sites = json.loads((tmp / "sites").read_text())
@@ -996,6 +1000,12 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             from secret_fixture import install
             install(tmp)
         restart_controller(lambda roster: None)
+    if with_sdk:
+        from firecracker.managed import ManagedWorker
+        from sdk_fixture import verify_sdks
+        project_worker = ManagedWorker(cleanup, firecracker, transfers=True)
+        verify_sdks(tmp, root, open_mcp, sql, project_worker, restart_controller,
+                    api, os.environ["CELLS_TEST_HYBRID_CURL"], stack_binary(root, "cells-mcp", "cells-mcp"))
     if with_handoff:
         from handoff_fixture import HandoffWorker
         project_worker = HandoffWorker(cleanup, firecracker)
