@@ -88,6 +88,13 @@ class SerialExchange(unittest.TestCase):
 
 
 class Firecracker(unittest.TestCase):
+    # The snapshot case needs a separate volume for the attached-disk refusal.
+    lifecycle_modes = (
+        ("lifecycle", False, False),
+        ("lifecycle,volumes", True, False),
+        ("lifecycle,volumes,snapshots", True, True),
+    )
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -126,6 +133,10 @@ class Firecracker(unittest.TestCase):
         path.parent.mkdir(exist_ok=True, parents=True)
         path.write_bytes(b"fixture")
 
+    def arguments(self, *flags):
+        paths = ("stage", "receipt", "public", "boot", "registry", "output")
+        return prepare.parse_args([f"--{name}={self.root}" for name in paths] + list(flags))
+
     def assert_stale_lab(self, start, **mode):
         with self.assertRaisesRegex(ValueError, "changed during"):
             prepare.fingerprint(self.lab, expected=start, **mode)
@@ -147,9 +158,7 @@ class Firecracker(unittest.TestCase):
         self.assert_stale_lab(expected, development=False)
 
     def test_development_and_volumes_require_explicit_isolated_lifecycle(self):
-        args = SimpleNamespace(development=None, with_lifecycle=False, with_forward=False,
-                               with_previews=False, with_member=False, with_insights=False,
-                               with_volumes=False)
+        args = self.arguments()
         for mode, option, value in ((prepare.development_mode, "development", self.root / "development"),
                                     (prepare.volumes_mode, "with_volumes", True)):
             self.assertIs(mode(args), False)
@@ -170,9 +179,39 @@ class Firecracker(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mode(args)
 
+    def test_snapshots_default_off_for_existing_callers(self):
+        args = self.arguments("--with-lifecycle", "--development", str(self.root))
+        self.assertIs(args.with_snapshots, False)
+        del args.with_snapshots
+        self.assertIs(prepare.snapshots_mode(args), False)
+        self.assertIs(prepare.development_mode(args), True)
+
+    @patch.object(prepare, "run", side_effect=AssertionError("unexpected build"))
+    def test_snapshots_require_isolated_lifecycle_with_volumes(self, run):
+        flags = ("--with-lifecycle", "--with-volumes")
+        self.assertIs(prepare.snapshots_mode(self.arguments(*flags)), False)
+        args = self.arguments(*flags, "--with-snapshots")
+        self.assertIs(prepare.snapshots_mode(args), True)
+        self.assertIs(prepare.volumes_mode(args), True)
+        for flag, invalid in (("with_lifecycle", False), ("with_volumes", False),
+                              ("with_forward", True), ("with_previews", True),
+                              ("with_member", True), ("with_insights", True),
+                              ("development", self.root / "development")):
+            with self.subTest(flag=flag), patch.object(args, flag, invalid):
+                with self.assertRaisesRegex(ValueError, "--with-snapshots"):
+                    prepare.snapshots_mode(args)
+                if flag != "development":
+                    options = {name.removeprefix("with_"): value for name, value in vars(args).items()
+                               if name.startswith("with_")}
+                    with self.assertRaisesRegex(ValueError, "snapshot mode"):
+                        prepare.build(self.root, self.root, b"unused", **options)
+        run.assert_not_called()
+
     def test_fingerprint_and_verify_reject_mode_switches(self):
         self.file(prepare.HERE / "volumes.rs")
-        modes = ({}, {"development": True}, {"volumes": True})
+        self.file(prepare.HERE / "snapshots.rs")
+        modes = ({}, {"development": True}, {"volumes": True},
+                 {"volumes": True, "snapshots": True})
         for mode in modes:
             start, _ = self.record(**mode)
             prepare.verify(self.lab, **mode)
@@ -180,51 +219,63 @@ class Firecracker(unittest.TestCase):
                 if mode != other:
                     with self.subTest(mode=mode, other=other):
                         self.assert_stale_lab(start, **other)
-        with self.assertRaises(ValueError):
-            prepare.sources(development=True, volumes=True)
+        for invalid in ({"development": True, "volumes": True}, {"snapshots": True},
+                        {"development": True, "volumes": True, "snapshots": True}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                prepare.sources(**invalid)
 
-    def test_only_volumes_binds_the_additional_host_module(self):
-        module = prepare.HERE / "volumes.rs"
-        name = str(module.relative_to(self.root))
-        base = prepare.sources()
+    def test_optional_host_modules_are_bound_only_when_enabled(self):
         development = prepare.sources(development=True)
-        module.write_bytes(b"volume fixture")
-        start, built = self.record(volumes=True)
-        self.assertEqual(start, {**base, name: hashlib.sha256(module.read_bytes()).hexdigest()})
-        self.assertEqual(built[name], start[name])
-        module.write_bytes(b"changed")
-        self.assert_stale_lab(start, volumes=True)
-        self.assertEqual(prepare.sources(), base)
-        self.assertEqual(prepare.sources(development=True), development)
-        module.unlink()
-        module.symlink_to(prepare.HERE / "lifecycle.rs")
-        with self.assertRaisesRegex(ValueError, "regular input"):
-            prepare.verify(self.lab, volumes=True)
+        previous = {}
+        for feature in ("volumes", "snapshots"):
+            with self.subTest(feature=feature):
+                mode = {**previous, feature: True}
+                base = prepare.sources(**previous)
+                module = prepare.HERE / (feature + ".rs")
+                name = str(module.relative_to(self.root))
+                module.write_bytes(feature.encode())
+                start, built = self.record(**mode)
+                self.assertEqual(start, {**base, name: hashlib.sha256(module.read_bytes()).hexdigest()})
+                self.assertEqual(built[name], start[name])
+                module.write_bytes(b"changed")
+                self.assert_stale_lab(start, **mode)
+                self.assertEqual(prepare.sources(**previous), base)
+                self.assertEqual(prepare.sources(development=True), development)
+                module.unlink()
+                module.symlink_to(prepare.HERE / "lifecycle.rs")
+                with self.assertRaisesRegex(ValueError, "regular input"):
+                    prepare.verify(self.lab, **mode)
+                module.unlink()
+                self.file(module)
+                previous = mode
 
     @patch.object(prepare, "run", return_value=b"unix:///fixture")
-    def test_volume_build_stages_the_module_and_formats_offline(self, run):
+    def test_lifecycle_build_stages_selected_modules_and_formats_offline(self, run):
         self.file(self.root / "cells-runtime/src/pilot/managed.rs")
         (self.root / "cells-runtime/src/bin").mkdir()
         (prepare.HERE / "volumes.rs").write_bytes(b"volume module")
+        (prepare.HERE / "snapshots.rs").write_bytes(b"snapshot module")
         registry = self.root / "registry"
         for part in ("cache", "index", "src"):
             (registry / part).mkdir(parents=True)
-        for volumes in (False, True):
-            with self.subTest(volumes=volumes):
-                tmp = self.root / ("volumes" if volumes else "ordinary")
+        for features, volumes, snapshots in self.lifecycle_modes:
+            with self.subTest(features=features):
+                tmp = self.root / features
                 prepare.build(tmp, registry, b"signed Ubuntu", forward=False,
-                              lifecycle=True, volumes=volumes)
+                              lifecycle=True, volumes=volumes, snapshots=snapshots)
                 modules = tmp / "source/cells-runtime/src/bin/host"
                 self.assertEqual((modules / "lifecycle.rs").read_bytes(), b"fixture")
                 self.assertEqual((modules / "volumes.rs").exists(), volumes)
                 if volumes:
                     self.assertEqual((modules / "volumes.rs").read_bytes(), b"volume module")
+                self.assertEqual((modules / "snapshots.rs").exists(), snapshots)
+                if snapshots:
+                    self.assertEqual((modules / "snapshots.rs").read_bytes(), b"snapshot module")
                 self.assertEqual((tmp / "ubuntu.gz").read_bytes(), b"signed Ubuntu")
                 command = run.call_args.args
                 self.assertIn("--network=none", command)
                 self.assertIn("--pull=never", command)
                 script = command[-1]
-                features = "lifecycle,volumes" if volumes else "lifecycle"
                 self.assertIn(f"--features {features} --bin cells-guest --bin host", script)
                 self.assertIn('"$lib/ld-linux-aarch64.so.1" --library-path "$lib"', script)
                 self.assertIn('/tmp/usr/sbin/mke2fs -q -t ext4 -F -m 0 "/tmp/$1.ext4" "$2"', script)
@@ -239,7 +290,7 @@ class Firecracker(unittest.TestCase):
         proof = {"manifest": {"commits": {}}}
         receipt.write_text(json.dumps(proof))
         base = ("firecracker", "vmlinux", "ubuntu.gz", "initrd.gz")
-        for name in (*base, "volume.gz"):
+        for name in (*base, "volume.gz", "snapshots"):
             (self.root / name).write_bytes(name.encode())
 
         def read(names):
@@ -251,10 +302,18 @@ class Firecracker(unittest.TestCase):
 
         self.assertEqual(read(base), {name: name.encode() for name in base})
         release.verify.assert_called_once_with(self.root / "public", release.describe.return_value, proof)
-        with self.assertRaisesRegex(ValueError, "unexpected"):
-            read((*base, "volume.gz"))
+        for extra in ("volume.gz", "snapshots"):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "unexpected"):
+                read((*base, extra))
         with self.assertRaisesRegex(ValueError, "incomplete"):
             read(base[:-1])
+        kernel = self.root / "vmlinux"
+        kernel.rename(self.root / "kernel")
+        kernel.symlink_to(self.root / "kernel")
+        with self.assertRaisesRegex(ValueError, "regular boot asset"):
+            read(base)
+        kernel.unlink()
+        (self.root / "kernel").rename(kernel)
         (self.root / "ubuntu.gz").write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "boot hash mismatch"):
             read(base)
@@ -263,12 +322,13 @@ class Firecracker(unittest.TestCase):
     @patch.object(prepare, "signed_assets")
     @patch.object(prepare, "build")
     @patch.object(prepare, "run")
-    def test_volume_is_separate_from_scratch_and_the_four_boot_hashes(self, run, build, signed, platform):
+    def test_lab_extras_are_separate_from_scratch_and_the_four_boot_hashes(self, run, build, signed, platform):
         platform.system.return_value = "Darwin"
         platform.machine.return_value = "arm64"
         checked = ("firecracker", "vmlinux", "ubuntu.gz", "initrd.gz")
         signed.return_value = {name: name.encode() for name in checked}
         self.file(prepare.HERE / "volumes.rs")
+        self.file(prepare.HERE / "snapshots.rs")
         binaries = self.root / "binaries"
         binaries.mkdir()
         for name in ("cells-guest", "host", "empty.gz", "volume.gz"):
@@ -281,23 +341,25 @@ class Firecracker(unittest.TestCase):
             return b"guest dependency"
 
         run.side_effect = fake_command
-        for volumes in (False, True):
-            args = SimpleNamespace(development=None, with_lifecycle=True, with_forward=False,
-                                   with_previews=False, with_member=False, with_insights=False,
-                                   with_volumes=volumes, stage=self.root, receipt=self.root,
-                                   public=self.root, boot=self.root, registry=self.root,
-                                   output=self.root / ("volumes" if volumes else "ordinary"))
-            with self.subTest(volumes=volumes), patch.object(prepare, "archive", wraps=prepare.archive) as archive:
+        for features, volumes, snapshots in self.lifecycle_modes:
+            args = self.arguments(*("--with-" + name for name in features.split(",")))
+            args.output = self.root / features
+            with self.subTest(features=features), patch.object(prepare, "archive", wraps=prepare.archive) as archive:
                 with patch.object(prepare.os, "getuid", return_value=501), patch("builtins.print"):
                     prepare.prepare(args)
-                prepare.verify(args.output, volumes=volumes)
+                prepare.verify(args.output, volumes=volumes, snapshots=snapshots)
                 self.assertEqual(build.call_args.kwargs["volumes"], volumes)
+                self.assertEqual(build.call_args.kwargs["snapshots"], snapshots)
                 self.assertEqual(build.call_args.args[2], signed.return_value["ubuntu.gz"])
+                self.assertNotIn("assets/snapshots", archive.call_args_list[0].args[0])
                 host = archive.call_args.args[0]
                 self.assertEqual(host["assets/scratch.gz"], (False, b"empty.gz"))
                 self.assertEqual("assets/volume.gz" in host, volumes)
                 if volumes:
                     self.assertEqual(host["assets/volume.gz"], (False, b"volume.gz"))
+                self.assertEqual("assets/snapshots" in host, snapshots)
+                if snapshots:
+                    self.assertEqual(host["assets/snapshots"], (False, b""))
                 boot = prepare.ASSETS + "/"
                 self.assertEqual(host[boot + "ubuntu.gz"], (False, signed.return_value["ubuntu.gz"]))
                 sums = "".join(hashlib.sha256(host[boot + name][1]).hexdigest()
@@ -336,8 +398,10 @@ class Firecracker(unittest.TestCase):
                     self.fail("accepted invalid lab variant")
 
         self.file(prepare.HERE / "volumes.rs")
+        self.file(prepare.HERE / "snapshots.rs")
         refused("rebuild", lifecycle=True, development=True)
         refused("rebuild", lifecycle=True, volumes=True)
+        refused("rebuild", lifecycle=True, volumes=True, snapshots=True)
         self.record(development=True)
         refused("requires", development=True)
         refused("network", development=True, lifecycle=True, forward=True)
@@ -347,23 +411,37 @@ class Firecracker(unittest.TestCase):
         refused("requires", volumes=True)
         refused("requires", volumes=True, lifecycle=True, development=True)
         refused("network", volumes=True, lifecycle=True, forward=True)
+        refused("rebuild", lifecycle=True, volumes=True, snapshots=True)
+        refused("rebuild", lifecycle=True, development=True)
+        refused("rebuild", lifecycle=True)
+        refused("rebuild")
+        self.record(volumes=True, snapshots=True)
+        refused("requires", snapshots=True, lifecycle=True)
+        refused("requires", snapshots=True, volumes=True)
+        refused("requires", snapshots=True, volumes=True, lifecycle=True, development=True)
+        refused("network", snapshots=True, volumes=True, lifecycle=True, forward=True)
+        refused("rebuild", lifecycle=True, volumes=True)
         refused("rebuild", lifecycle=True, development=True)
         refused("rebuild", lifecycle=True)
         refused("rebuild")
         popen.assert_not_called()
 
-    @patch.object(client, "exchange", side_effect=["ready", "finished"])
+    @patch.object(client, "exchange")
     @patch.object(client.subprocess, "Popen")
-    def test_volume_machine_uses_the_lifecycle_runner(self, popen, exchange):
+    def test_volume_and_snapshot_machines_use_the_lifecycle_runner(self, popen, exchange):
         self.file(prepare.HERE / "volumes.rs")
-        self.record(volumes=True)
+        self.file(prepare.HERE / "snapshots.rs")
         proc = popen.return_value.__enter__.return_value
         proc.wait.return_value = 0
-        with client.machine(self.lab, lifecycle=True, volumes=True) as host:
-            self.assertIs(host, proc)
         lab = self.lab.resolve()
-        self.assertEqual(popen.call_args.args[0],
-                         [lab / "runner", lab / "boot/vmlinux", lab / "lab.cpio", "--lifecycle"])
+        for snapshots in (False, True):
+            with self.subTest(snapshots=snapshots):
+                self.record(volumes=True, snapshots=snapshots)
+                exchange.side_effect = ["ready", "finished"]
+                with client.machine(self.lab, lifecycle=True, volumes=True, snapshots=snapshots) as host:
+                    self.assertIs(host, proc)
+                self.assertEqual(popen.call_args.args[0],
+                                 [lab / "runner", lab / "boot/vmlinux", lab / "lab.cpio", "--lifecycle"])
 
     def test_private_lab_and_regular_outputs(self):
         self.lab.chmod(0o750)

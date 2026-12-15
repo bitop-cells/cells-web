@@ -60,7 +60,10 @@ def exchange(proc, args, timeout=6):
 
 
 @contextmanager
-def machine(lab, *, forward=False, lifecycle=False, development=False, volumes=False):
+def machine(lab, *, forward=False, lifecycle=False, development=False, volumes=False,
+            snapshots=False):
+    if snapshots and not volumes:
+        raise ValueError("snapshot mode requires lifecycle and volumes")
     if volumes and (not lifecycle or development):
         raise ValueError("volume mode requires lifecycle without development")
     if development and not lifecycle:
@@ -68,7 +71,7 @@ def machine(lab, *, forward=False, lifecycle=False, development=False, volumes=F
     if forward and lifecycle:
         raise ValueError("the lifecycle fixture cannot attach a network")
     lab = Path(lab).resolve(strict=True)
-    verify(lab, development=development, volumes=volumes)
+    verify(lab, development=development, volumes=volumes, snapshots=snapshots)
     command = [lab / "runner", lab / "boot/vmlinux", lab / "lab.cpio"]
     if forward:
         command.append("--forward")

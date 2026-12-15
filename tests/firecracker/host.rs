@@ -5,6 +5,9 @@ use cells_runtime::managed;
 #[cfg(feature = "lifecycle")]
 #[path = "host/lifecycle.rs"]
 mod lifecycle;
+#[cfg(feature = "snapshots")]
+#[path = "host/snapshots.rs"]
+mod snapshots;
 #[cfg(feature = "volumes")]
 #[path = "host/volumes.rs"]
 mod volumes;

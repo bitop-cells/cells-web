@@ -243,6 +243,10 @@ impl Unit {
                 ..,
             ] if valid(reference.split('@').next().unwrap_or("")) => (),
             ["list"] => (),
+            #[cfg(feature = "snapshots")]
+            ["snapshot-v1", "status" | "save" | "delete", ..] => (),
+            #[cfg(feature = "snapshots")]
+            ["snapshot-v1", "launch", ..] if self.0.is_none() => (),
             #[cfg(feature = "volumes")]
             ["reconcile"] => (),
             #[cfg(feature = "volumes")]
@@ -251,7 +255,9 @@ impl Unit {
             ["snapshot", id, "reserved"] if valid(id) => (),
             _ => return Err(io::Error::other("unexpected lifecycle command")),
         }
-        let result = if matches!(cmd[0], "run" | "start") {
+        let launches = matches!(cmd[0], "run" | "start")
+            || (cfg!(feature = "snapshots") && matches!(cmd, ["snapshot-v1", "launch", ..]));
+        let result = if launches {
             let done = AtomicBool::new(false);
             thread::scope(|scope| -> io::Result<_> {
                 let service = scope.spawn(|| -> io::Result<()> {
@@ -338,10 +344,17 @@ fn serve() -> io::Result<()> {
     fs::create_dir(Path::new(STORE).join("snapshots"))?;
     #[cfg(feature = "volumes")]
     let mut reservation = volumes::provision()?;
+    #[cfg(feature = "snapshots")]
+    snapshots::provision()?;
     send(json!("ready"))?;
     loop {
         let message = receive_bounded(66 * 1024)?;
         let cmd = args(&message);
+        #[cfg(feature = "snapshots")]
+        if cmd == ["fixture-snapshot-probe"] && unit.0.is_none() {
+            send(snapshots::probe(&listener)?)?;
+            continue;
+        }
         #[cfg(feature = "volumes")]
         if let ["fixture-power-loss", target] = cmd.as_slice() {
             reservation.interrupt(&mut unit.0, target)?;
@@ -353,6 +366,8 @@ fn serve() -> io::Result<()> {
                 unit.0.is_none() && managed::dispatch(Path::new(STORE), &["list"])? == json!([]),
                 "live allocation at teardown",
             )?;
+            #[cfg(feature = "snapshots")]
+            snapshots::teardown()?;
             #[cfg(feature = "volumes")]
             reservation.remove()?;
             return send(json!("finished"));

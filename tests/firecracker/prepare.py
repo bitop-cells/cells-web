@@ -32,13 +32,17 @@ def development_recipe():
     return recipe
 
 
-def sources(development=False, *, volumes=False):
+def sources(development=False, *, volumes=False, snapshots=False):
     """Identify the fixture and the exact sibling sources it builds."""
     paths = [HERE / name for name in ("init", "host.rs", "lifecycle.rs", "runner.m", "prepare.py")]
     if volumes:
         if development:
             raise ValueError("cannot combine development and volumes")
         paths.append(HERE / "volumes.rs")
+    if snapshots:
+        if not volumes:
+            raise ValueError("snapshot mode requires volumes")
+        paths.append(HERE / "snapshots.rs")
     paths.append(ROOT / "cells-runtime/managed/init")
     for name in ("cells-core", "cells-runtime"):
         repo = ROOT / name
@@ -60,23 +64,23 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def fingerprint(out, expected=None, *, development=False, volumes=False):
+def fingerprint(out, expected=None, *, development=False, volumes=False, snapshots=False):
     """Detect stale local builds. The local fixture directory itself must be trusted."""
-    current = sources(development, volumes=volumes)
+    current = sources(development, volumes=volumes, snapshots=snapshots)
     if expected is not None and current != expected:
         raise ValueError("sources changed during the Firecracker build")
     return {**current, **{name: digest(out / name)
                           for name in ("runner", "boot/vmlinux", "lab.cpio")}}
 
 
-def verify(out, *, development=False, volumes=False):
+def verify(out, *, development=False, volumes=False, snapshots=False):
     info = out.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise ValueError("the disposable lab must be private to this user")
     receipt = out / "checksums.json"
     if (not stat.S_ISREG(receipt.lstat().st_mode)
             or json.loads(receipt.read_bytes()) != fingerprint(
-                out, development=development, volumes=volumes)):
+                out, development=development, volumes=volumes, snapshots=snapshots)):
         raise ValueError("rebuild the Firecracker lab for these sources")
 
 
@@ -195,7 +199,9 @@ def curl_assets(docker, env):
 
 
 def build(tmp, registry, ubuntu, forward, previews=False, member=False, insights=False,
-          lifecycle=False, volumes=False):
+          lifecycle=False, volumes=False, snapshots=False):
+    if snapshots and (not lifecycle or not volumes or forward or previews or member or insights):
+        raise ValueError("snapshot mode requires isolated lifecycle and volumes")
     source, output = tmp / "source", tmp / "output"
     for repo in ("cells-core", "cells-runtime"):
         shutil.copytree(ROOT / repo / "src", source / repo / "src")
@@ -211,6 +217,8 @@ def build(tmp, registry, ubuntu, forward, previews=False, member=False, insights
         shutil.copyfile(HERE / "lifecycle.rs", src / "bin/host/lifecycle.rs")
         if volumes:
             shutil.copyfile(HERE / "volumes.rs", src / "bin/host/volumes.rs")
+        if snapshots:
+            shutil.copyfile(HERE / "snapshots.rs", src / "bin/host/snapshots.rs")
     # A registry cache is sufficient. Never mount $HOME or Cargo credentials.
     for part in ("cache", "index", "src"):
         shutil.copytree(registry / part, output / "cargo/registry" / part)
@@ -223,7 +231,7 @@ def build(tmp, registry, ubuntu, forward, previews=False, member=False, insights
         raise ValueError("local Docker Desktop socket required")
     http = curl_assets(docker, env) if forward else {}
     flags = {"previews": previews, "member": member, "insights": insights,
-             "lifecycle": lifecycle, "volumes": volumes}
+             "lifecycle": lifecycle, "volumes": volumes, "snapshots": snapshots}
     features = ",".join(name for name, enabled in flags.items() if enabled)
     script = BUILD
     if features:
@@ -247,7 +255,7 @@ def isolated_lifecycle(args):
 def development_mode(args):
     if args.development is None:
         return False
-    if args.with_volumes or not isolated_lifecycle(args):
+    if args.with_volumes or getattr(args, "with_snapshots", False) or not isolated_lifecycle(args):
         raise ValueError("use --development with --with-lifecycle only")
     return True
 
@@ -260,12 +268,21 @@ def volumes_mode(args):
     return True
 
 
+def snapshots_mode(args):
+    if not getattr(args, "with_snapshots", False):
+        return False
+    if args.development is not None or not args.with_volumes or not isolated_lifecycle(args):
+        raise ValueError("use --with-snapshots with --with-lifecycle and --with-volumes only")
+    return True
+
+
 def prepare(args):
     if platform.system() != "Darwin" or platform.machine() != "arm64" or not os.getuid():
         raise ValueError("use a non-root account on Apple silicon")
+    snapshots = snapshots_mode(args)
     development = development_mode(args)
     volumes = volumes_mode(args)
-    start = sources(development, volumes=volumes)
+    start = sources(development, volumes=volumes, snapshots=snapshots)
     inputs = signed_assets(args.stage, args.receipt, args.public, args.boot)
     # The signed Ubuntu drive stays unchanged. The development fixture
     # initializes a fresh private work disk from its own verified bytes.
@@ -282,7 +299,7 @@ def prepare(args):
         tmp = Path(temp)
         binary, http = build(tmp, args.registry, inputs["ubuntu.gz"], args.with_forward,
                              args.with_previews, args.with_member, args.with_insights,
-                             args.with_lifecycle, volumes=volumes)
+                             args.with_lifecycle, volumes=volumes, snapshots=snapshots)
         guest = {}
         for name in ("bin/busybox", "bin/vsock.ko", "bin/vmw_vsock_virtio_transport_common.ko",
                      "bin/vmw_vsock_virtio_transport.ko", "etc/ssl/certs/ca-certificates.crt"):
@@ -303,6 +320,8 @@ def prepare(args):
         }
         if volumes:
             host["assets/volume.gz"] = (False, (binary / "volume.gz").read_bytes())
+        if snapshots:
+            host["assets/snapshots"] = (False, b"")
         for asset in ("firecracker", "vmlinux", "ubuntu.gz"):
             host[ASSETS + "/" + asset] = (asset == "firecracker", inputs[asset])
         if args.with_lifecycle:
@@ -316,15 +335,15 @@ def prepare(args):
         run("clang", "-fobjc-arc", "-fblocks", "-Wall", "-Werror", "-framework", "Foundation",
             "-framework", "Virtualization", HERE / "runner.m", "-o", out / "runner")
         run("codesign", "--force", "--sign", "-", "--entitlements", entitlements, out / "runner")
-        built = fingerprint(out, expected=start, development=development, volumes=volumes)
+        built = fingerprint(out, expected=start, development=development, volumes=volumes,
+                            snapshots=snapshots)
         (out / "checksums.json").write_text(json.dumps(built, sort_keys=True))
         print("Verified both signatures and four base hashes. Test guest SHA-256",
               hashlib.sha256(guest["bin/cells-guest"][1]).hexdigest())
         print("Test initrd SHA-256", hashlib.sha256(initrd).hexdigest())
 
 
-if __name__ == "__main__":
-    os.umask(0o077)
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--development", type=Path, help="verified offline development image directory")
     parser.add_argument("--with-previews", action="store_true", help="enable one-use loopback reads in the guest and supervisor")
@@ -332,7 +351,14 @@ if __name__ == "__main__":
     parser.add_argument("--with-insights", action="store_true", help="enable bounded VM resource measurements")
     parser.add_argument("--with-lifecycle", action="store_true", help="exercise approved transitions with ARM admission")
     parser.add_argument("--with-volumes", action="store_true", help="add a 64 MiB ext4 disk to the isolated lifecycle lab")
+    parser.add_argument("--with-snapshots", action="store_true",
+                        help="exercise snapshots with --with-lifecycle and --with-volumes only")
     parser.add_argument("--with-forward", action="store_true", help="include pinned ARM64 curl in the test host")
     for option in ("stage", "receipt", "public", "boot", "registry", "output"):
         parser.add_argument("--" + option, type=Path, required=True)
-    prepare(parser.parse_args())
+    return parser.parse_args(argv)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    prepare(parse_args())

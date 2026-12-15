@@ -540,6 +540,35 @@ Firecracker guests. The lab substitutes placement reports and a local
 child supervisor for systemd. Persistence ends with the outer test VM.
 No public endpoint or live worker is involved.
 
+### Verify agent snapshots and clones
+
+Follow the [volume lab prerequisites](#verify-a-persistent-volume).
+Use a fresh private `lab` path. The snapshot fixture requires its
+own receipt, a 4 GiB RAM filesystem and the separate volume fixture.
+
+```bash
+(
+  set -euo pipefail
+  python3 -B tests/firecracker/prepare.py --with-lifecycle --with-volumes --with-snapshots \
+    --stage "${worker:?}" --receipt "${receipt:?}" --public "${public:?}" \
+    --boot "${boot:?}" --registry "${registry:?}" --output "${lab:?}"
+  CELLS_TEST_FIRECRACKER="$lab" ./check snapshots
+)
+```
+
+The test writes different markers to scratch and the mounted volume.
+It rejects saving an attached volume, detaches the drive, saves the
+stopped Cell, deletes the source and launches two copies in sequence.
+It checks that the first clone's writes stay private and that the
+original volume marker returns only after a separate attachment.
+
+The test also alters one byte in the saved image, refuses a first boot
+after copying and withholds successful save, launch and delete replies
+from the launcher. It checks the ledger after controller restarts,
+races saves against the same revision and verifies teardown. Recovery
+assumes the controller received the worker's reply. The outer host is
+disposable and substitutes local process management and placement reports.
+
 ### Verify the combined compute stack
 
 For one repeatable run, set `CELLS_TEST_PG_IMAGE` as above and

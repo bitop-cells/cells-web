@@ -8,8 +8,9 @@ from .client import exchange, machine
 class ManagedWorker:
     """Forward ordinary commands unchanged and mirror confirmed transitions for list."""
 
-    def __init__(self, cleanup, lab, *, development=False, transfers=False, volumes=False):
-        self.host = cleanup.enter_context(machine(lab, lifecycle=True, development=development, volumes=volumes))
+    def __init__(self, cleanup, lab, *, development=False, transfers=False, volumes=False, snapshots=False):
+        self.host = cleanup.enter_context(machine(lab, lifecycle=True, development=development,
+                                                  volumes=volumes, snapshots=snapshots))
         self.volumes = volumes
         self.development = development
         self.allow_transfers = development or transfers

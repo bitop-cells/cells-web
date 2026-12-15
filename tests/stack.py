@@ -470,10 +470,11 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
     with_development = os.environ.get("CELLS_TEST_DEVELOPMENT") == "1"
     with_templates = os.environ.get("CELLS_TEST_TEMPLATES") == "1"
     with_cache = os.environ.get("CELLS_TEST_CACHE") == "1"
+    with_snapshots = os.environ.get("CELLS_TEST_SNAPSHOTS") == "1"
     with_volumes = os.environ.get("CELLS_TEST_VOLUMES") == "1"
     assert sum((with_member, with_previews, with_insights, with_lifecycle, with_policy,
-                with_development, with_templates, with_cache, with_volumes)) <= 1
-    with_guest_compute = with_development or with_templates or with_cache or with_volumes
+                with_development, with_templates, with_cache, with_volumes, with_snapshots)) <= 1
+    with_guest_compute = with_development or with_templates or with_cache or with_volumes or with_snapshots
     if with_guest_compute:
         assert with_mcp and firecracker and not (with_compute or with_forward or durable or with_sandbox)
     with_guest_portal = with_previews or with_member or with_insights or with_lifecycle or with_policy
@@ -497,12 +498,12 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         compute_task_worker = prepare_compute(
             tmp, env, accounts, provision, durable=durable
         )
-        if with_templates or with_cache or with_volumes:
+        if with_templates or with_cache or with_volumes or with_snapshots:
             accounts["compute-one"]["quota"] = 1
         if durable or with_guest_portal:
             for person in ("one", "two"):
                 accounts["compute-" + person]["compute_owner"] = "member-" + person
-        if terminal_guest or with_volumes:
+        if terminal_guest or with_volumes or with_snapshots:
             for person in ("one", "two"):
                 accounts["compute-" + person]["compute_owner"] = "compute-owner"
     with_relay = os.environ.get("CELLS_TEST_RELAY") == "1"
@@ -712,7 +713,8 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             timeout = 100 if os.environ.get("CELLS_TEST_LARGE_PROJECT") == "1" else 20
             # Wait for the managed host's bounded launch result.
             if (with_guest_compute and method == "tools/call"
-                    and params["name"] in ("create_cell", "launch_cell_template", "start_cell")):
+                    and params["name"] in ("create_cell", "launch_cell_template", "launch_cell_snapshot",
+                                           "save_cell_snapshot", "start_cell")):
                 timeout = 45
             if (with_cache and method == "tools/call"
                     and params["name"] in ("cache_dependency", "restore_dependency")):
@@ -925,10 +927,18 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         sites = json.loads((tmp / "sites").read_text())
         sites["worker"]["arch"] = "arm64"
         (tmp / "sites").write_text(json.dumps(sites))
-        if with_volumes:
+        if with_volumes or with_snapshots:
             from volume_fixture import install
             install(tmp)
+        if with_snapshots:
+            from snapshot_fixture import install_snapshot
+            install_snapshot(tmp)
         restart_controller(lambda roster: None)
+    if with_snapshots:
+        from snapshot_fixture import SnapshotWorker, verify_snapshots
+        project_worker = SnapshotWorker(cleanup, firecracker)
+        verify_snapshots(tmp, open_mcp, sql, project_worker, restart_controller, api,
+                         os.environ["CELLS_TEST_HYBRID_CURL"])
     if with_volumes:
         from volume_fixture import VolumeWorker, verify_volumes
         from volume_unmount import verify_busy

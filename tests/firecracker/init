@@ -46,7 +46,11 @@ host() {
         # This RAM-only VM owns its mount and cgroup namespaces. Exercise
         # the real ARM admission checks with a separate, bounded store.
         test "$(ls /sys/class/net)" = lo
-        mount -t tmpfs -o size=3G,nodev,nosuid,noexec tmpfs /work
+        work_size=3G
+        if test -f /assets/snapshots && test ! -L /assets/snapshots; then
+            work_size=4G
+        fi
+        mount -t tmpfs -o "size=$work_size,nodev,nosuid,noexec" tmpfs /work
         mount -t cgroup2 none /sys/fs/cgroup
         echo '+cpu +memory' >/sys/fs/cgroup/cgroup.subtree_control
         slice=/sys/fs/cgroup/bitopcells.slice
