@@ -8,16 +8,17 @@ from .client import exchange, machine
 class ManagedWorker:
     """Forward ordinary commands unchanged and mirror confirmed transitions for list."""
 
-    def __init__(self, cleanup, lab, *, development=False):
+    def __init__(self, cleanup, lab, *, development=False, transfers=False):
         self.host = cleanup.enter_context(machine(lab, lifecycle=True, development=development))
         self.development = development
+        self.allow_transfers = development or transfers
         self.record = None
         self.launches = 0
 
     def handle(self, op, args, cells):
         # The multi-call process launcher uploads its supervisor script.
         assert (op in {"run", "status", "exec", "stop", "start", "delete"}
-                or self.development and op in {"put", "get"}), op
+                or self.allow_transfers and op in {"put", "get"}), op
         assert args[0] == op and "member-v1" not in args
         if op == "run":
             self.launches += 1

@@ -318,7 +318,7 @@ fn serve() -> io::Result<()> {
     fs::create_dir(Path::new(STORE).join("snapshots"))?;
     send(json!("ready"))?;
     loop {
-        let message = receive()?;
+        let message = receive_bounded(66 * 1024)?;
         let cmd = args(&message);
         if cmd == ["exit"] {
             require(

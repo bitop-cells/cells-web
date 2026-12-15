@@ -31,14 +31,25 @@ fn require(ok: bool, msg: &'static str) -> io::Result<()> {
 }
 
 fn receive() -> io::Result<Vec<String>> {
+    receive_bounded(8192)
+}
+
+fn receive_bounded(limit: usize) -> io::Result<Vec<String>> {
     let mut input = io::stdin().lock();
     let mut size = [0; 4];
     input.read_exact(&mut size)?;
     let size = u32::from_be_bytes(size) as usize;
-    require((1..=8192).contains(&size), "bad request size")?;
+    require((1..=limit).contains(&size), "bad request size")?;
     let mut data = vec![0; size];
     input.read_exact(&mut data)?;
-    Ok(serde_json::from_slice(&data)?)
+    let message: Vec<String> = serde_json::from_slice(&data)?;
+    // One 48 KiB guest transfer expands to 64 KiB of base64 plus metadata.
+    // No other serial command may use this extra space.
+    require(
+        size <= 8192 || (message.len() == 7 && message[0] == "put" && message[6].len() <= 65536),
+        "oversized request",
+    )?;
+    Ok(message)
 }
 
 fn send(reply: Value) -> io::Result<()> {

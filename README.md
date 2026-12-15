@@ -490,6 +490,26 @@ and unit removal and zero outstanding assignments or quota charges.
 The microVM, encrypted worker link and PostgreSQL ledger are real.
 Placement reports and the systemd unit manager are simulated.
 
+### Verify a private dependency cache
+
+Use the same prerequisites and ordinary ARM64 lifecycle fixture as
+[the template check](#verify-reusable-launch-templates). Rebuild the fixture
+after changing the serial bridge. In this checkout run the following.
+
+```sh
+CELLS_TEST_FIRECRACKER="${lab:?}" ./check cache
+```
+
+The test enables `cache` on the launcher only. It copies the pinned
+Ubuntu `wc` binary from one guest, deletes the source and grants another
+runner approval for the same bytes. That runner must get a miss and can
+remove only its own copy. A third guest receives the file despite a lost
+reply on each of the two writes. The test checks the journal, guest bytes,
+word count, cleanup receipts and the released PostgreSQL reservations.
+The VM, supervisor logic, file transport, controller and launcher run in
+the lab. Placement and the systemd unit manager are simulated. No pilot
+endpoint or external guest network is needed.
+
 ### Verify the combined compute stack
 
 For one repeatable run, set `CELLS_TEST_PG_IMAGE` as above and

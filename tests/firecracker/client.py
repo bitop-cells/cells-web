@@ -23,13 +23,37 @@ def _exact(pipe, size, deadline):
     return data
 
 
+def _write(pipe, data, deadline):
+    """Bound a whole serial request, including a full binary transfer chunk."""
+    fd = pipe.fileno()
+    blocking = os.get_blocking(fd)
+    os.set_blocking(fd, False)
+    try:
+        pending = memoryview(data)
+        while pending:
+            remaining = deadline - time.monotonic()
+            if (remaining <= 0 or not select.select([], [fd], [], remaining)[1]
+                    or time.monotonic() >= deadline):
+                raise TimeoutError("test host request timed out")
+            try:
+                count = os.write(fd, pending)
+            except BlockingIOError:
+                continue
+            if count <= 0:
+                raise EOFError("test guest closed the request pipe")
+            pending = pending[count:]
+    finally:
+        os.set_blocking(fd, blocking)
+
+
 def exchange(proc, args, timeout=6):
     deadline = time.monotonic() + timeout
     if args:
         packet = json.dumps(args, separators=(",", ":")).encode()
-        assert len(packet) <= 8192
-        proc.stdin.write(len(packet).to_bytes(4, "big") + packet)
-        proc.stdin.flush()
+        upload = args[0] == "put" and len(args) == 7 and len(args[-1]) <= 65536
+        if len(packet) > (66 * 1024 if upload else 8192):
+            raise ValueError("oversized test host request")
+        _write(proc.stdin, len(packet).to_bytes(4, "big") + packet, deadline)
     size = int.from_bytes(_exact(proc.stdout, 4, deadline), "big")
     assert 0 < size <= 98304
     return json.loads(_exact(proc.stdout, size, deadline))

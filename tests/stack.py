@@ -469,9 +469,10 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
     with_policy = os.environ.get("CELLS_TEST_POLICY") == "1"
     with_development = os.environ.get("CELLS_TEST_DEVELOPMENT") == "1"
     with_templates = os.environ.get("CELLS_TEST_TEMPLATES") == "1"
+    with_cache = os.environ.get("CELLS_TEST_CACHE") == "1"
     assert sum((with_member, with_previews, with_insights, with_lifecycle, with_policy,
-                with_development, with_templates)) <= 1
-    with_guest_compute = with_development or with_templates
+                with_development, with_templates, with_cache)) <= 1
+    with_guest_compute = with_development or with_templates or with_cache
     if with_guest_compute:
         assert with_mcp and firecracker and not (with_compute or with_forward or durable or with_sandbox)
     with_guest_portal = with_previews or with_member or with_insights or with_lifecycle or with_policy
@@ -495,7 +496,7 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         compute_task_worker = prepare_compute(
             tmp, env, accounts, provision, durable=durable
         )
-        if with_templates:
+        if with_templates or with_cache:
             accounts["compute-one"]["quota"] = 1
         if durable or with_guest_portal:
             for person in ("one", "two"):
@@ -712,6 +713,9 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             if (with_guest_compute and method == "tools/call"
                     and params["name"] in ("create_cell", "launch_cell_template")):
                 timeout = 45
+            if (with_cache and method == "tools/call"
+                    and params["name"] in ("cache_dependency", "restore_dependency")):
+                timeout = 50
             assert select.select([proc.stdout], [], [], timeout)[0], method
             reply = json.loads(proc.stdout.readline())
             assert reply["id"] == number
@@ -927,6 +931,10 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         project_worker = ManagedWorker(cleanup, firecracker)
         verify_templates(tmp, open_mcp, sql, project_worker, restart_controller,
                          api, os.environ["CELLS_TEST_HYBRID_CURL"])
+    if with_cache:
+        from cache_fixture import CacheWorker, verify_cache
+        project_worker = CacheWorker(cleanup, firecracker)
+        verify_cache(tmp, open_mcp, sql, project_worker, api)
     if with_development:
         from development.stack import verify_development
         from firecracker.managed import ManagedWorker

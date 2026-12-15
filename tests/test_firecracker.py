@@ -1,4 +1,5 @@
-"""Offline validation of Firecracker lab provenance and initramfs safety."""
+"""Offline validation of Firecracker lab provenance, initramfs safety and serial I/O."""
+import errno
 import io
 import json
 from pathlib import Path
@@ -6,9 +7,83 @@ import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from firecracker import client, prepare
+
+
+class SerialWrite(unittest.TestCase):
+    def setUp(self):
+        self.pipe = SimpleNamespace(fileno=lambda: 7)
+        self.os = Mock()
+        self.wait = Mock(return_value=([], [7], []))
+        # Each write attempt costs one second, including EAGAIN.
+        clock = SimpleNamespace(monotonic=lambda: 10 + self.os.write.call_count)
+        ctx = patch.multiple(client, os=self.os, time=clock,
+                             select=SimpleNamespace(select=self.wait))
+        ctx.start()
+        self.addCleanup(ctx.stop)
+
+    def test_partial_write_and_eagain_share_deadline(self):
+        self.os.get_blocking.return_value = True
+        self.os.write.side_effect = [2, BlockingIOError(errno.EAGAIN, "try again"), 3]
+        client._write(self.pipe, b"abcde", 14)
+        self.assertEqual(self.wait.call_args_list, [call([], [7], [], t) for t in (4, 3, 2)])
+        self.assertEqual(self.os.write.call_args_list,
+                         [call(7, b"abcde"), call(7, b"cde"), call(7, b"cde")])
+        self.assertEqual(self.os.set_blocking.call_args_list, [call(7, False), call(7, True)])
+
+    def test_no_retry_at_deadline_preserves_nonblocking_mode(self):
+        self.os.get_blocking.return_value = False
+        self.os.write.return_value = 1
+        with self.assertRaises(TimeoutError):
+            client._write(self.pipe, b"ab", 11)
+        self.wait.assert_called_once_with([], [7], [], 1)
+        self.os.write.assert_called_once_with(7, b"ab")
+        self.assertEqual(self.os.set_blocking.call_args_list, [call(7, False), call(7, False)])
+
+    def test_expired_deadline_skips_wait_and_write(self):
+        self.os.get_blocking.return_value = True
+        with self.assertRaises(TimeoutError):
+            client._write(self.pipe, b"x", 9)
+        self.wait.assert_not_called()
+        self.os.write.assert_not_called()
+        self.assertEqual(self.os.set_blocking.call_args_list, [call(7, False), call(7, True)])
+
+    def test_writable_notification_arriving_after_deadline_never_writes(self):
+        self.os.get_blocking.return_value = True
+        with patch.object(client.time, "monotonic", side_effect=[10, 12]):
+            with self.assertRaises(TimeoutError):
+                client._write(self.pipe, b"x", 11)
+        self.wait.assert_called_once_with([], [7], [], 1)
+        self.os.write.assert_not_called()
+        self.assertEqual(self.os.set_blocking.call_args_list, [call(7, False), call(7, True)])
+
+
+class SerialExchange(unittest.TestCase):
+    # 48 KiB of zeros encoded as base64.
+    put = ["put", "cell", "file", "0", "49152", "1", "A" * 65536]
+
+    @patch.object(client, "_exact", side_effect=[b"\x00\x00\x00\x02", b"{}"])
+    @patch.object(client, "_write")
+    @patch.object(client, "time")
+    def test_full_put_frame_and_reply_share_deadline(self, clock, write, read):
+        proc = SimpleNamespace(stdin=object(), stdout=object())
+        clock.monotonic.side_effect = [10, 11, 12]
+        self.assertEqual(client.exchange(proc, self.put, timeout=5), {})
+        packet = json.dumps(self.put, separators=(",", ":")).encode()
+        write.assert_called_once_with(proc.stdin, len(packet).to_bytes(4, "big") + packet, 15)
+        self.assertEqual(read.call_args_list, [call(proc.stdout, 4, 15), call(proc.stdout, 2, 15)])
+
+    def test_oversized_requests_rejected_before_io(self):
+        for reason, args in (
+            ("ordinary", ["exec", *self.put[1:-1], "x" * 8192]),
+            ("wrong arity", ["put", *self.put[2:]]),
+            ("payload", [*self.put[:-1], self.put[-1] + "A"]),
+            ("metadata", ["put", "x" * 2048, *self.put[2:]]),
+        ):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, "oversized"):
+                client.exchange(None, args)
 
 
 class Firecracker(unittest.TestCase):
