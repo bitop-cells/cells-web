@@ -448,7 +448,12 @@ function App({ me }: { me: Account }) {
                   />
                 </Overview>
               ) : (
-                <Inventory page={page} key={page} data={data} />
+                <Inventory
+                  page={page}
+                  key={page}
+                  data={data}
+                  canMutate={canMutateCloud}
+                />
               ))}
           </main>
         </div>

@@ -12,6 +12,7 @@ import {
   Box,
   Check,
   Copy,
+  Download,
   HardDrive,
   Layers,
   Network,
@@ -1386,6 +1387,20 @@ type DynamicAgentRow = {
   description: string;
 };
 
+type AgentBundleResponse = {
+  agent_id: string;
+  principal: string;
+  cert_fingerprint: string;
+  files: {
+    key_der_b64: string;
+    cert_der_b64: string;
+    ca_der_b64: string;
+    server_der_b64: string;
+    rotation_json: string;
+  };
+  mcp_config: Record<string, unknown>;
+};
+
 export function SelfServiceAgents({
   csrf,
   owner,
@@ -1402,6 +1417,9 @@ export function SelfServiceAgents({
   );
   const [copied, setCopied] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [mintingId, setMintingId] = useState<string | null>(null);
+  const [bundle, setBundle] = useState<AgentBundleResponse | null>(null);
+  const [bundleCopied, setBundleCopied] = useState(false);
 
   const policy = useQuery({
     queryKey: ["work-cloud", "policy"],
@@ -1458,8 +1476,65 @@ export function SelfServiceAgents({
     const res = await workspaceCloudRequest(csrf, `agents/${id}`, {
       method: "DELETE",
     });
+    if (res.ok && bundle?.agent_id === id) setBundle(null);
     setFeedback(res.ok ? `Revoked agent ${id}` : res.error);
     void qc.invalidateQueries({ queryKey: ["work-cloud", "agents"] });
+  };
+
+  const triggerBundleDownload = (data: AgentBundleResponse) => {
+    try {
+      const blob = new Blob([JSON.stringify(data, null, 2)], {
+        type: "application/json",
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `bitop-cells-${data.agent_id}-mcp-bundle.json`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+    } catch {
+      // Inline display below remains available if browser blocks auto-download.
+    }
+  };
+
+  const downloadBundle = async (id: string) => {
+    setMintingId(id);
+    setFeedback(null);
+    try {
+      const res = await workspaceCloudRequest<AgentBundleResponse>(
+        csrf,
+        `agents/${id}/bundle`,
+        { method: "POST" },
+      );
+      if (!res.ok) {
+        setBundle(null);
+        setFeedback(res.error);
+        return;
+      }
+      setBundle(res.data);
+      triggerBundleDownload(res.data);
+      setFeedback(
+        `Minted credential bundle for ${res.data.principal} (SHA-256: ${res.data.cert_fingerprint.slice(0, 16)}…).`,
+      );
+      void qc.invalidateQueries({ queryKey: ["work-cloud", "agents"] });
+    } finally {
+      setMintingId(null);
+    }
+  };
+
+  const copyBundleMcpConfig = async () => {
+    if (!bundle) return;
+    try {
+      await navigator.clipboard.writeText(
+        JSON.stringify(bundle.mcp_config, null, 2),
+      );
+      setBundleCopied(true);
+      window.setTimeout(() => setBundleCopied(false), 1800);
+    } catch {
+      setBundleCopied(false);
+    }
   };
 
   const samplePrincipal =
@@ -1595,17 +1670,80 @@ export function SelfServiceAgents({
                     <span className="wk-pill blue">{a.allowed_network}</span>
                   </td>
                   <td>
-                    <button
-                      className="wk-btn danger"
-                      onClick={() => void revokeAgent(a.id)}
-                    >
-                      <Trash2 size={14} /> Revoke
-                    </button>
+                    <div className="wk-bar">
+                      <button
+                        type="button"
+                        className="wk-btn"
+                        disabled={!a.enabled || mintingId === a.id}
+                        onClick={() => void downloadBundle(a.id)}
+                      >
+                        <Download size={14} />
+                        {mintingId === a.id
+                          ? "Minting…"
+                          : "Download MCP Bundle"}
+                      </button>
+                      <button
+                        type="button"
+                        className="wk-btn danger"
+                        onClick={() => void revokeAgent(a.id)}
+                      >
+                        <Trash2 size={14} /> Revoke
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ))}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {bundle && (
+        <div className="wk-card" aria-label="Minted MCP credential bundle">
+          <div className="wk-card-head">
+            <h3>
+              Minted Bundle: <code>{bundle.principal}</code>
+            </h3>
+            <span className="wk-pill ok">
+              SHA-256 {bundle.cert_fingerprint.slice(0, 16)}…
+            </span>
+          </div>
+          <p className="wk-meta">
+            Save the downloaded bundle files (<code>key.der</code>,{" "}
+            <code>cert.der</code>, <code>ca.der</code>, <code>server.der</code>,{" "}
+            <code>rotation.json</code>) to{" "}
+            <code>~/.config/bitop-cells/{bundle.agent_id}</code> with{" "}
+            <code>chmod 600 key.der</code>, then configure{" "}
+            <code>cells-mcp</code> below. Minting again rotates the certificate
+            and immediately invalidates this one.
+          </p>
+          <pre className="wk-code">
+            {JSON.stringify(bundle.mcp_config, null, 2)}
+          </pre>
+          <div className="wk-bar">
+            <button
+              type="button"
+              className="wk-btn"
+              onClick={() => triggerBundleDownload(bundle)}
+            >
+              <Download size={14} /> Save Bundle JSON Again
+            </button>
+            <button
+              type="button"
+              className="wk-btn"
+              onClick={() => void copyBundleMcpConfig()}
+            >
+              {bundleCopied ? <Check size={14} /> : <Copy size={14} />}
+              {bundleCopied ? "Copied MCP config" : "Copy MCP config"}
+            </button>
+            <button
+              type="button"
+              className="wk-btn"
+              onClick={() => setBundle(null)}
+            >
+              Dismiss
+            </button>
+          </div>
         </div>
       )}
 

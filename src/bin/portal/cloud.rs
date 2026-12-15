@@ -44,6 +44,9 @@ pub(super) fn admin_controller_path(method: &Method, rest: &str) -> Option<Strin
                 id,
             ],
         ) if valid_id(id) => Some(format!("/v1/admin/{kind}/{id}")),
+        (&Method::POST, ["agents", id, "bundle"]) if valid_id(id) => {
+            Some(format!("/v1/admin/agents/{id}/bundle"))
+        }
         (&Method::GET, ["audit"]) => Some("/v1/admin/audit".into()),
 
         // Storage catalog (RC63)
@@ -73,9 +76,12 @@ pub(super) fn admin_controller_path(method: &Method, rest: &str) -> Option<Strin
             Some(format!("/v1/admin/{kind}/{id}"))
         }
 
-        // Networking policies, WireGuard peers, meshes & backups (RC65)
+        // Networking policies, WireGuard peers, meshes & backups (RC65 / RC85)
         (&Method::GET | &Method::POST, ["network", "egress"]) => {
             Some("/v1/admin/network/egress".into())
+        }
+        (&Method::POST, ["network", "egress", "sync"]) => {
+            Some("/v1/admin/network/egress/sync".into())
         }
         (&Method::DELETE, ["network", "egress", id]) if valid_id(id) => {
             Some(format!("/v1/admin/network/egress/{id}"))
@@ -100,7 +106,13 @@ pub(super) fn admin_controller_path(method: &Method, rest: &str) -> Option<Strin
         }
         (&Method::GET | &Method::POST, ["backups"]) => Some("/v1/admin/backups".into()),
 
-        // Host join approvals (Stage 11 RC75)
+        // Host join tokens & approvals (Stage 11 RC75 / RC89)
+        (&Method::GET | &Method::POST, ["hosts", "tokens"]) => {
+            Some("/v1/admin/hosts/tokens".into())
+        }
+        (&Method::DELETE, ["hosts", "tokens", id]) if valid_id(id) => {
+            Some(format!("/v1/admin/hosts/tokens/{id}"))
+        }
         (&Method::GET, ["hosts", "pending"]) => Some("/v1/admin/hosts/pending".into()),
         (&Method::POST, ["hosts", host, action @ ("approve" | "reject")]) if valid_id(host) => {
             Some(format!("/v1/admin/hosts/{host}/{action}"))
@@ -125,11 +137,14 @@ pub(super) fn workspace_controller_path(method: &Method, rest: &str) -> Option<S
         return None;
     }
     match (method, segs.as_slice()) {
-        // Effective policy & self-service agents (RC62 / RC73)
+        // Effective policy & self-service agents (RC62 / RC73 / RC86)
         (&Method::GET, ["policy"]) => Some("/v1/workspace/policy".into()),
         (&Method::GET | &Method::POST, ["agents"]) => Some("/v1/workspace/agents".into()),
         (&Method::DELETE, ["agents", id]) if valid_id(id) => {
             Some(format!("/v1/workspace/agents/{id}"))
+        }
+        (&Method::POST, ["agents", id, "bundle"]) if valid_id(id) => {
+            Some(format!("/v1/workspace/agents/{id}/bundle"))
         }
 
         // Personal storage (RC63 / RC72)
@@ -305,6 +320,41 @@ mod tests {
             admin_controller_path(&Method::GET, "alerts").as_deref(),
             Some("/v1/alerts")
         );
+        assert_eq!(
+            admin_controller_path(&Method::GET, "hosts/tokens").as_deref(),
+            Some("/v1/admin/hosts/tokens")
+        );
+        assert_eq!(
+            admin_controller_path(&Method::POST, "hosts/tokens").as_deref(),
+            Some("/v1/admin/hosts/tokens")
+        );
+        assert_eq!(
+            admin_controller_path(&Method::DELETE, "hosts/tokens/jt_0123abcd").as_deref(),
+            Some("/v1/admin/hosts/tokens/jt_0123abcd")
+        );
+        assert_eq!(
+            admin_controller_path(&Method::GET, "hosts/pending").as_deref(),
+            Some("/v1/admin/hosts/pending")
+        );
+        assert_eq!(
+            admin_controller_path(&Method::POST, "hosts/worker-01/approve").as_deref(),
+            Some("/v1/admin/hosts/worker-01/approve")
+        );
+        assert_eq!(
+            admin_controller_path(&Method::POST, "hosts/worker-01/reject").as_deref(),
+            Some("/v1/admin/hosts/worker-01/reject")
+        );
+        assert!(admin_controller_path(&Method::DELETE, "hosts/tokens/BAD/ID").is_none());
+        assert_eq!(
+            admin_controller_path(&Method::POST, "agents/coding-agent-1/bundle").as_deref(),
+            Some("/v1/admin/agents/coding-agent-1/bundle")
+        );
+        assert_eq!(
+            admin_controller_path(&Method::POST, "network/egress/sync").as_deref(),
+            Some("/v1/admin/network/egress/sync")
+        );
+        assert!(admin_controller_path(&Method::GET, "agents/coding-agent-1/bundle").is_none());
+        assert!(admin_controller_path(&Method::POST, "agents/BAD/bundle").is_none());
         assert!(admin_controller_path(&Method::GET, "../secrets").is_none());
         assert!(admin_controller_path(&Method::DELETE, "policies/BAD/ID").is_none());
 
@@ -312,6 +362,12 @@ mod tests {
             workspace_controller_path(&Method::GET, "policy").as_deref(),
             Some("/v1/workspace/policy")
         );
+        assert_eq!(
+            workspace_controller_path(&Method::POST, "agents/coding-agent-1/bundle").as_deref(),
+            Some("/v1/workspace/agents/coding-agent-1/bundle")
+        );
+        assert!(workspace_controller_path(&Method::GET, "agents/coding-agent-1/bundle").is_none());
+        assert!(workspace_controller_path(&Method::POST, "agents/../bundle").is_none());
         assert_eq!(
             workspace_controller_path(&Method::POST, "templates/dev-1/resolve").as_deref(),
             Some("/v1/workspace/templates/dev-1/resolve")

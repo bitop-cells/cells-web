@@ -1,4 +1,5 @@
 import { Events, describeVerb } from "./activity";
+import { HostOnboardingPanel } from "./hostOnboarding";
 import { useState } from "react";
 import {
   Box,
@@ -257,7 +258,15 @@ export function Cells({ cells }: { cells: Cell[] | null }) {
 function Head({ title }: { title: string }) {
   return <h2 className="section">{title}</h2>;
 }
-export function Inventory({ page, data }: { page: string; data: Fleet }) {
+export function Inventory({
+  page,
+  data,
+  canMutate = false,
+}: {
+  page: string;
+  data: Fleet;
+  canMutate?: boolean;
+}) {
   const [term, setTerm] = useState("");
   const [status, setStatus] = useState("");
   const [desc, setDesc] = useState(false);
@@ -342,11 +351,14 @@ export function Inventory({ page, data }: { page: string; data: Fleet }) {
       {page === "pools" ? (
         <Pools hosts={hosts} />
       ) : page === "hosts" ? (
-        hosts.length ? (
-          <Hosts hosts={hosts} />
-        ) : (
-          <p className="empty">No matching hosts.</p>
-        )
+        <>
+          {hosts.length ? (
+            <Hosts hosts={hosts} />
+          ) : (
+            <p className="empty">No matching hosts.</p>
+          )}
+          <HostOnboardingPanel canMutate={canMutate} />
+        </>
       ) : page === "cells" ? (
         <Cells cells={cells} />
       ) : (
