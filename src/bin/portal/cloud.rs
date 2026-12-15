@@ -83,10 +83,21 @@ pub(super) fn admin_controller_path(method: &Method, rest: &str) -> Option<Strin
         (&Method::GET | &Method::POST, ["network", "wireguard"]) => {
             Some("/v1/admin/network/wireguard".into())
         }
+        (&Method::POST, ["network", "wireguard", action @ ("bootstrap" | "sync")]) => {
+            Some(format!("/v1/admin/network/wireguard/{action}"))
+        }
+        (&Method::GET, ["network", "wireguard", host, "config"]) if valid_id(host) => {
+            Some(format!("/v1/admin/network/wireguard/{host}/config"))
+        }
         (&Method::DELETE, ["network", "wireguard", host]) if valid_id(host) => {
             Some(format!("/v1/admin/network/wireguard/{host}"))
         }
-        (&Method::GET, ["network", "meshes"]) => Some("/v1/admin/network/meshes".into()),
+        (&Method::GET | &Method::POST, ["network", "meshes"]) => {
+            Some("/v1/admin/network/meshes".into())
+        }
+        (&Method::DELETE, ["network", "meshes", id]) if valid_id(id) => {
+            Some(format!("/v1/admin/network/meshes/{id}"))
+        }
         (&Method::GET | &Method::POST, ["backups"]) => Some("/v1/admin/backups".into()),
 
         // Host join approvals (Stage 11 RC75)

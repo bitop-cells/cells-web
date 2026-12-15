@@ -989,6 +989,35 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
   const [egDomains, setEgDomains] = useState(
     "github.com, crates.io, registry.npmjs.org",
   );
+  // WireGuard Mesh form + bootstrap/sync state
+  const [wgSubnet, setWgSubnet] = useState("10.90.0");
+  const [wgPort, setWgPort] = useState(51820);
+  const [wgHost, setWgHost] = useState("bitop-coder-01-lan");
+  const [wgRegion, setWgRegion] = useState("homelab");
+  const [wgZone, setWgZone] = useState("lan");
+  const [wgPool, setWgPool] = useState("coders");
+  const [wgPubkey, setWgPubkey] = useState("");
+  const [wgMeshIp, setWgMeshIp] = useState("10.90.0.1");
+  const [wgEndpoint, setWgEndpoint] = useState("10.10.10.15:51820");
+  const [wgDirect, setWgDirect] = useState(true);
+  const [wgConfigView, setWgConfigView] = useState<{
+    host: string;
+    config: string;
+  } | null>(null);
+  const [wgBusy, setWgBusy] = useState(false);
+  // Project Mesh form state
+  const [meshId, setMeshId] = useState("homelab-mesh");
+  const [meshName, setMeshName] = useState("Homelab Private Mesh");
+  const [meshOwner, setMeshOwner] = useState("nick-work");
+  // Ingress form state
+  const [ingId, setIngId] = useState("app-route");
+  const [ingHost, setIngHost] = useState("app.cells.bitop.dev");
+  const [ingPath, setIngPath] = useState("/");
+  const [ingSvcId, setIngSvcId] = useState("app-svc");
+  const [ingPort, setIngPort] = useState(8080);
+  const [ingOwner, setIngOwner] = useState("nick-work");
+  const [ingTls, setIngTls] = useState("edge");
+  const [ingAuth, setIngAuth] = useState("portal_oidc");
 
   const meshes = useCloudList<MeshRow>(
     "net-meshes",
@@ -1029,8 +1058,6 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
         allowed_cidrs: [],
         allowed_ports: [443],
         block_private_cidrs: true,
-        proxy_profile: null,
-        team_id: null,
         updated_at: Math.floor(Date.now() / 1000),
       },
     });
@@ -1044,6 +1071,159 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
     });
     setFeedback(res.ok ? `Deleted egress policy ${id}` : res.error);
     void qc.invalidateQueries({ queryKey: ["admin-cloud", "net-egress"] });
+  };
+
+  const bootstrapWireguard = async () => {
+    setWgBusy(true);
+    setFeedback(null);
+    const res = await adminCloudRequest<Record<string, unknown>>(
+      "network/wireguard/bootstrap",
+      {
+        method: "POST",
+        body: {
+          subnet_prefix: wgSubnet.trim(),
+          listen_port: wgPort,
+        },
+      },
+    );
+    setWgBusy(false);
+    if (res.ok) {
+      const results = Array.isArray(res.data?.results)
+        ? (res.data.results as Array<Record<string, unknown>>)
+        : [];
+      const applied = results.filter((r) => r.applied === true).length;
+      const synced = results.filter((r) => r.synced === true).length;
+      setFeedback(
+        `WireGuard fleet mesh configured (${synced} synced, ${applied} live-applied on workers).`,
+      );
+    } else {
+      setFeedback(res.error);
+    }
+    void qc.invalidateQueries({ queryKey: ["admin-cloud", "net-wg"] });
+  };
+
+  const syncWireguard = async () => {
+    setWgBusy(true);
+    setFeedback(null);
+    const res = await adminCloudRequest<Record<string, unknown>>(
+      "network/wireguard/sync",
+      { method: "POST" },
+    );
+    setWgBusy(false);
+    if (res.ok) {
+      const results = Array.isArray(res.data?.results)
+        ? (res.data.results as Array<Record<string, unknown>>)
+        : [];
+      const applied = results.filter((r) => r.applied === true).length;
+      setFeedback(
+        `Synced WireGuard peers to ${results.length} hosts (${applied} live-applied).`,
+      );
+    } else {
+      setFeedback(res.error);
+    }
+    void qc.invalidateQueries({ queryKey: ["admin-cloud", "net-wg"] });
+  };
+
+  const saveWgPeer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const ip = wgMeshIp.trim();
+    const cidr = ip.includes(":") ? `${ip}/128` : `${ip}/32`;
+    const body: Record<string, unknown> = {
+      host: wgHost.trim(),
+      region: wgRegion.trim(),
+      zone: wgZone.trim(),
+      pool: wgPool.trim(),
+      public_key: wgPubkey.trim(),
+      mesh_ip: ip,
+      allowed_ips: [cidr],
+      direct_routing_enabled: wgDirect,
+      status: "pending",
+      updated_at: Math.floor(Date.now() / 1000),
+    };
+    if (wgEndpoint.trim()) {
+      body.endpoint = wgEndpoint.trim();
+    }
+    const res = await adminCloudRequest("network/wireguard", {
+      method: "POST",
+      body,
+    });
+    setFeedback(res.ok ? `Saved WireGuard peer ${wgHost}` : res.error);
+    void qc.invalidateQueries({ queryKey: ["admin-cloud", "net-wg"] });
+  };
+
+  const deleteWgPeer = async (host: string) => {
+    const res = await adminCloudRequest(`network/wireguard/${host}`, {
+      method: "DELETE",
+    });
+    setFeedback(res.ok ? `Removed WireGuard peer ${host}` : res.error);
+    if (wgConfigView?.host === host) setWgConfigView(null);
+    void qc.invalidateQueries({ queryKey: ["admin-cloud", "net-wg"] });
+  };
+
+  const viewWgConfig = async (host: string) => {
+    const res = await adminCloudRequest<{ host: string; config: string }>(
+      `network/wireguard/${host}/config`,
+    );
+    if (res.ok && res.data) {
+      setWgConfigView({ host: res.data.host, config: res.data.config });
+    } else if (!res.ok) {
+      setFeedback(res.error);
+    }
+  };
+
+  const saveMesh = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = await adminCloudRequest("network/meshes", {
+      method: "POST",
+      body: {
+        project_id: meshId.trim(),
+        name: meshName.trim(),
+        owner: meshOwner.trim(),
+        member_cells: [],
+        rules: [],
+        total_streams: 0,
+        updated_at: Math.floor(Date.now() / 1000),
+      },
+    });
+    setFeedback(res.ok ? `Saved project mesh ${meshId}` : res.error);
+    void qc.invalidateQueries({ queryKey: ["admin-cloud", "net-meshes"] });
+  };
+
+  const deleteMesh = async (projectId: string) => {
+    const res = await adminCloudRequest(`network/meshes/${projectId}`, {
+      method: "DELETE",
+    });
+    setFeedback(res.ok ? `Deleted project mesh ${projectId}` : res.error);
+    void qc.invalidateQueries({ queryKey: ["admin-cloud", "net-meshes"] });
+  };
+
+  const saveIngress = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = await adminCloudRequest("ingress", {
+      method: "POST",
+      body: {
+        id: ingId.trim(),
+        hostname: ingHost.trim(),
+        path_prefix: ingPath.trim() || "/",
+        owner: ingOwner.trim(),
+        target_service_id: ingSvcId.trim(),
+        target_port: ingPort,
+        tls_mode: ingTls,
+        auth_mode: ingAuth,
+        enabled: true,
+        updated_at: Math.floor(Date.now() / 1000),
+      },
+    });
+    setFeedback(res.ok ? `Saved ingress route ${ingHost}` : res.error);
+    void qc.invalidateQueries({ queryKey: ["admin-cloud", "net-ingress"] });
+  };
+
+  const deleteIngress = async (id: string) => {
+    const res = await adminCloudRequest(`ingress/${id}`, {
+      method: "DELETE",
+    });
+    setFeedback(res.ok ? `Deleted ingress route ${id}` : res.error);
+    void qc.invalidateQueries({ queryKey: ["admin-cloud", "net-ingress"] });
   };
 
   return (
@@ -1126,6 +1306,41 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
             message={meshes.data?.unavailable ?? null}
             onRefresh={() => void meshes.refetch()}
           />
+          {canMutate && (
+            <form className="cp-form" onSubmit={(e) => void saveMesh(e)}>
+              <div className="cp-field">
+                <label htmlFor="mesh-id">Project ID</label>
+                <input
+                  id="mesh-id"
+                  value={meshId}
+                  onChange={(e) => setMeshId(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="cp-field">
+                <label htmlFor="mesh-name">Mesh Name</label>
+                <input
+                  id="mesh-name"
+                  value={meshName}
+                  onChange={(e) => setMeshName(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="cp-field">
+                <label htmlFor="mesh-owner">Owner</label>
+                <input
+                  id="mesh-owner"
+                  value={meshOwner}
+                  onChange={(e) => setMeshOwner(e.target.value)}
+                  required
+                />
+              </div>
+              <button className="primary" type="submit">
+                <Plus />
+                Create Mesh
+              </button>
+            </form>
+          )}
           <div className="cp-table-wrap">
             <table className="cp-table" aria-label="Project meshes">
               <thead>
@@ -1135,12 +1350,13 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
                   <th>Members</th>
                   <th>Rules</th>
                   <th>Active Streams</th>
+                  <th>Action</th>
                 </tr>
               </thead>
               <tbody>
                 {(meshes.data?.items ?? []).length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="cp-meta">
+                    <td colSpan={6} className="cp-meta">
                       No active project meshes reported.
                     </td>
                   </tr>
@@ -1158,6 +1374,19 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
                         <span className="cp-badge accent">
                           {m.total_streams} streams
                         </span>
+                      </td>
+                      <td>
+                        {canMutate ? (
+                          <button
+                            className="cp-btn-sm cp-btn-danger"
+                            onClick={() => void deleteMesh(m.project_id)}
+                          >
+                            <Trash2 />
+                            Delete
+                          </button>
+                        ) : (
+                          "—"
+                        )}
                       </td>
                     </tr>
                   ))
@@ -1282,6 +1511,94 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
             message={ingress.data?.unavailable ?? null}
             onRefresh={() => void ingress.refetch()}
           />
+          {canMutate && (
+            <form className="cp-form" onSubmit={(e) => void saveIngress(e)}>
+              <div className="cp-field">
+                <label htmlFor="ing-id">Route ID</label>
+                <input
+                  id="ing-id"
+                  value={ingId}
+                  onChange={(e) => setIngId(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="cp-field">
+                <label htmlFor="ing-host">Hostname</label>
+                <input
+                  id="ing-host"
+                  value={ingHost}
+                  onChange={(e) => setIngHost(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="cp-field">
+                <label htmlFor="ing-path">Path Prefix</label>
+                <input
+                  id="ing-path"
+                  value={ingPath}
+                  onChange={(e) => setIngPath(e.target.value)}
+                />
+              </div>
+              <div className="cp-field">
+                <label htmlFor="ing-svc">Target Service ID</label>
+                <input
+                  id="ing-svc"
+                  value={ingSvcId}
+                  onChange={(e) => setIngSvcId(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="cp-field">
+                <label htmlFor="ing-port">Port</label>
+                <input
+                  id="ing-port"
+                  type="number"
+                  min={1}
+                  max={65535}
+                  value={ingPort}
+                  onChange={(e) => setIngPort(Number(e.target.value))}
+                />
+              </div>
+              <div className="cp-field">
+                <label htmlFor="ing-owner">Owner</label>
+                <input
+                  id="ing-owner"
+                  value={ingOwner}
+                  onChange={(e) => setIngOwner(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="cp-field">
+                <label htmlFor="ing-tls">TLS Mode</label>
+                <select
+                  id="ing-tls"
+                  value={ingTls}
+                  onChange={(e) => setIngTls(e.target.value)}
+                >
+                  <option value="edge">edge</option>
+                  <option value="passthrough">passthrough</option>
+                  <option value="internal_only">internal_only</option>
+                </select>
+              </div>
+              <div className="cp-field">
+                <label htmlFor="ing-auth">Auth Mode</label>
+                <select
+                  id="ing-auth"
+                  value={ingAuth}
+                  onChange={(e) => setIngAuth(e.target.value)}
+                >
+                  <option value="portal_oidc">portal_oidc</option>
+                  <option value="team_only">team_only</option>
+                  <option value="mtls">mtls</option>
+                  <option value="public">public</option>
+                </select>
+              </div>
+              <button className="primary" type="submit">
+                <Plus />
+                Save Route
+              </button>
+            </form>
+          )}
           <div className="cp-table-wrap">
             <table className="cp-table" aria-label="Gateway ingress routes">
               <thead>
@@ -1291,12 +1608,13 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
                   <th>Owner</th>
                   <th>TLS / Auth</th>
                   <th>Status</th>
+                  <th>Action</th>
                 </tr>
               </thead>
               <tbody>
                 {(ingress.data?.items ?? []).length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="cp-meta">
+                    <td colSpan={6} className="cp-meta">
                       No gateway ingress routes configured yet.
                     </td>
                   </tr>
@@ -1319,6 +1637,19 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
                         <span className={`cp-badge ${r.enabled ? "ok" : ""}`}>
                           {r.enabled ? "Active" : "Disabled"}
                         </span>
+                      </td>
+                      <td>
+                        {canMutate ? (
+                          <button
+                            className="cp-btn-sm cp-btn-danger"
+                            onClick={() => void deleteIngress(r.id)}
+                          >
+                            <Trash2 />
+                            Delete
+                          </button>
+                        ) : (
+                          "—"
+                        )}
                       </td>
                     </tr>
                   ))
@@ -1391,6 +1722,131 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
             message={peers.data?.unavailable ?? null}
             onRefresh={() => void peers.refetch()}
           />
+          {canMutate && (
+            <>
+              <div className="cp-form">
+                <div className="cp-field">
+                  <label htmlFor="wg-subnet">Mesh Subnet Prefix</label>
+                  <input
+                    id="wg-subnet"
+                    value={wgSubnet}
+                    onChange={(e) => setWgSubnet(e.target.value)}
+                    placeholder="10.90.0"
+                  />
+                </div>
+                <div className="cp-field">
+                  <label htmlFor="wg-port">UDP Port</label>
+                  <input
+                    id="wg-port"
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={wgPort}
+                    onChange={(e) => setWgPort(Number(e.target.value))}
+                  />
+                </div>
+                <button
+                  className="primary"
+                  type="button"
+                  disabled={wgBusy}
+                  onClick={() => void bootstrapWireguard()}
+                >
+                  <Waypoints />
+                  {wgBusy ? "Configuring…" : "Auto-Configure Fleet Mesh"}
+                </button>
+                <button
+                  className="cp-btn-sm"
+                  type="button"
+                  disabled={wgBusy}
+                  onClick={() => void syncWireguard()}
+                >
+                  <RefreshCw />
+                  Sync Mesh to Workers
+                </button>
+              </div>
+              <form className="cp-form" onSubmit={(e) => void saveWgPeer(e)}>
+                <div className="cp-field">
+                  <label htmlFor="wg-host">Host Alias</label>
+                  <input
+                    id="wg-host"
+                    value={wgHost}
+                    onChange={(e) => setWgHost(e.target.value)}
+                    required
+                  />
+                </div>
+                <div className="cp-field">
+                  <label htmlFor="wg-region">Region</label>
+                  <input
+                    id="wg-region"
+                    value={wgRegion}
+                    onChange={(e) => setWgRegion(e.target.value)}
+                    required
+                  />
+                </div>
+                <div className="cp-field">
+                  <label htmlFor="wg-zone">Zone</label>
+                  <input
+                    id="wg-zone"
+                    value={wgZone}
+                    onChange={(e) => setWgZone(e.target.value)}
+                    required
+                  />
+                </div>
+                <div className="cp-field">
+                  <label htmlFor="wg-pool">Pool</label>
+                  <input
+                    id="wg-pool"
+                    value={wgPool}
+                    onChange={(e) => setWgPool(e.target.value)}
+                    required
+                  />
+                </div>
+                <div className="cp-field">
+                  <label htmlFor="wg-ip">Mesh IP</label>
+                  <input
+                    id="wg-ip"
+                    value={wgMeshIp}
+                    onChange={(e) => setWgMeshIp(e.target.value)}
+                    required
+                  />
+                </div>
+                <div className="cp-field">
+                  <label htmlFor="wg-ep">Endpoint (optional)</label>
+                  <input
+                    id="wg-ep"
+                    value={wgEndpoint}
+                    onChange={(e) => setWgEndpoint(e.target.value)}
+                    placeholder="10.10.10.15:51820"
+                  />
+                </div>
+                <div className="cp-field">
+                  <label htmlFor="wg-pub">Curve25519 Public Key</label>
+                  <input
+                    id="wg-pub"
+                    value={wgPubkey}
+                    onChange={(e) => setWgPubkey(e.target.value)}
+                    placeholder="44-char base64 key="
+                    required
+                  />
+                </div>
+                <div className="cp-field">
+                  <label htmlFor="wg-direct">Routing</label>
+                  <select
+                    id="wg-direct"
+                    value={wgDirect ? "direct" : "relay"}
+                    onChange={(e) => setWgDirect(e.target.value === "direct")}
+                  >
+                    <option value="direct">Direct WireGuard</option>
+                    <option value="relay">NAT / Relay Fallback</option>
+                  </select>
+                </div>
+                <button className="primary" type="submit">
+                  <Plus />
+                  Save Peer
+                </button>
+              </form>
+            </>
+          )}
           <div className="cp-table-wrap">
             <table className="cp-table" aria-label="WireGuard peers">
               <thead>
@@ -1402,14 +1858,15 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
                   <th>Direct Routing</th>
                   <th>RTT</th>
                   <th>Status</th>
+                  <th>Action</th>
                 </tr>
               </thead>
               <tbody>
                 {(peers.data?.items ?? []).length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="cp-meta">
-                      No WireGuard mesh peers enrolled yet. Use cells-ctl join
-                      to connect remote hosts.
+                    <td colSpan={8} className="cp-meta">
+                      No WireGuard mesh peers enrolled yet. Click Auto-Configure
+                      Fleet Mesh or add a peer above.
                     </td>
                   </tr>
                 ) : (
@@ -1434,12 +1891,45 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
                           {p.status}
                         </span>
                       </td>
+                      <td>
+                        <button
+                          className="cp-btn-sm"
+                          onClick={() => void viewWgConfig(p.host)}
+                        >
+                          Config
+                        </button>{" "}
+                        {canMutate && (
+                          <button
+                            className="cp-btn-sm cp-btn-danger"
+                            onClick={() => void deleteWgPeer(p.host)}
+                          >
+                            <Trash2 />
+                            Delete
+                          </button>
+                        )}
+                      </td>
                     </tr>
                   ))
                 )}
               </tbody>
             </table>
           </div>
+          {wgConfigView && (
+            <div className="cp-card">
+              <div className="cp-card-head">
+                <h3>Rendered peer config for {wgConfigView.host}</h3>
+                <button
+                  className="cp-btn-sm"
+                  onClick={() => setWgConfigView(null)}
+                >
+                  Close
+                </button>
+              </div>
+              <pre className="mono" style={{ overflowX: "auto", margin: 0 }}>
+                {wgConfigView.config || "# No other peers configured yet"}
+              </pre>
+            </div>
+          )}
         </>
       )}
     </div>
