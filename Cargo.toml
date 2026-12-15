@@ -6,6 +6,7 @@ edition = "2024"
 publish = false
 
 [features]
+lifecycle = ["cells-core/lifecycle"]
 insights = []
 member = ["cells-core/member"]
 previews = ["dep:base64"]

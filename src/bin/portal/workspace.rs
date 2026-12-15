@@ -177,8 +177,14 @@ pub(super) async fn read(State(app): State<Shared>, method: Method, h: HeaderMap
         }
         #[cfg(feature = "insights")]
         Some("insights") => Err(StatusCode::METHOD_NOT_ALLOWED),
+        #[cfg(feature = "lifecycle")]
+        Some("lifecycle") if method == Method::GET => {
+            access::View::Lifecycle.run(app, h, None).await
+        }
+        #[cfg(feature = "lifecycle")]
+        Some("lifecycle") => Err(StatusCode::METHOD_NOT_ALLOWED),
         #[cfg(feature = "member")]
-        Some("access") if method == Method::GET => access::run(app, h, None).await,
+        Some("access") if method == Method::GET => access::View::Access.run(app, h, None).await,
         #[cfg(feature = "member")]
         Some("access") => Err(StatusCode::METHOD_NOT_ALLOWED),
         #[cfg(feature = "previews")]
@@ -236,7 +242,7 @@ async fn member_read(
     Ok(Json(workspace))
 }
 
-#[cfg(any(feature = "previews", feature = "member"))]
+#[cfg(any(feature = "previews", feature = "member", feature = "lifecycle"))]
 fn is_json_content_type(h: &HeaderMap) -> bool {
     let Some(raw) = single(h, "content-type") else {
         return false;
@@ -259,7 +265,7 @@ fn is_json_content_type(h: &HeaderMap) -> bool {
     }
 }
 
-#[cfg(any(feature = "previews", feature = "member"))]
+#[cfg(any(feature = "previews", feature = "member", feature = "lifecycle"))]
 pub(super) async fn json_body(
     h: &HeaderMap,
     body: axum::body::Body,
@@ -291,7 +297,7 @@ pub(super) async fn json_body(
     Ok(bytes)
 }
 
-#[cfg(any(feature = "previews", feature = "member"))]
+#[cfg(any(feature = "previews", feature = "member", feature = "lifecycle"))]
 pub(super) async fn action(
     State(app): State<Shared>,
     h: HeaderMap,
@@ -303,8 +309,10 @@ pub(super) async fn action(
         return ([("vary", VIEW)], StatusCode::BAD_REQUEST).into_response();
     }
     let result = match single(&h, VIEW) {
+        #[cfg(feature = "lifecycle")]
+        Some("lifecycle") => access::View::Lifecycle.run(app, h, Some(body)).await,
         #[cfg(feature = "member")]
-        Some("access") => access::run(app, h, Some(body)).await,
+        Some("access") => access::View::Access.run(app, h, Some(body)).await,
         #[cfg(feature = "previews")]
         Some("previews") => previews::open(app, h, body).await,
         Some("streams") => Err(StatusCode::METHOD_NOT_ALLOWED),

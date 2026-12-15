@@ -202,6 +202,8 @@ impl App {
         let state = Arc::new(Portal {
             #[cfg(feature = "member")]
             access_proof: Some(cells_core::member::PortalKey::new(&[27; 32])),
+            #[cfg(feature = "lifecycle")]
+            lifecycle_proof: Some(cells_core::member::PortalKey::new(&[29; 32])),
             origin: ORIGIN.into(),
             provider: RwLock::new((Arc::new(provider), Instant::now())),
             ready: Default::default(),
@@ -1853,3 +1855,7 @@ mod preview_tests {
 #[cfg(feature = "member")]
 #[path = "tests/access.rs"]
 mod member_tests;
+
+#[cfg(feature = "lifecycle")]
+#[path = "tests/lifecycle.rs"]
+mod lifecycle_tests;

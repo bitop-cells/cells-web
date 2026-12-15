@@ -2,6 +2,9 @@
 // that host's initramfs. No daemon or listener reaches the developer machine.
 use cells_core::compute::Launch;
 use cells_runtime::managed;
+#[cfg(feature = "lifecycle")]
+#[path = "host/lifecycle.rs"]
+mod lifecycle;
 use rustix::process::getuid;
 use serde_json::{Value, json};
 use std::{
@@ -433,6 +436,18 @@ fn main() -> io::Result<()> {
         "expected isolated lab",
     )?;
     let argv: Vec<_> = std::env::args().collect();
+    #[cfg(feature = "lifecycle")]
+    if !private
+        && fs::read_to_string("/proc/cmdline")?
+            .split_whitespace()
+            .any(|s| s == "cells.lifecycle=1")
+    {
+        if getuid().is_root() && args(&argv) == [HOST] {
+            return Err(Command::new(HOST).uid(65534).gid(65534).exec());
+        }
+        require(getuid().as_raw() == 65534, "wrong lifecycle user")?;
+        return lifecycle::main(&args(&argv));
+    }
     match args(&argv).as_slice() {
         [HOST] => (),
         [SYSTEMCTL, "show", "-p", property, "--value", unit]

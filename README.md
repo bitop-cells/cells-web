@@ -384,6 +384,35 @@ for the service's cgroup readings. Placement, commands and file transfers
 use the fixture. See the [portal guide](PORTAL.md#cell-activity-in-the-disposable-stack)
 for the data the member can see.
 
+### Verify approved Cell actions
+
+Use the PostgreSQL image and hybrid curl from the
+[combined stack](#verify-the-combined-compute-stack) and the prerequisites
+for the [Firecracker fixture](#verify-agent-terminals-in-firecracker).
+Choose an unused output directory. This variant needs 8 GiB for the
+outer VM and enough free memory for the database, builds and browser.
+
+```sh
+python3 -B tests/firecracker/prepare.py --with-lifecycle \
+  --stage "$worker" --receipt "$receipt" --public "$public" \
+  --boot "$boot" --registry "$registry" --output "$lab"
+CELLS_TEST_FIRECRACKER="$lab" ./check lifecycle
+```
+
+This test starts a temporary controller and portal with a fresh proof
+key. A dedicated runner launches an isolated Ubuntu Cell on ARM64.
+Two signed-in members see different approvals. The test interrupts
+preflight with logout and revocation, races two confirmations, checks
+the retained disk across restart and withholds one real stop reply.
+The member must type the Cell name before deleting it.
+
+The Linux VM runs the managed supervisor and nested Firecracker with
+no external network. A test service manager launches the real process
+and supplies its state. Disk preparation uses a test filesystem image.
+The host verifies process exit and scratch removal. This setup does not
+test a physical worker's service manager or storage hardware. The
+[portal guide](PORTAL.md#one-approved-cell-action) describes the boundary.
+
 ### Verify the combined compute stack
 
 For one repeatable run, set `CELLS_TEST_PG_IMAGE` as above and

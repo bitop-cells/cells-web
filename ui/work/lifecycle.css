@@ -1,0 +1,146 @@
+.cloud .lifecycle-notice {
+  overflow-wrap: anywhere;
+}
+.cloud .lifecycle-notice[role="status"] {
+  color: var(--green);
+  font-weight: 550;
+}
+.cell-lifecycle {
+  --danger: light-dark(#af293a, #ff9ba8);
+  --accent: var(--blue);
+  margin-top: 14px;
+  padding: 8px 14px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.cell-lifecycle[data-state="ready"],
+.cell-lifecycle[data-state="review"] {
+  border-color: color-mix(in srgb, var(--blue) 38%, var(--line));
+}
+.lifecycle-heading,
+.lifecycle-offer,
+.lifecycle-buttons,
+.lifecycle-offer [role="timer"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 10px;
+}
+.cell-lifecycle .lifecycle-heading h4 {
+  margin: 0;
+  border: 0;
+  padding: 0;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.012em;
+}
+.cell-lifecycle .lifecycle-heading button {
+  gap: 5px;
+}
+.lifecycle-heading button:enabled:hover {
+  text-decoration: underline;
+}
+.cell-lifecycle :focus-visible {
+  outline-offset: 2px;
+}
+.cell-lifecycle [role="alert"],
+.cell-lifecycle:is([data-state="stale"], [data-state="expired"]) p {
+  color: var(--amber);
+}
+.cell-lifecycle[data-state="confirmed"] p {
+  color: var(--green);
+  font-weight: 550;
+}
+.lifecycle-offer [role="timer"] {
+  justify-content: flex-start;
+  gap: 5px;
+  color: var(--soft);
+  font-variant-numeric: tabular-nums;
+}
+.cell-lifecycle .lifecycle-review,
+.lifecycle-buttons button {
+  justify-content: center;
+  padding: 7px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--ink);
+  background: var(--surface);
+}
+.cell-lifecycle .lifecycle-review {
+  color: var(--blue);
+  border-color: color-mix(in srgb, var(--blue) 45%, var(--line));
+}
+.lifecycle-review:hover,
+.lifecycle-buttons button:enabled:hover {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+.lifecycle-decision {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.lifecycle-decision[data-action="delete"] {
+  --accent: var(--danger);
+}
+.lifecycle-decision strong {
+  color: var(--accent);
+  font-weight: 620;
+}
+.lifecycle-decision code {
+  user-select: all;
+  font-size: 1em;
+}
+.lifecycle-decision input {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  min-height: 42px;
+  margin-top: 6px;
+  padding: 7px 10px;
+  background: var(--surface);
+  border: 1px solid var(--soft);
+  border-radius: 8px;
+  font: 16px/1.5 var(--mono);
+}
+.lifecycle-buttons {
+  justify-content: flex-end;
+  row-gap: 8px;
+}
+.lifecycle-buttons .lifecycle-confirm {
+  color: var(--surface);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.lifecycle-buttons .lifecycle-confirm:disabled {
+  cursor: not-allowed;
+  background: var(--line);
+  color: var(--soft);
+  border-color: transparent;
+  opacity: 1;
+}
+@media (max-width: 480px), (pointer: coarse) {
+  .inspector .cell-lifecycle button,
+  .lifecycle-decision input {
+    min-height: 44px;
+  }
+}
+@media (max-width: 380px) {
+  .cell-lifecycle {
+    padding-inline: 12px;
+  }
+  .lifecycle-offer {
+    gap: 10px;
+  }
+  .lifecycle-offer .lifecycle-review,
+  .lifecycle-buttons button {
+    flex: 1 1 auto;
+  }
+}

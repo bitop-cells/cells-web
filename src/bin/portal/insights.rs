@@ -822,6 +822,8 @@ mod tests {
             let state = Arc::new(Portal {
                 #[cfg(feature = "member")]
                 access_proof: None,
+                #[cfg(feature = "lifecycle")]
+                lifecycle_proof: None,
                 origin: ORIGIN.into(),
                 provider: RwLock::new((Arc::new(provider), Instant::now())),
                 ready: Default::default(),

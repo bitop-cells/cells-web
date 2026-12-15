@@ -1,4 +1,4 @@
-#[cfg(feature = "member")]
+#[cfg(any(feature = "member", feature = "lifecycle"))]
 mod access;
 mod fleet;
 mod identity;
@@ -62,6 +62,10 @@ struct Mapping {
 
 #[async_trait::async_trait]
 trait Tasks: Send + Sync {
+    #[cfg(feature = "lifecycle")]
+    async fn lifecycle(&self, _proof: Vec<u8>) -> Result<Value, StatusCode> {
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    }
     async fn get(&self, path: &str) -> Result<Value, StatusCode>;
     #[cfg(feature = "member")]
     async fn access(&self, _proof: Vec<u8>) -> Result<Value, StatusCode> {
@@ -87,9 +91,15 @@ fn open_preview_request(preview_id: &str) -> Result<hyper::Request<Full<Bytes>>,
 }
 #[async_trait::async_trait]
 impl Tasks for Remote {
+    #[cfg(feature = "lifecycle")]
+    async fn lifecycle(&self, proof: Vec<u8>) -> Result<Value, StatusCode> {
+        self.send(access::request("/v1/workspace/lifecycle", proof)?, 18)
+            .await
+    }
     #[cfg(feature = "member")]
     async fn access(&self, proof: Vec<u8>) -> Result<Value, StatusCode> {
-        self.send(access::request(proof)?, 15).await
+        self.send(access::request("/v1/workspace/access", proof)?, 15)
+            .await
     }
     async fn get(&self, path: &str) -> Result<Value, StatusCode> {
         let request = hyper::Request::get(path)
@@ -139,6 +149,8 @@ impl Member {
     }
 }
 struct Portal {
+    #[cfg(feature = "lifecycle")]
+    lifecycle_proof: Option<cells_core::member::PortalKey>,
     #[cfg(feature = "member")]
     access_proof: Option<cells_core::member::PortalKey>,
     origin: String,
@@ -268,17 +280,17 @@ async fn exchange(
         .filter(|f| f.permits(&identity.groups))
         .cloned();
     let result;
-    #[cfg(feature = "member")]
+    #[cfg(any(feature = "member", feature = "lifecycle"))]
     let prior;
     {
         let mut sessions = app.sessions.lock().unwrap();
-        #[cfg(feature = "member")]
+        #[cfg(any(feature = "member", feature = "lifecycle"))]
         {
             prior = sessions.current(h).cloned();
         }
         result = sessions.open(h, member.clone(), identity.lifetime, fleet);
     }
-    #[cfg(feature = "member")]
+    #[cfg(any(feature = "member", feature = "lifecycle"))]
     if let Some(s) = prior {
         access::cancel(app, &s).await
     }
@@ -317,17 +329,17 @@ async fn session_info(State(app): State<Shared>, h: HeaderMap) -> Reply {
     ))
 }
 async fn logout(State(app): State<Shared>, h: HeaderMap) -> Result<Response, StatusCode> {
-    #[cfg(feature = "member")]
+    #[cfg(any(feature = "member", feature = "lifecycle"))]
     let prior;
     {
         let mut sessions = app.sessions.lock().unwrap();
-        #[cfg(feature = "member")]
+        #[cfg(any(feature = "member", feature = "lifecycle"))]
         {
             prior = sessions.bound(&h)?.clone();
         }
         sessions.logout(&h)?;
     }
-    #[cfg(feature = "member")]
+    #[cfg(any(feature = "member", feature = "lifecycle"))]
     access::cancel(&app, &prior).await;
     Ok((
         [(SET_COOKIE, session::set(SESSION, "", Duration::ZERO))],
@@ -383,7 +395,7 @@ fn router(app: Shared, dist: PathBuf) -> Router {
         routes = routes.merge(fleet::routes(app.clone(), shell.clone()));
     }
     let workspace_route = get(workspace::read);
-    #[cfg(any(feature = "previews", feature = "member"))]
+    #[cfg(any(feature = "previews", feature = "member", feature = "lifecycle"))]
     let workspace_route = workspace_route.post(workspace::action);
     routes
         .route_service("/", shell.clone())
@@ -495,7 +507,9 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let provider = discover().await?;
     let portal = Arc::new(Portal {
         #[cfg(feature = "member")]
-        access_proof: access::load(&path, &dist)?,
+        access_proof: access::load(&path, &dist, "member-portal.key")?,
+        #[cfg(feature = "lifecycle")]
+        lifecycle_proof: access::load(&path, &dist, "lifecycle-portal.key")?,
 
         origin: config.origin,
         provider: RwLock::new((Arc::new(provider), Instant::now())),

@@ -36,12 +36,16 @@ def exchange(proc, args, timeout=6):
 
 
 @contextmanager
-def machine(lab, *, forward=False):
+def machine(lab, *, forward=False, lifecycle=False):
+    if forward and lifecycle:
+        raise ValueError("the lifecycle fixture cannot attach a network")
     lab = Path(lab).resolve(strict=True)
     verify(lab)
     command = [lab / "runner", lab / "boot/vmlinux", lab / "lab.cpio"]
     if forward:
         command.append("--forward")
+    if lifecycle:
+        command.append("--lifecycle")
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           env={}, cwd="/") as proc:
         try:

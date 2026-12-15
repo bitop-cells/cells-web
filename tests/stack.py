@@ -465,8 +465,9 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
     with_previews = os.environ.get("CELLS_TEST_PREVIEWS") == "1"
     with_member = os.environ.get("CELLS_TEST_MEMBER") == "1"
     with_insights = os.environ.get("CELLS_TEST_INSIGHTS") == "1"
-    assert sum((with_member, with_previews, with_insights)) <= 1
-    with_guest_portal = with_previews or with_member or with_insights
+    with_lifecycle = os.environ.get("CELLS_TEST_LIFECYCLE") == "1"
+    assert sum((with_member, with_previews, with_insights, with_lifecycle)) <= 1
+    with_guest_portal = with_previews or with_member or with_insights or with_lifecycle
     if with_guest_portal:
         assert with_mcp and (firecracker or with_insights) and not (with_compute or with_forward or durable)
         for who in ("one", "two"):
@@ -515,11 +516,11 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         )
     )
     (tmp / "state").mkdir()
-    if with_member:
+    if with_member or with_lifecycle:
         # Dedicated disposable proof, distinct from every personal TLS key.
         proof = secrets.token_bytes(32)
         for directory in (tmp, tmp / "state"):
-            path = directory / "member-portal.key"
+            path = directory / ("lifecycle-portal.key" if with_lifecycle else "member-portal.key")
             with path.open("xb") as handle:
                 handle.write(proof)
             path.chmod(0o600)
@@ -890,6 +891,16 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             stop(child)
             child = launch_link(legacy=legacy)
 
+    if with_lifecycle:
+        from lifecycle.stack import LifecycleWorker, verify_lifecycle
+        # Only this phase runs the ARM64 supervisor on an actual ARM64 guest.
+        sites = json.loads((tmp / "sites").read_text())
+        sites["worker"]["arch"] = "arm64"
+        (tmp / "sites").write_text(json.dumps(sites))
+        restart_controller(lambda roster: None)
+        project_worker = LifecycleWorker(cleanup, firecracker)
+        verify_lifecycle(tmp, portal, open_mcp, sql, project_worker, api,
+                         os.environ["CELLS_TEST_HYBRID_CURL"], restart_controller, replace_link)
     if with_insights:
         from workspace_insights import MeteredWorker, verify_insights
         project_worker = MeteredWorker()

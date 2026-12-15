@@ -42,6 +42,26 @@ host() {
         mkdir -p /usr/bin
         ln -s /assets/host /usr/bin/systemctl
     fi
+    if grep -Fqw cells.lifecycle=1 /proc/cmdline; then
+        # This RAM-only VM owns its mount and cgroup namespaces. Exercise
+        # the real ARM admission checks with a separate, bounded store.
+        test "$(ls /sys/class/net)" = lo
+        mount -t tmpfs -o size=3G,nodev,nosuid,noexec tmpfs /work
+        mount -t cgroup2 none /sys/fs/cgroup
+        echo '+cpu +memory' >/sys/fs/cgroup/cgroup.subtree_control
+        slice=/sys/fs/cgroup/bitopcells.slice
+        mkdir "$slice"
+        echo '200000 100000' >"$slice/cpu.max"
+        echo 6442450944 >"$slice/memory.max"
+        echo 0 >"$slice/memory.swap.max"
+        echo 0 >"$slice/cgroup.procs"
+        mkdir -p /usr/sbin /run
+        chown 65534:65534 /run
+        ln -s /bin/busybox /usr/bin/id
+        for tool in /usr/bin/df /usr/bin/sha256sum /usr/bin/mkfifo /usr/bin/fallocate /usr/sbin/mkfs.ext4; do
+            ln -s /assets/host "$tool"
+        done
+    fi
     chown 65534:65534 /work /dev/kvm
     exec 4<>/dev/hvc1
     stty raw -echo <&4

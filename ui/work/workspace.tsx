@@ -37,6 +37,11 @@ const Insights =
     ? lazy(() => import("./insights"))
     : null;
 
+const Lifecycle =
+  import.meta.env.VITE_CELLS_LIFECYCLE === "1"
+    ? lazy(() => import("./lifecycle"))
+    : null;
+
 const MemberAccess =
   import.meta.env.VITE_CELLS_MEMBER === "1"
     ? lazy(() => import("./access"))
@@ -273,6 +278,7 @@ function CopyId({ id }: { id: string }) {
 type PickCell = { inspect: (cell: Cell) => void };
 
 function Machines({ cells, inspect }: { cells: Cell[] } & PickCell) {
+  const detailsLabel = Insights ? "View activity" : "View details";
   return (
     <div className="machine-list">
       {cells.map((c) => (
@@ -301,13 +307,13 @@ function Machines({ cells, inspect }: { cells: Cell[] } & PickCell) {
               <code>{c.id}</code>
               <CopyId id={c.id} />
             </div>
-            {Insights && (
+            {(Insights || Lifecycle) && (
               <button
                 className="view-activity"
                 onClick={() => inspect(c)}
-                aria-label={"View activity for " + c.name}
+                aria-label={detailsLabel + " for " + c.name}
               >
-                View activity
+                {detailsLabel}
                 <ChevronRight size={15} />
               </button>
             )}
@@ -500,11 +506,13 @@ function Inspector({
   close,
   csrf,
   offset,
+  children,
 }: {
   cell: Cell;
   close: () => void;
   csrf: string;
   offset: number;
+  children?: React.ReactNode;
 }) {
   const panel = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -543,6 +551,7 @@ function Inspector({
             </dd>
           </dl>
           <CopyId id={cell.id} />
+          {children}
           {Insights && (
             <Suspense fallback={<p>Checking activity…</p>}>
               <Insights cell={cell} csrf={csrf} offset={offset} />
@@ -715,11 +724,13 @@ export function Workspace({
     setServerOffset((previous) => Math.max(previous, next));
     return next;
   }
+  const inventoryReads = useRef(0);
   const query = useQuery({
     queryKey: ["workspace"],
     networkMode: "always",
     retry: false,
     queryFn: async ({ signal }) => {
+      const read = ++inventoryReads.current;
       const started = performance.now();
       const response = await portalRequest({ csrf, workspace: true }, signal);
       if (!response.ok) throw new Unavailable(response.status);
@@ -728,6 +739,7 @@ export function Workspace({
       const receivedAt = performance.now();
       return {
         ...snapshot,
+        read,
         receivedAt,
         offset: observe(snapshot.observed_at, started),
       };
@@ -796,10 +808,27 @@ export function Workspace({
   );
   const matched = agents.filter((a) => a.name.includes(term));
   const grants = currentGrants(sample, agents, (clock + offset) / 1000);
-  const [selected, select] = useState<{ page: Page; cell: Cell }>();
-  const inspect = (cell: Cell) => select({ page, cell });
+  // Keep the affected Cell blocked across inspector closes, including when
+  // an inventory read was already in flight as the action settled.
+  const [refreshAfter, setRefreshAfter] = useState<Record<string, number>>({});
+  const [notice, setNotice] = useState<{
+    kind: "deleted" | "uncertain";
+    name: string;
+    agent: string;
+  }>();
+  const [selected, select] = useState<{
+    page: Page;
+    cell: Cell;
+    csrf: string;
+  }>();
+  useEffect(() => setNotice(undefined), [page, csrf]);
+  const inspect = (cell: Cell) => {
+    setNotice(undefined);
+    select({ page, cell, csrf });
+  };
   const current =
     selected?.page === page &&
+    selected.csrf === csrf &&
     cells.find(
       (c) =>
         c.id === selected.cell.id &&
@@ -843,6 +872,19 @@ export function Workspace({
           </button>
         </div>
       </div>
+      {Lifecycle &&
+        !current &&
+        notice &&
+        (notice.kind === "deleted" ? (
+          <p role="status" className="lifecycle-notice">
+            {notice.name} was deleted.
+          </p>
+        ) : (
+          <p role="alert" className="cloud-warning lifecycle-notice">
+            The action on {notice.name} may have taken effect. Check with your
+            agent, {notice.agent}, before continuing.
+          </p>
+        ))}
       {!view ? (
         query.isPending ? (
           <p role="status">Checking assignments…</p>
@@ -941,7 +983,41 @@ export function Workspace({
           close={() => select(undefined)}
           csrf={csrf}
           offset={offset}
-        />
+        >
+          {Lifecycle && view && (
+            <Suspense fallback={<p role="status">Checking Cell actions…</p>}>
+              <Lifecycle
+                key={current.id}
+                cell={current}
+                csrf={csrf}
+                offset={offset}
+                observe={observe}
+                freshUntil={
+                  Math.min(view.observed_at, current.live?.observed_at ?? 0) +
+                  freshSeconds
+                }
+                requiresInventory={
+                  !query.isFetchedAfterMount ||
+                  view.read <= (refreshAfter[current.id] ?? 0)
+                }
+                requireInventory={(kind) => {
+                  const read = inventoryReads.current;
+                  setRefreshAfter((previous) => ({
+                    ...previous,
+                    [current.id]: read,
+                  }));
+                  setNotice(
+                    kind
+                      ? { kind, name: current.name, agent: current.agent }
+                      : undefined,
+                  );
+                }}
+                refreshing={query.isFetching}
+                refresh={() => void query.refetch()}
+              />
+            </Suspense>
+          )}
+        </Inspector>
       )}
     </div>
   );

@@ -18,7 +18,7 @@ class Firecracker(unittest.TestCase):
         self.lab = self.root / "lab"
         self.lab.mkdir(mode=0o700)
         here = self.root / "cells-web/tests/firecracker"
-        for name in ("init", "host.rs", "runner.m", "prepare.py"):
+        for name in ("init", "host.rs", "lifecycle.rs", "runner.m", "prepare.py"):
             self.file(here / name)
         for name in ("cells-core", "cells-runtime"):
             for path in ("Cargo.toml", "Cargo.lock", "src/lib.rs"):

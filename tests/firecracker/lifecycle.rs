@@ -1,0 +1,340 @@
+//! Diskless ARM test host only. Production managed::dispatch runs unchanged,
+//! including admission, serial quiescence, boot records and cleanup. This
+//! process replaces the systemd unit service and supplies fixed guest tools.
+use super::*;
+use nix::{
+    fcntl::{FallocateFlags, fallocate},
+    sys::{stat::Mode, statvfs::statvfs},
+    unistd::mkfifo,
+};
+use sha2::{Digest, Sha256};
+use std::{
+    io::{BufRead, BufReader},
+    os::unix::net::UnixListener,
+    process::Child,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+const SOCKET: &str = "/run/bitop-cells-vm.sock";
+fn valid(id: &str) -> bool {
+    id.len() == 34
+        && id.starts_with("c-")
+        && id[2..]
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn staging(s: &str, file: &str) -> io::Result<()> {
+    let path = Path::new(s);
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing staging path"))?;
+    let id = dir
+        .file_name()
+        .and_then(|d| d.to_str())
+        .and_then(|d| d.strip_prefix("new-"))
+        .unwrap_or("");
+    require(
+        valid(id)
+            && dir.parent() == Some(Path::new(STORE))
+            && dir.canonicalize()? == dir
+            && dir.join(file) == path
+            && fs::read_to_string(dir.join("id"))? == id,
+        "unexpected stage",
+    )
+}
+
+fn available() -> io::Result<()> {
+    let info = statvfs(Path::new(STORE))?;
+    println!("{}", info.blocks_available() * info.fragment_size());
+    Ok(())
+}
+fn hashes() -> io::Result<()> {
+    require(
+        std::env::current_dir()? == Path::new(ASSETS),
+        "wrong checksum directory",
+    )?;
+    let mut data = String::new();
+    for name in ["firecracker", "vmlinux", "ubuntu.gz", "initrd.gz"] {
+        let mut digest = Sha256::new();
+        let mut file = fs::File::open(name)?;
+        let mut chunk = [0; 65536];
+        loop {
+            let count = file.read(&mut chunk)?;
+            if count == 0 {
+                break;
+            }
+            digest.update(&chunk[..count]);
+        }
+        data += &format!("{:x}  {name}\n", digest.finalize());
+    }
+    require(
+        data == fs::read_to_string("SHA256SUMS")?,
+        "wrong test assets",
+    )
+}
+fn make_disk(path: &str) -> io::Result<()> {
+    staging(path, "scratch.ext4")?;
+    let meta = fs::symlink_metadata(path)?;
+    require(meta.is_file() && meta.len() == 1 << 30, "unexpected disk")?;
+    let success = Command::new("/bin/gzip")
+        .args(["-dc", "/assets/empty.gz"])
+        .stdout(
+            fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(path)?,
+        )
+        .status()?;
+    require(
+        success.success() && fs::metadata(path)?.len() == 1 << 30,
+        "guest disk creation failed",
+    )
+}
+
+// A recorded, unreaped Firecracker child pins its PID. A zombie can
+// neither write to the disk nor keep a service alive.
+fn unit(property: &str, unit: &str) -> io::Result<()> {
+    let id = unit
+        .strip_prefix("bitop-cell-")
+        .and_then(|s| s.strip_suffix(".service"))
+        .unwrap_or("");
+    require(valid(id), "unexpected unit name")?;
+    let live = if Path::new(STATS).try_exists()? {
+        let (parent, pid, recorded): (u32, u32, String) =
+            serde_json::from_slice(&fs::read(STATS)?)?;
+        let state = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+        let fields = state
+            .rsplit_once(") ")
+            .ok_or_else(|| io::Error::other("bad proc stat"))?
+            .1
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        require(
+            recorded == id
+                && fields.len() > 1
+                && fields[1] == parent.to_string()
+                && status_number(&fs::read_to_string("/proc/self/status")?, "PPid:", "")?
+                    == u64::from(parent),
+            "wrong service owner",
+        )?;
+        !matches!(fields[0], "X" | "Z" | "x")
+    } else {
+        false
+    };
+    if live {
+        return show(Some(property), unit);
+    }
+    require(property == "LoadState", "unexpected absent property")?;
+    println!("not-found");
+    Ok(())
+}
+
+#[derive(Default)]
+struct Unit(Option<Child>);
+impl Drop for Unit {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+impl Unit {
+    fn start(&mut self, mut peer: UnixStream) -> io::Result<()> {
+        peer.set_read_timeout(Some(Duration::from_secs(1)))?;
+        let mut line = String::new();
+        BufReader::new((&peer).take(129)).read_line(&mut line)?;
+        let parts = line.split_whitespace().collect::<Vec<_>>();
+        let [id, "start", "1", "768", "1073741824", seconds] = parts.as_slice() else {
+            return Err(io::Error::other("unexpected VM service request"));
+        };
+        require(
+            valid(id)
+                && self.0.is_none()
+                && seconds.parse::<u64>().is_ok_and(|s| (3..=300).contains(&s)),
+            "wrong VM service limits",
+        )?;
+        let dir = Path::new(STORE).join(id);
+        let config: Value = serde_json::from_slice(&fs::read(dir.join("config.json"))?)?;
+        let record: Value = serde_json::from_slice(&fs::read(dir.join("record.json"))?)?;
+        require(
+            dir.canonicalize()? == dir
+                && config.get("network-interfaces").is_none()
+                && record["id"] == *id
+                && record["spec"]["network"] == "none"
+                && record["expires_at"]
+                    .as_u64()
+                    .is_some_and(|end| end > now().unwrap_or(u64::MAX))
+                && matches!(record["generation"].as_u64(), Some(1 | 2)),
+            "invalid isolated VM",
+        )?;
+        let input = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join("serial.in"))?;
+        let output = fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("serial.out"))?;
+        let child = Command::new(Path::new(ASSETS).join("firecracker"))
+            .args([
+                "--no-api",
+                "--level",
+                "Error",
+                "--config-file",
+                "config.json",
+            ])
+            .current_dir(&dir)
+            .stdin(input)
+            .stdout(output)
+            .spawn()?;
+        let pid = child.id();
+        self.0 = Some(child);
+        fs::File::create_new(STATS)?.write_all(&serde_json::to_vec(&(
+            std::process::id(),
+            pid,
+            id,
+        ))?)?;
+        peer.write_all(b"ok\n")
+    }
+
+    fn route(&mut self, listener: &UnixListener, cmd: &[&str]) -> io::Result<Value> {
+        let base = Path::new(STORE);
+        match cmd {
+            ["run", name, flags @ ..] => {
+                let spec = Launch::parse(
+                    name,
+                    flags
+                        .strip_suffix(&["--arch", "arm64"])
+                        .ok_or_else(|| io::Error::other("expected ARM placement"))?,
+                )
+                .map_err(io::Error::other)?;
+                require(
+                    spec.image == "ubuntu:24.04"
+                        && spec.network == "none"
+                        && spec.resources.vcpu == 1
+                        && spec.resources.memory_mib == 512
+                        && spec.resources.scratch_gib == 1
+                        && spec.lease_seconds == 300
+                        && self.0.is_none(),
+                    "unexpected launch",
+                )?;
+            }
+            [
+                "status" | "stop" | "start" | "delete" | "get" | "put" | "exec",
+                reference,
+                ..,
+            ] if valid(reference.split('@').next().unwrap_or("")) => (),
+            ["list"] => (),
+            _ => return Err(io::Error::other("unexpected lifecycle command")),
+        }
+        let result = if matches!(cmd[0], "run" | "start") {
+            let done = AtomicBool::new(false);
+            thread::scope(|scope| -> io::Result<_> {
+                let service = scope.spawn(|| -> io::Result<()> {
+                    let until = Instant::now() + Duration::from_secs(20);
+                    while !done.load(Ordering::Acquire) {
+                        match listener.accept() {
+                            Ok((peer, _)) => return self.start(peer),
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                require(Instant::now() < until, "VM service wait")?;
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Ok(())
+                });
+                let v = managed::dispatch(base, cmd);
+                done.store(true, Ordering::Release);
+                service
+                    .join()
+                    .map_err(|_| io::Error::other("VM service thread"))??;
+                Ok(v)
+            })?
+        } else {
+            managed::dispatch(base, cmd)
+        };
+        match result {
+            Ok(v) => {
+                if cmd[0] == "stop" {
+                    let id = v["id"]
+                        .as_str()
+                        .filter(|s| valid(s))
+                        .ok_or_else(|| io::Error::other("missing stop id"))?;
+                    let dir = base.join(id);
+                    let child = self
+                        .0
+                        .as_mut()
+                        .ok_or_else(|| io::Error::other("missing owned child"))?;
+                    require(
+                        child.try_wait()?.is_some_and(|s| s.success())
+                            && v["state"] == "stopped"
+                            && dir.join("scratch.ext4").metadata()?.len() == 1 << 30
+                            && !fs::read_to_string(dir.join("serial.out"))?
+                                .contains("CELLS_DISK_BUSY"),
+                        "failed VM halt",
+                    )?;
+                    self.0 = None;
+                    fs::remove_file(STATS)?;
+                }
+                if cmd[0] == "delete" {
+                    require(
+                        self.0.is_none()
+                            && !base.join(cmd[1].split('@').next().unwrap()).try_exists()?
+                            && !Path::new(STATS).try_exists()?,
+                        "surviving VM allocation",
+                    )?;
+                }
+                Ok(v)
+            }
+            Err(e) => {
+                // Messages from arbitrary guest commands never reach the console.
+                eprintln!("Lifecycle fixture rejected {} ({:?})", cmd[0], e.kind());
+                Ok(json!({"error":"supervisor refused action"}))
+            }
+        }
+    }
+}
+
+fn serve() -> io::Result<()> {
+    let mut unit = Unit::default();
+    let listener = UnixListener::bind(SOCKET)?;
+    listener.set_nonblocking(true)?;
+    fs::create_dir(Path::new(STORE).join("snapshots"))?;
+    send(json!("ready"))?;
+    loop {
+        let message = receive()?;
+        let cmd = args(&message);
+        if cmd == ["exit"] {
+            require(
+                unit.0.is_none() && managed::dispatch(Path::new(STORE), &["list"])? == json!([]),
+                "live allocation at teardown",
+            )?;
+            return send(json!("finished"));
+        }
+        send(unit.route(&listener, &cmd)?)?;
+    }
+}
+
+pub(super) fn main(argv: &[&str]) -> io::Result<()> {
+    match argv {
+        [HOST] => serve(),
+        [SYSTEMCTL, "show", "-p", property, "--value", name] => unit(property, name),
+        ["/usr/bin/df", "--output=avail", "-B1", STORE] => available(),
+        ["/usr/bin/sha256sum", "--check", "--status", "SHA256SUMS"] => hashes(),
+        ["/usr/sbin/mkfs.ext4", "-q", "-F", "-m", "0", path] => make_disk(path),
+        ["/usr/bin/fallocate", "--length", "1073741824", path] => {
+            staging(path, "scratch.ext4")?;
+            let disk = fs::OpenOptions::new().write(true).open(path)?;
+            fallocate(&disk, FallocateFlags::empty(), 0, 1 << 30)?;
+            Ok(())
+        }
+        ["/usr/bin/mkfifo", path] => {
+            staging(path, "serial.in")?;
+            mkfifo(Path::new(path), Mode::from_bits_truncate(0o600))?;
+            Ok(())
+        }
+        _ => Err(io::Error::other("invalid fixture command")),
+    }
+}

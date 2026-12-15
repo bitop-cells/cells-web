@@ -30,7 +30,8 @@ static VZSerialPortConfiguration *port(NSFileHandle *input, NSFileHandle *output
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         BOOL forward = argc == 4 && strcmp(argv[3], "--forward") == 0;
-        if ((argc != 3 && !forward) || ![VZGenericPlatformConfiguration isNestedVirtualizationSupported]) {
+        BOOL lifecycle = argc == 4 && strcmp(argv[3], "--lifecycle") == 0;
+        if ((argc != 3 && !forward && !lifecycle) || ![VZGenericPlatformConfiguration isNestedVirtualizationSupported]) {
             fprintf(stderr, "Expected a nested virtualization host, Linux kernel and lab image\n");
             return 4;
         }
@@ -39,14 +40,15 @@ int main(int argc, const char *argv[]) {
         platform.nestedVirtualizationEnabled = YES;
         cfg.platform = platform;
         cfg.CPUCount = 3;
-        cfg.memorySize = 3ULL * 1024 * 1024 * 1024;
+        // Admission needs 4 GiB of headroom in addition to the VM and scratch.
+        cfg.memorySize = (lifecycle ? 8ULL : 3ULL) * 1024 * 1024 * 1024;
         cfg.entropyDevices = @[[[VZVirtioEntropyDeviceConfiguration alloc] init]];
         NSURL *kernel = [NSURL fileURLWithPath:[NSString stringWithUTF8String:argv[1]]];
         VZLinuxBootLoader *loader = [[VZLinuxBootLoader alloc] initWithKernelURL:kernel];
         loader.initialRamdiskURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:argv[2]]];
         loader.commandLine = [NSString stringWithFormat:
             @"console=hvc0 rdinit=/init loglevel=4 panic=-1 cells.fixture=1 fixture_clock=%lld%@",
-            (long long)time(NULL), forward ? @" cells.forward=1" : @""];
+            (long long)time(NULL), forward ? @" cells.forward=1" : lifecycle ? @" cells.lifecycle=1" : @""];
         cfg.bootLoader = loader;
         cfg.serialPorts = @[port(nil, NSFileHandle.fileHandleWithStandardError),
                             port(NSFileHandle.fileHandleWithStandardInput,

@@ -26,7 +26,7 @@ ASSETS = "opt/bitop-cells/arm64"
 
 def sources():
     """Identify the fixture and the exact sibling sources it builds."""
-    paths = [HERE / name for name in ("init", "host.rs", "runner.m", "prepare.py")]
+    paths = [HERE / name for name in ("init", "host.rs", "lifecycle.rs", "runner.m", "prepare.py")]
     paths.append(ROOT / "cells-runtime/managed/init")
     for name in ("cells-core", "cells-runtime"):
         repo = ROOT / name
@@ -167,7 +167,7 @@ def curl_assets(docker, env):
     return files
 
 
-def build(tmp, registry, ubuntu, forward, previews=False, member=False, insights=False):
+def build(tmp, registry, ubuntu, forward, previews=False, member=False, insights=False, lifecycle=False):
     source, output = tmp / "source", tmp / "output"
     for repo in ("cells-core", "cells-runtime"):
         shutil.copytree(ROOT / repo / "src", source / repo / "src")
@@ -178,6 +178,9 @@ def build(tmp, registry, ubuntu, forward, previews=False, member=False, insights
     with (src / "pilot/managed.rs").open("a") as f:
         f.write("\npub fn fixture_config(base:&Path,id:&str)->Result<Value>{Ok(load(base,id)?.config())}\n")
     shutil.copyfile(HERE / "host.rs", src / "bin/host.rs")
+    if lifecycle:
+        (src / "bin/host").mkdir(exist_ok=True)
+        shutil.copyfile(HERE / "lifecycle.rs", src / "bin/host/lifecycle.rs")
     # A registry cache is sufficient. Never mount $HOME or Cargo credentials.
     for part in ("cache", "index", "src"):
         shutil.copytree(registry / part, output / "cargo/registry" / part)
@@ -189,7 +192,7 @@ def build(tmp, registry, ubuntu, forward, previews=False, member=False, insights
     if not endpoint.startswith(b"unix:///"):
         raise ValueError("local Docker Desktop socket required")
     http = curl_assets(docker, env) if forward else {}
-    flags = {"previews": previews, "member": member, "insights": insights}
+    flags = {"previews": previews, "member": member, "insights": insights, "lifecycle": lifecycle}
     features = ",".join(name for name, enabled in flags.items() if enabled)
     run(*docker, "run", "--rm", "--platform=linux/arm64", "--pull=never",
         "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
@@ -214,7 +217,7 @@ def prepare(args):
     with tempfile.TemporaryDirectory(dir=out) as temp:
         tmp = Path(temp)
         binary, http = build(tmp, args.registry, inputs["ubuntu.gz"], args.with_forward,
-                             args.with_previews, args.with_member, args.with_insights)
+                             args.with_previews, args.with_member, args.with_insights, args.with_lifecycle)
         guest = {}
         for name in ("bin/busybox", "bin/vsock.ko", "bin/vmw_vsock_virtio_transport_common.ko",
                      "bin/vmw_vsock_virtio_transport.ko", "etc/ssl/certs/ca-certificates.crt"):
@@ -235,6 +238,11 @@ def prepare(args):
         }
         for asset in ("firecracker", "vmlinux", "ubuntu.gz"):
             host[ASSETS + "/" + asset] = (asset == "firecracker", inputs[asset])
+        if args.with_lifecycle:
+            checked = ("firecracker", "vmlinux", "ubuntu.gz", "initrd.gz")
+            hashes = "".join(hashlib.sha256(host[ASSETS + "/" + name][1]).hexdigest()
+                             + "  " + name + "\n" for name in checked)
+            host[ASSETS + "/SHA256SUMS"] = (False, hashes.encode("ascii"))
         (out / "lab.cpio").write_bytes(archive(host))
         entitlements = tmp / "entitlements.plist"
         entitlements.write_bytes(plistlib.dumps({"com.apple.security.virtualization": True}))
@@ -254,6 +262,7 @@ if __name__ == "__main__":
     parser.add_argument("--with-previews", action="store_true", help="enable one-use loopback reads in the guest and supervisor")
     parser.add_argument("--with-member", action="store_true", help="enable time-limited member PTY and file access")
     parser.add_argument("--with-insights", action="store_true", help="enable bounded VM resource measurements")
+    parser.add_argument("--with-lifecycle", action="store_true", help="exercise approved transitions with ARM admission")
     parser.add_argument("--with-forward", action="store_true", help="include pinned ARM64 curl in the test host")
     for option in ("stage", "receipt", "public", "boot", "registry", "output"):
         parser.add_argument("--" + option, type=Path, required=True)

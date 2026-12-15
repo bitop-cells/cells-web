@@ -7,6 +7,7 @@ z.config({ jitless: true });
 declare global {
   interface ImportMetaEnv {
     readonly VITE_CELLS_INSIGHTS?: string;
+    readonly VITE_CELLS_LIFECYCLE?: string;
     readonly VITE_CELLS_PREVIEWS?: string;
     readonly VITE_CELLS_MEMBER?: string;
   }
@@ -128,6 +129,20 @@ export type AccessCommand =
   | { action: "resize"; sequence: number; rows: number; cols: number }
   | { action: "entries" | "file"; path: string };
 
+export const lifecycleTarget = z.strictObject({
+  approval_id: z.string().regex(/^[a-f0-9]{32}$/),
+  cell_id: z.string().regex(/^c-[a-f0-9]{32}$/),
+  generation: z.int().positive(),
+  action: z.enum(["stop", "start", "delete"]),
+});
+const lifecycleRequest = z.strictObject({
+  csrf: z.string().min(1),
+  lifecycle: z.union([
+    z.literal(true),
+    z.strictObject({ op: z.literal("confirm"), ...lifecycleTarget.shape }),
+  ]),
+});
+
 // The personal portal uses its own same-origin, HttpOnly session. Never
 // forward the local console's pairing token or accept a caller-provided URL.
 export function portalRequest(
@@ -142,6 +157,7 @@ export function portalRequest(
       }
     | { csrf: string; streams: true }
     | { csrf: string; insights: string }
+    | z.infer<typeof lifecycleRequest>
     | { csrf: string; task?: string; before?: string }
     | { logout: string },
   signal?: AbortSignal,
@@ -154,6 +170,22 @@ export function portalRequest(
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   };
   if (request === "session") return fetch("/api/session", options);
+  if ("lifecycle" in request) {
+    if (import.meta.env.VITE_CELLS_LIFECYCLE !== "1")
+      throw new Error("Cell actions disabled");
+    const parsed = lifecycleRequest.safeParse(request);
+    if (!parsed.success) throw new Error("Invalid Cell action request");
+    options.headers = {
+      "X-Cells-CSRF": parsed.data.csrf,
+      "X-Cells-View": "lifecycle",
+    };
+    if (parsed.data.lifecycle !== true) {
+      options.method = "POST";
+      options.headers["Content-Type"] = "application/json";
+      options.body = JSON.stringify(parsed.data.lifecycle);
+    }
+    return fetch("/api/workspace", options);
+  }
   if ("logout" in request) {
     return fetch("/auth/logout", {
       ...options,

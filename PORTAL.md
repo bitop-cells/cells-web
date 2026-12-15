@@ -67,6 +67,36 @@ An unsuccessful session check closes the history view. A local timer
 also clears My work at the original session deadline, including offline.
 Task detail still requires a separate authorized request.
 
+## One approved Cell action
+
+Only the [disposable stack](README.md#verify-approved-cell-actions) enables
+this experiment. The ordinary portal has no member power controls. The
+test compiles the controller, supervisor, launcher and portal with
+`lifecycle` and builds the UI with `VITE_CELLS_LIFECYCLE=1`. It creates
+a separate 32-byte `lifecycle-portal.key` for that run, outside the UI
+assets. Do not reuse the shell, preview or sign-in credentials.
+
+In **My work**, open an assigned Cell and look for **Cell actions**.
+An approval applies to one agent, Cell, generation and action. Select
+**Review stop** or **Review start** to inspect the effect. Choose
+**Cancel** to go back or confirm to send one request. **Review deletion**
+also requires the exact Cell name. Only a stopped Cell can be deleted.
+Stopping retains the disk, quota slot and expiry. Starting advances
+the generation without extending the lease.
+
+The test portal uses `GET` and `POST /api/workspace` with the existing
+origin, session and CSRF checks and `X-Cells-View: lifecycle`. A GET
+only lists offers. The portal signs a confirmation for that login and
+checks the session again before returning the receipt. It never accepts
+a user-supplied runner, owner or host. Signing out cancels a pending
+confirmation from that login where possible. Another login for the
+same member can still use an unclaimed approval until withdrawal or
+expiry. Signing out cannot undo a command already dispatched.
+
+If the result is uncertain, use **Refresh inventory** and ask the agent
+to check `sandbox_status`. Never repeat the confirmation to find out
+whether it succeeded. A missing Cell alone cannot prove deletion.
+
 ## Cell activity in the disposable stack
 
 Build the supervisor, worker link, controller and portal with `insights` and the UI with
