@@ -469,6 +469,27 @@ cache. Both deletions must leave no supervisor entry, assignment or
 unreleased reservation. The test substitutes placement and the unit
 manager, and requires no enrollment or live account.
 
+### Verify reusable launch templates
+
+Follow the [combined stack prerequisites](#verify-the-combined-compute-stack)
+and prepare the ordinary [ARM64 lifecycle fixture](#verify-agent-terminals-in-firecracker)
+with `--with-lifecycle`. Leave `--development` unset. Run this from
+the web checkout.
+
+```sh
+CELLS_TEST_FIRECRACKER="${lab:?}" ./check templates
+```
+
+Only the test controller and launcher enable `templates`. A temporary
+runner catalog selects private ARM64 Ubuntu. The test checks the
+architecture and quota before launch, loses a successful response at the
+MCP client, restarts the controller, then finds the Cell from an empty
+local journal using its request ID. Restart keeps the first file and
+lease. A second launch gets a clean workspace. The fixture verifies disk
+and unit removal and zero outstanding assignments or quota charges.
+The microVM, encrypted worker link and PostgreSQL ledger are real.
+Placement reports and the systemd unit manager are simulated.
+
 ### Verify the combined compute stack
 
 For one repeatable run, set `CELLS_TEST_PG_IMAGE` as above and
