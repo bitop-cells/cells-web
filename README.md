@@ -596,6 +596,35 @@ database and test credentials. The controller's
 [budget feature](https://github.com/bitop-cells/cells-controller#shared-team-budgets-in-a-disposable-installation)
 is disabled by default.
 
+### Verify a one-use synthetic check
+
+Use the [stack prerequisites](#verify-the-combined-compute-stack), the
+[signed ARM64 inputs](#verify-agent-terminals-in-firecracker) and an
+unused private `lab` directory. Run from this repository on the
+Apple silicon lab machine. Keep existing fixtures separate.
+
+```bash
+(
+  set -euo pipefail
+  python3 -B tests/firecracker/prepare.py --with-lifecycle --with-secrets \
+    --stage "${worker:?}" --receipt "${receipt:?}" --public "${public:?}" \
+    --boot "${boot:?}" --registry "${registry:?}" --output "${lab:?}"
+  CELLS_TEST_FIRECRACKER="$lab" ./check secrets
+)
+```
+
+The test creates temporary identities, an independent ledger and two
+diskless outer hosts in sequence. It first checks the fixed verifier
+directly. Then a linked member approves work for a named runner over
+mutual TLS. The test exercises the MCP tools, revocation, expiry,
+controller restart, conflicting requests, a lost reply and a malformed
+receipt. It checks the ledger, journals, serial output and halted
+scratch disks for a synthetic marker. Each Cell must release its unit,
+disk and reservation.
+
+Only the test supervisor generates the value. The test never needs an
+external secret provider, a public endpoint or a live worker.
+
 ### Verify the combined compute stack
 
 For one repeatable run, set `CELLS_TEST_PG_IMAGE` as above and

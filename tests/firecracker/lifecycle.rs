@@ -243,6 +243,8 @@ impl Unit {
                 ..,
             ] if valid(reference.split('@').next().unwrap_or("")) => (),
             ["list"] => (),
+            #[cfg(feature = "secrets")]
+            ["secret-check-v1", "ready" | "verify", _, _, _, _] => (),
             #[cfg(feature = "snapshots")]
             ["snapshot-v1", "status" | "save" | "delete", ..] => (),
             #[cfg(feature = "snapshots")]
@@ -317,6 +319,16 @@ impl Unit {
                     )?;
                     self.0 = None;
                     fs::remove_file(STATS)?;
+                    #[cfg(feature = "secrets")]
+                    {
+                        // The verifier has halted. Examine the raw disk before
+                        // the supervisor removes it, including unused blocks.
+                        no_canary(&dir.join("scratch.ext4"))?;
+                        no_canary(&dir.join("serial.out"))?;
+                        eprintln!(
+                            "Verified synthetic marker absent from scratch and serial output"
+                        );
+                    }
                 }
                 if cmd[0] == "delete" {
                     require(
@@ -337,11 +349,67 @@ impl Unit {
     }
 }
 
+#[cfg(feature = "secrets")]
+fn no_canary(path: &Path) -> io::Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let marker = b"V48.ephem://";
+    let encoded = STANDARD.encode(marker);
+    // Preserve complete three-byte blocks at either nonzero frame offset.
+    let shifted_one = STANDARD.encode(&marker[1..10]);
+    let shifted_two = STANDARD.encode(&marker[2..11]);
+    let hex = marker
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let upper = hex.to_ascii_uppercase();
+    let mut file = fs::File::open(path)?;
+    let mut buf = vec![0u8; (1 << 20) + 24];
+    let mut carry = 0;
+    loop {
+        let n = file.read(&mut buf[carry..])?;
+        if n == 0 {
+            return Ok(());
+        }
+        let data = &buf[..n + carry];
+        for (i, b) in data.iter().enumerate() {
+            if matches!(b, b'V' | b'5' | b'N' | b'O') {
+                for prefix in [
+                    &marker[..],
+                    encoded.as_bytes(),
+                    shifted_one.as_bytes(),
+                    shifted_two.as_bytes(),
+                    hex.as_bytes(),
+                    upper.as_bytes(),
+                ] {
+                    require(
+                        !data[i..].starts_with(prefix),
+                        "unexpected test data persisted",
+                    )?;
+                }
+            }
+        }
+        let end = data.len();
+        carry = end.min(23);
+        buf.copy_within(end - carry..end, 0);
+    }
+}
+
 fn serve() -> io::Result<()> {
     let mut unit = Unit::default();
     let listener = UnixListener::bind(SOCKET)?;
     listener.set_nonblocking(true)?;
     fs::create_dir(Path::new(STORE).join("snapshots"))?;
+    #[cfg(feature = "secrets")]
+    managed::provision_secret_check(
+        Path::new(STORE),
+        cells_core::secret::Policy {
+            version: 1,
+            owner: "compute-owner".into(),
+            runner: "compute-one".into(),
+            host: "worker".into(),
+            workload: cells_core::secret::WORKLOAD.into(),
+        },
+    )?;
     #[cfg(feature = "volumes")]
     let mut reservation = volumes::provision()?;
     #[cfg(feature = "snapshots")]

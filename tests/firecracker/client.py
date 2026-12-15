@@ -61,7 +61,9 @@ def exchange(proc, args, timeout=6):
 
 @contextmanager
 def machine(lab, *, forward=False, lifecycle=False, development=False, volumes=False,
-            snapshots=False):
+            snapshots=False, secrets=False):
+    if secrets and (not lifecycle or development or volumes or snapshots):
+        raise ValueError("secrets mode requires isolated lifecycle")
     if snapshots and not volumes:
         raise ValueError("snapshot mode requires lifecycle and volumes")
     if volumes and (not lifecycle or development):
@@ -71,7 +73,7 @@ def machine(lab, *, forward=False, lifecycle=False, development=False, volumes=F
     if forward and lifecycle:
         raise ValueError("the lifecycle fixture cannot attach a network")
     lab = Path(lab).resolve(strict=True)
-    verify(lab, development=development, volumes=volumes, snapshots=snapshots)
+    verify(lab, development=development, volumes=volumes, snapshots=snapshots, secrets=secrets)
     command = [lab / "runner", lab / "boot/vmlinux", lab / "lab.cpio"]
     if forward:
         command.append("--forward")

@@ -22,6 +22,8 @@ RUST = "rust@sha256:4cd829461bd5c4d511c32e269da9cb8929223b666519d8004e35fc8d1d77
 # Debian trixie-curl, pinned to the linux/arm64 manifest.
 CURL = "docker.io/library/buildpack-deps@sha256:4c90bdf326e8230cfe469129d1ff3bfabefb2200ddfc6ab17358b8a06921ffe0"
 ASSETS = "opt/bitop-cells/arm64"
+SECRET_CHECK = "etc/cells-secret-check"
+SECRET_CHECK_BYTES = b"verify-synthetic-v1\n"
 
 
 def development_recipe():
@@ -32,8 +34,10 @@ def development_recipe():
     return recipe
 
 
-def sources(development=False, *, volumes=False, snapshots=False):
+def sources(development=False, *, volumes=False, snapshots=False, secrets=False):
     """Identify the fixture and the exact sibling sources it builds."""
+    if secrets and (development or volumes or snapshots):
+        raise ValueError("secrets mode requires isolated lifecycle")
     paths = [HERE / name for name in ("init", "host.rs", "lifecycle.rs", "runner.m", "prepare.py")]
     if volumes:
         if development:
@@ -49,6 +53,9 @@ def sources(development=False, *, volumes=False, snapshots=False):
         paths.extend([repo / "Cargo.toml", repo / "Cargo.lock"])
         paths.extend(p for p in (repo / "src").rglob("*") if p.is_file())
     hashes = {str(p.relative_to(ROOT)): digest(p) for p in paths}
+    if secrets:
+        # The secrets check shares lifecycle.rs, so bind its guest marker explicitly.
+        hashes[SECRET_CHECK] = hashlib.sha256(SECRET_CHECK_BYTES).hexdigest()
     if development:
         recipe = development_recipe()
         for name, value in recipe.RECIPE.items():
@@ -64,23 +71,23 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def fingerprint(out, expected=None, *, development=False, volumes=False, snapshots=False):
+def fingerprint(out, expected=None, *, development=False, volumes=False, snapshots=False, secrets=False):
     """Detect stale local builds. The local fixture directory itself must be trusted."""
-    current = sources(development, volumes=volumes, snapshots=snapshots)
+    current = sources(development, volumes=volumes, snapshots=snapshots, secrets=secrets)
     if expected is not None and current != expected:
         raise ValueError("sources changed during the Firecracker build")
     return {**current, **{name: digest(out / name)
                           for name in ("runner", "boot/vmlinux", "lab.cpio")}}
 
 
-def verify(out, *, development=False, volumes=False, snapshots=False):
+def verify(out, *, development=False, volumes=False, snapshots=False, secrets=False):
     info = out.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise ValueError("the disposable lab must be private to this user")
     receipt = out / "checksums.json"
     if (not stat.S_ISREG(receipt.lstat().st_mode)
             or json.loads(receipt.read_bytes()) != fingerprint(
-                out, development=development, volumes=volumes, snapshots=snapshots)):
+                out, development=development, volumes=volumes, snapshots=snapshots, secrets=secrets)):
         raise ValueError("rebuild the Firecracker lab for these sources")
 
 
@@ -199,8 +206,11 @@ def curl_assets(docker, env):
 
 
 def build(tmp, registry, ubuntu, forward, previews=False, member=False, insights=False,
-          lifecycle=False, volumes=False, snapshots=False):
-    if snapshots and (not lifecycle or not volumes or forward or previews or member or insights):
+          lifecycle=False, volumes=False, snapshots=False, *, secrets=False):
+    isolated = lifecycle and not (forward or previews or member or insights)
+    if secrets and (not isolated or volumes or snapshots):
+        raise ValueError("secrets mode requires isolated lifecycle")
+    if snapshots and (not isolated or not volumes):
         raise ValueError("snapshot mode requires isolated lifecycle and volumes")
     source, output = tmp / "source", tmp / "output"
     for repo in ("cells-core", "cells-runtime"):
@@ -231,7 +241,7 @@ def build(tmp, registry, ubuntu, forward, previews=False, member=False, insights
         raise ValueError("local Docker Desktop socket required")
     http = curl_assets(docker, env) if forward else {}
     flags = {"previews": previews, "member": member, "insights": insights,
-             "lifecycle": lifecycle, "volumes": volumes, "snapshots": snapshots}
+             "lifecycle": lifecycle, "volumes": volumes, "snapshots": snapshots, "secrets": secrets}
     features = ",".join(name for name, enabled in flags.items() if enabled)
     script = BUILD
     if features:
@@ -255,7 +265,8 @@ def isolated_lifecycle(args):
 def development_mode(args):
     if args.development is None:
         return False
-    if args.with_volumes or getattr(args, "with_snapshots", False) or not isolated_lifecycle(args):
+    if (args.with_volumes or getattr(args, "with_snapshots", False)
+            or getattr(args, "with_secrets", False) or not isolated_lifecycle(args)):
         raise ValueError("use --development with --with-lifecycle only")
     return True
 
@@ -263,7 +274,8 @@ def development_mode(args):
 def volumes_mode(args):
     if not args.with_volumes:
         return False
-    if args.development is not None or not isolated_lifecycle(args):
+    if (args.development is not None or getattr(args, "with_secrets", False)
+            or not isolated_lifecycle(args)):
         raise ValueError("use --with-volumes with --with-lifecycle only")
     return True
 
@@ -271,18 +283,29 @@ def volumes_mode(args):
 def snapshots_mode(args):
     if not getattr(args, "with_snapshots", False):
         return False
-    if args.development is not None or not args.with_volumes or not isolated_lifecycle(args):
+    if (args.development is not None or not args.with_volumes
+            or getattr(args, "with_secrets", False) or not isolated_lifecycle(args)):
         raise ValueError("use --with-snapshots with --with-lifecycle and --with-volumes only")
+    return True
+
+
+def secrets_mode(args):
+    if not getattr(args, "with_secrets", False):
+        return False
+    if (args.development is not None or args.with_volumes or getattr(args, "with_snapshots", False)
+            or not isolated_lifecycle(args)):
+        raise ValueError("use --with-secrets with --with-lifecycle only")
     return True
 
 
 def prepare(args):
     if platform.system() != "Darwin" or platform.machine() != "arm64" or not os.getuid():
         raise ValueError("use a non-root account on Apple silicon")
+    secrets = secrets_mode(args)
     snapshots = snapshots_mode(args)
     development = development_mode(args)
     volumes = volumes_mode(args)
-    start = sources(development, volumes=volumes, snapshots=snapshots)
+    start = sources(development, volumes=volumes, snapshots=snapshots, secrets=secrets)
     inputs = signed_assets(args.stage, args.receipt, args.public, args.boot)
     # The signed Ubuntu drive stays unchanged. The development fixture
     # initializes a fresh private work disk from its own verified bytes.
@@ -299,7 +322,7 @@ def prepare(args):
         tmp = Path(temp)
         binary, http = build(tmp, args.registry, inputs["ubuntu.gz"], args.with_forward,
                              args.with_previews, args.with_member, args.with_insights,
-                             args.with_lifecycle, volumes=volumes, snapshots=snapshots)
+                             args.with_lifecycle, volumes=volumes, snapshots=snapshots, secrets=secrets)
         guest = {}
         for name in ("bin/busybox", "bin/vsock.ko", "bin/vmw_vsock_virtio_transport_common.ko",
                      "bin/vmw_vsock_virtio_transport.ko", "etc/ssl/certs/ca-certificates.crt"):
@@ -309,6 +332,8 @@ def prepare(args):
             guest[name] = (name == "bin/busybox", blob)
         guest["init"] = (True, (ROOT / "cells-runtime/managed/init").read_bytes())
         guest["bin/cells-guest"] = (True, (binary / "cells-guest").read_bytes())
+        if secrets:
+            guest[SECRET_CHECK] = (False, SECRET_CHECK_BYTES)
         initrd = gzip.compress(archive(guest), mtime=0)
         host = {
             **http,
@@ -336,7 +361,7 @@ def prepare(args):
             "-framework", "Virtualization", HERE / "runner.m", "-o", out / "runner")
         run("codesign", "--force", "--sign", "-", "--entitlements", entitlements, out / "runner")
         built = fingerprint(out, expected=start, development=development, volumes=volumes,
-                            snapshots=snapshots)
+                            snapshots=snapshots, secrets=secrets)
         (out / "checksums.json").write_text(json.dumps(built, sort_keys=True))
         print("Verified both signatures and four base hashes. Test guest SHA-256",
               hashlib.sha256(guest["bin/cells-guest"][1]).hexdigest())
@@ -350,6 +375,8 @@ def parse_args(argv=None):
     parser.add_argument("--with-member", action="store_true", help="enable time-limited member PTY and file access")
     parser.add_argument("--with-insights", action="store_true", help="enable bounded VM resource measurements")
     parser.add_argument("--with-lifecycle", action="store_true", help="exercise approved transitions with ARM admission")
+    parser.add_argument("--with-secrets", action="store_true",
+                        help="exercise the synthetic guest secret check with --with-lifecycle only")
     parser.add_argument("--with-volumes", action="store_true", help="add a 64 MiB ext4 disk to the isolated lifecycle lab")
     parser.add_argument("--with-snapshots", action="store_true",
                         help="exercise snapshots with --with-lifecycle and --with-volumes only")

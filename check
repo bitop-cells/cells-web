@@ -6,13 +6,14 @@ unset CELLS_TEST_INSIGHTS VITE_CELLS_INSIGHTS
 unset CELLS_TEST_LIFECYCLE VITE_CELLS_LIFECYCLE
 unset CELLS_TEST_POLICY VITE_CELLS_POLICY CELLS_TEST_DEVELOPMENT CELLS_TEST_TEMPLATES CELLS_TEST_CACHE
 unset CELLS_TEST_VOLUMES CELLS_TEST_SNAPSHOTS CELLS_TEST_BUDGETS CELLS_TEST_SNAPSHOT_BUDGETS
+unset CELLS_TEST_SECRETS
 if [[ ${1:-} == budget-snapshots ]]; then
   export CELLS_TEST_SNAPSHOT_BUDGETS=1
   set -- snapshots
 fi
 case "${1:-full}" in
   fast|full) ;;
-  stack|forward|relay|terminal|previews|member|insights|lifecycle|policy|development|templates|cache|volumes|snapshots|budgets)
+  stack|forward|relay|terminal|previews|member|insights|lifecycle|policy|development|templates|cache|volumes|snapshots|budgets|secrets)
     # Require the direct API probes. A missing dependency must never turn
     # a release run into the smaller simulator-only suite.
     : "${CELLS_TEST_PG_IMAGE:?Set a trusted local PostgreSQL 18 image ID}"
@@ -24,6 +25,12 @@ case "${1:-full}" in
     fi
     controller_features=pg
     mcp_features=sandbox,probe
+    if [[ $1 == secrets ]]; then
+      : "${CELLS_TEST_FIRECRACKER:?Prepare the isolated --with-lifecycle --with-secrets fixture}"
+      export CELLS_TEST_SECRETS=1
+      controller_features=secrets
+      mcp_features=secrets,probe
+    fi
     if [[ $1 == budgets ]]; then
       : "${CELLS_TEST_FIRECRACKER:?Prepare the isolated --with-lifecycle fixture}"
       export CELLS_TEST_BUDGETS=1
@@ -132,7 +139,7 @@ case "${1:-full}" in
       CELLS_TEST_MCP=0 CELLS_TEST_FORWARD=1 CELLS_TEST_DIST="$dist" python3 -Bu tests/stack.py
       exit 0
     fi
-    if [[ $1 == terminal || $1 == previews || $1 == member || $1 == insights || $1 == lifecycle || $1 == policy || $1 == development || $1 == templates || $1 == cache || $1 == volumes || $1 == snapshots || $1 == budgets ]]; then
+    if [[ $1 == terminal || $1 == previews || $1 == member || $1 == insights || $1 == lifecycle || $1 == policy || $1 == development || $1 == templates || $1 == cache || $1 == volumes || $1 == snapshots || $1 == budgets || $1 == secrets ]]; then
       unset CELLS_TEST_TASKS CELLS_TEST_PORTAL CELLS_TEST_SANDBOX CELLS_TEST_COMPUTE
       CELLS_TEST_MCP=1 CELLS_TEST_DIST="$dist" python3 -Bu tests/stack.py
       exit 0

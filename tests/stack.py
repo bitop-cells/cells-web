@@ -475,12 +475,14 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
     with_snapshots = os.environ.get("CELLS_TEST_SNAPSHOTS") == "1"
     with_volumes = os.environ.get("CELLS_TEST_VOLUMES") == "1"
     with_budgets = os.environ.get("CELLS_TEST_BUDGETS") == "1"
+    with_secrets = os.environ.get("CELLS_TEST_SECRETS") == "1"
     budget_snapshots = os.environ.get("CELLS_TEST_SNAPSHOT_BUDGETS") == "1"
     assert not budget_snapshots or with_snapshots
     assert sum((with_member, with_previews, with_insights, with_lifecycle, with_policy,
-                with_development, with_templates, with_cache, with_volumes, with_snapshots, with_budgets)) <= 1
+                with_development, with_templates, with_cache, with_volumes, with_snapshots,
+                with_budgets, with_secrets)) <= 1
     with_guest_compute = any((with_development, with_templates, with_cache, with_volumes,
-                              with_snapshots, with_budgets))
+                              with_snapshots, with_budgets, with_secrets))
     if with_guest_compute:
         assert with_mcp and firecracker and not (with_compute or with_forward or durable or with_sandbox)
     with_guest_portal = with_previews or with_member or with_insights or with_lifecycle or with_policy
@@ -509,7 +511,7 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         if durable or with_guest_portal:
             for person in ("one", "two"):
                 accounts["compute-" + person]["compute_owner"] = "member-" + person
-        if terminal_guest or with_volumes or with_snapshots:
+        if terminal_guest or with_volumes or with_snapshots or with_secrets:
             for person in ("one", "two"):
                 accounts["compute-" + person]["compute_owner"] = "compute-owner"
         if with_budgets:
@@ -965,7 +967,17 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         if with_snapshots:
             from snapshot_fixture import install_snapshot
             install_snapshot(tmp)
+        if with_secrets:
+            from secret_fixture import install
+            install(tmp)
         restart_controller(lambda roster: None)
+    if with_secrets:
+        from secret_guest import verify_pipe
+        from secret_fixture import SecretWorker, verify_secrets
+        verify_pipe(firecracker)
+        project_worker = SecretWorker(cleanup, firecracker)
+        verify_secrets(tmp, open_mcp, sql, project_worker, restart_controller, api,
+                       os.environ["CELLS_TEST_HYBRID_CURL"])
     if with_budgets:
         from budget_guest import verify_guest
         from firecracker.managed import ManagedWorker
