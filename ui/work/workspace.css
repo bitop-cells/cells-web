@@ -23,7 +23,10 @@ header .bar {
 .personal-nav {
   align-self: stretch;
   margin-right: auto;
-  gap: clamp(18px, 2.4vw, 38px);
+  flex-wrap: wrap;
+  gap: 8px clamp(12px, 1.8vw, 26px);
+  max-width: 100%;
+  min-width: 0;
 }
 .personal-nav a,
 .cloud a {
@@ -31,12 +34,12 @@ header .bar {
   text-decoration: none;
 }
 .personal-nav a {
-  height: 100%;
+  min-height: 40px;
+  padding-block: 8px;
   border-bottom: 2px solid transparent;
   color: var(--soft);
   font-size: 14px;
   font-weight: 550;
-  padding-top: 2px;
 }
 .personal-nav a[aria-current="page"] {
   border-color: var(--blue);

@@ -360,6 +360,7 @@ export function Work({ me, signOut }: { me: Session; signOut: () => void }) {
         ) : page !== "tasks" ? (
           <Workspace
             csrf={me.csrf}
+            owner={me.name}
             page={page}
             serverOffset={serverOffset}
             setServerOffset={setServerOffset}

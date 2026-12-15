@@ -16,11 +16,21 @@ import {
   ClipboardList,
   Clock3,
   Copy,
+  HardDrive,
+  Layers,
   LayoutGrid,
+  Network,
   RefreshCw,
   Search,
   Terminal,
 } from "lucide-react";
+import {
+  LaunchCellWizard,
+  ProjectsWorkspace,
+  SelfServiceAgents,
+  StorageWorkspace,
+  TemplatesWorkspace,
+} from "./cloudWork";
 import { portalRequest } from "../session";
 import {
   dateLabel,
@@ -55,6 +65,9 @@ const Previews =
 const sections = [
   ["overview", "Overview", LayoutGrid],
   ["cells", "Cells", Box],
+  ["projects", "Projects", Network],
+  ["storage", "Storage", HardDrive],
+  ["templates", "Templates", Layers],
   ["agents", "Agents", Bot],
   ["tasks", "Tasks", ClipboardList],
 ] as const;
@@ -707,11 +720,13 @@ function Ownership({ agents, inspect }: { agents: Agent[] } & PickCell) {
 
 export function Workspace({
   csrf,
+  owner,
   page,
   serverOffset,
   setServerOffset,
 }: {
   csrf: string;
+  owner: string;
   page: Exclude<Page, "tasks">;
   serverOffset: number;
   setServerOffset: React.Dispatch<React.SetStateAction<number>>;
@@ -839,6 +854,27 @@ export function Workspace({
   useEffect(() => {
     if (!current) select(undefined);
   }, [!!current]);
+  if (page === "projects") {
+    return (
+      <div className="cloud">
+        <ProjectsWorkspace csrf={csrf} />
+      </div>
+    );
+  }
+  if (page === "storage") {
+    return (
+      <div className="cloud">
+        <StorageWorkspace csrf={csrf} owner={owner} />
+      </div>
+    );
+  }
+  if (page === "templates") {
+    return (
+      <div className="cloud">
+        <TemplatesWorkspace csrf={csrf} owner={owner} />
+      </div>
+    );
+  }
   return (
     <div className="cloud">
       <div className="cloud-top">
@@ -885,6 +921,7 @@ export function Workspace({
             agent, {notice.agent}, before continuing.
           </p>
         ))}
+      {home && <LaunchCellWizard csrf={csrf} />}
       {!view ? (
         query.isPending ? (
           <p role="status">Checking assignments…</p>
@@ -924,34 +961,40 @@ export function Workspace({
             />
           </label>
           {page === "cells" ? (
-            <section className="cloud-panel">
-              <div className="panel-heading">
-                <h2>Assignments ({filtered.length})</h2>
-              </div>
-              {filtered.length ? (
-                <Machines cells={filtered} inspect={inspect} />
-              ) : (
-                <p>
-                  {cells.length ? "No matching Cells." : "No assigned Cells"}
-                </p>
-              )}
-            </section>
+            <>
+              <LaunchCellWizard csrf={csrf} />
+              <section className="cloud-panel">
+                <div className="panel-heading">
+                  <h2>Assignments ({filtered.length})</h2>
+                </div>
+                {filtered.length ? (
+                  <Machines cells={filtered} inspect={inspect} />
+                ) : (
+                  <p>
+                    {cells.length ? "No matching Cells." : "No assigned Cells"}
+                  </p>
+                )}
+              </section>
+            </>
           ) : (
-            <section className="cloud-panel">
-              <div className="panel-heading">
-                <h2>Agent quotas</h2>
-              </div>
-              {matched.length ? (
-                <Agents
-                  inspect={inspect}
-                  agents={matched}
-                  grants={grants}
-                  pending={connections.isPending}
-                />
-              ) : (
-                <p>No matching agents.</p>
-              )}
-            </section>
+            <>
+              <section className="cloud-panel">
+                <div className="panel-heading">
+                  <h2>Agent quotas</h2>
+                </div>
+                {matched.length ? (
+                  <Agents
+                    inspect={inspect}
+                    agents={matched}
+                    grants={grants}
+                    pending={connections.isPending}
+                  />
+                ) : (
+                  <p>No matching agents.</p>
+                )}
+              </section>
+              <SelfServiceAgents csrf={csrf} owner={owner} />
+            </>
           )}
           {MemberAccess && page === "cells" && (
             <Suspense fallback={null}>

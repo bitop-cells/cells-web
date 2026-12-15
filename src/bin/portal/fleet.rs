@@ -193,5 +193,11 @@ pub(super) fn routes(app: Shared, file: ServeFile) -> Router<Shared> {
         .route("/api/admin/operations/{id}", get(operation))
         .route("/api/admin/services", get(services))
         .route("/api/admin/actions", post(submit))
-        .layer(DefaultBodyLimit::max(4096))
+        .route(
+            "/api/admin/cloud/{*rest}",
+            get(cloud::admin_proxy)
+                .post(cloud::admin_proxy)
+                .delete(cloud::admin_proxy),
+        )
+        .layer(DefaultBodyLimit::max(64 * 1024))
 }

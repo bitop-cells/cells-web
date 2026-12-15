@@ -1,5 +1,6 @@
 #[cfg(any(feature = "member", feature = "lifecycle"))]
 mod access;
+mod cloud;
 mod fleet;
 mod identity;
 #[cfg(feature = "insights")]
@@ -71,6 +72,14 @@ trait Tasks: Send + Sync {
         Err(StatusCode::SERVICE_UNAVAILABLE)
     }
     async fn get(&self, path: &str) -> Result<Value, StatusCode>;
+    async fn cloud(
+        &self,
+        _method: Method,
+        _path: &str,
+        _body: Vec<u8>,
+    ) -> Result<Value, StatusCode> {
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    }
     #[cfg(feature = "member")]
     async fn access(&self, _proof: Vec<u8>) -> Result<Value, StatusCode> {
         Err(StatusCode::SERVICE_UNAVAILABLE)
@@ -115,6 +124,28 @@ impl Tasks for Remote {
             .map_err(|status| match status.as_u16() {
                 401 | 403 => StatusCode::FORBIDDEN,
                 404 => StatusCode::NOT_FOUND,
+                503 | 504 => status,
+                _ => StatusCode::BAD_GATEWAY,
+            })
+    }
+    async fn cloud(&self, method: Method, path: &str, body: Vec<u8>) -> Result<Value, StatusCode> {
+        let mut builder = hyper::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", NAME);
+        if !body.is_empty() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let request = builder
+            .body(Full::new(Bytes::from(body)))
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        self.send(request, 15)
+            .await
+            .map_err(|status| match status.as_u16() {
+                400 => StatusCode::BAD_REQUEST,
+                401 | 403 => StatusCode::FORBIDDEN,
+                404 => StatusCode::NOT_FOUND,
+                409 => StatusCode::CONFLICT,
                 503 | 504 => status,
                 _ => StatusCode::BAD_GATEWAY,
             })
@@ -190,7 +221,7 @@ fn allowed(req: &Request, origin: &str) -> bool {
         {
             return false;
         }
-        if (h.contains_key("origin") || req.method() == Method::POST)
+        if (h.contains_key("origin") || matches!(*req.method(), Method::POST | Method::DELETE))
             && single(h, "origin") != Some(origin)
         {
             return false;
@@ -428,6 +459,12 @@ fn router(app: Shared, dist: PathBuf) -> Router {
         .route("/api/tasks/{id}", get(detail))
         .route("/api/tasks/before/{id}", get(older))
         .route("/api/workspace", workspace_route)
+        .route(
+            "/api/workspace/cloud/{*rest}",
+            get(cloud::workspace_proxy)
+                .post(cloud::workspace_proxy)
+                .delete(cloud::workspace_proxy),
+        )
         .layer(middleware::from_fn_with_state(app.clone(), protect))
         .with_state(app)
 }

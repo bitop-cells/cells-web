@@ -83,6 +83,27 @@ def intercept(route):
         )
     if path == "/api/overview":
         return route.fulfill(status=overview_status, json=fleet)
+    if path.startswith("/api/cloud/"):
+        sub = path[len("/api/cloud/"):]
+        if sub in ("alerts", "alerts/history"):
+            return route.fulfill(json={"alerts": []})
+        if sub == "alerts/rules":
+            return route.fulfill(json={"rules": []})
+        if sub.startswith("storage/"):
+            return route.fulfill(json={sub.split("/", 1)[1]: []})
+        if sub == "network/meshes":
+            return route.fulfill(json={"meshes": []})
+        if sub == "network/egress":
+            return route.fulfill(json={"policies": []})
+        if sub == "network/wireguard":
+            return route.fulfill(json={"peers": []})
+        if sub == "ingress":
+            return route.fulfill(json={"routes": []})
+        if sub == "services":
+            return route.fulfill(json={"services": []})
+        if sub in ("images", "templates", "policies", "teams", "users", "agents", "pools", "backups"):
+            return route.fulfill(json={sub: []})
+        return route.fulfill(json={"ok": True})
     if path == "/api/services":
         assert req.method == "GET" and not viewer
         service_reads.append(req.method)
@@ -179,6 +200,16 @@ with sync_playwright() as playwright:
         dict(cell_id=CELL, host=HOST, port=3001, access="unused", expires_at=int(time.time())+160),
         dict(cell_id="c-"+"2"*32, host=HOST, port=8080, access="consumed", expires_at=int(time.time())+180),
     ]
+    nav.get_by_role("link", name="Alerts").click()
+    expect(page.get_by_role("table", name="Operator alerts")).to_be_visible()
+    nav.get_by_role("link", name="Storage").click()
+    expect(page.get_by_role("table", name="Persistent volumes")).to_be_visible()
+    nav.get_by_role("link", name="Networking").click()
+    expect(page.get_by_role("table", name="Project meshes")).to_be_visible()
+    nav.get_by_role("link", name="Catalog").click()
+    expect(page.get_by_role("table", name="Catalog images")).to_be_visible()
+    nav.get_by_role("link", name="Identity & Policies").click()
+    expect(page.get_by_role("table", name="Platform policies")).to_be_visible()
     nav.get_by_role("link", name="Services").click()
     services = page.get_by_role("table", name="Authorized services")
     expect(services).to_contain_text("One request left")

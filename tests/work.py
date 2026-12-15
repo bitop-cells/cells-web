@@ -169,6 +169,37 @@ def intercept(route):
         if data is None:
             return route.fulfill(status=403)
         return route.fulfill(json=data)
+    if path.startswith("/api/workspace/cloud/"):
+        sub = path[len("/api/workspace/cloud/"):]
+        if sub == "policy":
+            return route.fulfill(json={"policy": {
+                "id": "dev-standard", "name": "Developer Standard",
+                "allowed_isolations": ["microvm", "container"],
+                "allowed_networks": ["none", "project", "internet"],
+                "max_cells_per_owner": 4, "max_vcpu_per_cell": 4,
+                "max_memory_mib_per_cell": 8192, "max_disk_gib_per_cell": 64,
+                "max_lease_seconds": 3600, "max_renewals": 6,
+                "idle_suspend_seconds": 900,
+                "allow_human_direct_launch": True, "allow_self_service_agents": True,
+            }})
+        if sub == "images":
+            return route.fulfill(json={"images": [
+                {"id": "ubuntu-24-04", "name": "Ubuntu 24.04", "runtime": "microvm", "arch": "amd64", "digest": "sha256:" + "a" * 64}
+            ]})
+        if sub == "templates":
+            return route.fulfill(json={"templates": []})
+        if sub == "agents":
+            return route.fulfill(json={"agents": []})
+        if sub == "network/meshes":
+            return route.fulfill(json={"meshes": []})
+        if sub == "services":
+            return route.fulfill(json={"services": []})
+        if sub == "ingress":
+            return route.fulfill(json={"routes": []})
+        if sub.startswith("storage/"):
+            kind = sub.split("/", 1)[1]
+            return route.fulfill(json={kind: []})
+        return route.fulfill(json={"ok": True})
     if path == "/api/tasks":
         if response != 200:
             return route.fulfill(status=response)
@@ -834,6 +865,16 @@ with sync_playwright() as pw:
     print("PASS: bounded history, cross-page filters, refresh and denial")
     TASKS.clear()
     page.reload()
+    nav.get_by_role("link", name="Projects", exact=True).click()
+    expect(page.get_by_role("heading", name="Projects & Private Topology")).to_be_visible()
+    nav.get_by_role("link", name="Storage", exact=True).click()
+    expect(page.get_by_role("heading", name="Personal Storage")).to_be_visible()
+    nav.get_by_role("link", name="Templates", exact=True).click()
+    expect(page.get_by_role("heading", name="Launch Templates")).to_be_visible()
+    nav.get_by_role("link", name="Overview", exact=True).click()
+    page.get_by_role("button", name="Launch Cell").click()
+    expect(page.get_by_role("heading", name="Launch a new Cell")).to_be_visible()
+    page.get_by_role("button", name="Close").click()
     nav.get_by_role("link", name="Tasks", exact=True).click()
     expect(page.get_by_text("No tasks yet")).to_be_visible()
     page.get_by_role("button", name="Sign out").click()

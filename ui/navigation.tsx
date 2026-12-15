@@ -1,14 +1,18 @@
 import { useState } from "react";
 import {
   Activity,
+  Bell,
+  BookOpen,
   Box,
   ChevronRight,
   Globe,
+  HardDrive,
   Layers3,
   LayoutDashboard,
   Network,
   Plug,
   Server,
+  Shield,
 } from "lucide-react";
 import { groupBy, poolLink } from "./fleet";
 import type { Fleet } from "./model";
@@ -17,14 +21,20 @@ export const pages = [
   ["cells", "Cells", Box],
   ["hosts", "Hosts", Server],
   ["pools", "Pools", Layers3],
+  ["storage", "Storage", HardDrive],
+  ["networking", "Networking", Network],
+  ["catalog", "Catalog", BookOpen],
+  ["alerts", "Alerts", Bell],
   ["activity", "Activity", Activity],
+  ["identity", "Identity & Policies", Shield],
   ["services", "Services", Plug],
 ] as const;
 // Grouped for the sidebar. Every page belongs to exactly one section.
 const sections = [
-  ["Monitor", ["overview", "activity"]],
-  ["Resources", ["cells", "hosts", "pools"]],
-  ["Access", ["services"]],
+  ["Monitor", ["overview", "activity", "alerts"]],
+  ["Resources", ["cells", "hosts", "pools", "storage"]],
+  ["Platform", ["networking", "catalog"]],
+  ["Access", ["identity", "services"]],
 ] as const;
 // Services stay out of every menu unless the account may read them.
 export const pagesFor = (services: boolean) =>

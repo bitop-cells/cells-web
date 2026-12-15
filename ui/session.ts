@@ -265,3 +265,120 @@ export function portalRequest(
   }
   return fetch("/api/tasks/" + request.task, options);
 }
+
+export type CloudResult<T = unknown> =
+  | { ok: true; status: number; data: T }
+  | { ok: false; status: number; error: string };
+
+/** Authenticated Admin Cloud Platform API helper (never forces logout on 404/503). */
+export async function adminCloudRequest<T = Record<string, unknown>>(
+  path: string,
+  options: {
+    method?: "GET" | "POST" | "DELETE";
+    body?: unknown;
+    signal?: AbortSignal;
+  } = {},
+): Promise<CloudResult<T>> {
+  const headers: Record<string, string> = {};
+  const url = remoteFleet ? "/api/admin/cloud/" + path : "/api/cloud/" + path;
+  if (remoteFleet) {
+    if (!csrf) return { ok: false, status: 401, error: "Session unavailable" };
+    headers["X-Cells-CSRF"] = csrf;
+  } else {
+    headers["X-Cells-Console"] = "1";
+    if (token) headers["Authorization"] = "Bearer " + token;
+  }
+  let body: string | undefined;
+  if (options.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    body = JSON.stringify(options.body);
+  }
+  try {
+    const r = await fetch(url, {
+      method: options.method ?? "GET",
+      headers,
+      body,
+      credentials: remoteFleet ? "same-origin" : "omit",
+      redirect: "error",
+      cache: "no-store",
+      signal: options.signal,
+    });
+    const text = await r.text();
+    let parsed: unknown = null;
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = null;
+      }
+    }
+    if (!r.ok) {
+      const msg =
+        parsed &&
+        typeof parsed === "object" &&
+        "error" in parsed &&
+        typeof (parsed as { error: unknown }).error === "string"
+          ? (parsed as { error: string }).error
+          : r.status === 404 || r.status === 503
+            ? "Endpoint not enabled on this controller build"
+            : `Request failed (${r.status})`;
+      return { ok: false, status: r.status, error: msg };
+    }
+    return { ok: true, status: r.status, data: parsed as T };
+  } catch {
+    return { ok: false, status: 0, error: "Network unavailable" };
+  }
+}
+
+/** Authenticated Member Workspace Cloud API helper (same-origin CSRF-bound). */
+export async function workspaceCloudRequest<T = Record<string, unknown>>(
+  csrfToken: string,
+  path: string,
+  options: {
+    method?: "GET" | "POST" | "DELETE";
+    body?: unknown;
+    signal?: AbortSignal;
+  } = {},
+): Promise<CloudResult<T>> {
+  const headers: Record<string, string> = { "X-Cells-CSRF": csrfToken };
+  let body: string | undefined;
+  if (options.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    body = JSON.stringify(options.body);
+  }
+  try {
+    const r = await fetch("/api/workspace/cloud/" + path, {
+      method: options.method ?? "GET",
+      headers,
+      body,
+      credentials: "same-origin",
+      redirect: "error",
+      cache: "no-store",
+      signal: options.signal,
+    });
+    const text = await r.text();
+    let parsed: unknown = null;
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = null;
+      }
+    }
+    if (!r.ok) {
+      const msg =
+        parsed &&
+        typeof parsed === "object" &&
+        "error" in parsed &&
+        typeof (parsed as { error: unknown }).error === "string"
+          ? (parsed as { error: string }).error
+          : r.status === 404 || r.status === 503
+            ? "Feature not enabled on this controller build"
+            : `Request failed (${r.status})`;
+      return { ok: false, status: r.status, error: msg };
+    }
+    return { ok: true, status: r.status, data: parsed as T };
+  } catch {
+    return { ok: false, status: 0, error: "Network unavailable" };
+  }
+}

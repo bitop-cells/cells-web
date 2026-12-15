@@ -42,6 +42,13 @@ import {
 import { useManagement } from "./requests";
 import { Planner, Finder, Modal, type Panel } from "./dialogs";
 import { Services, useServices, mayViewServices, route } from "./services";
+import {
+  AlertsConsole,
+  CatalogConsole,
+  IdentityConsole,
+  NetworkingConsole,
+  StorageConsole,
+} from "./cloudAdmin";
 const RunnerPolicy =
   import.meta.env.VITE_CELLS_POLICY === "1"
     ? lazy(async () => ({
@@ -186,8 +193,15 @@ function App({ me }: { me: Account }) {
   );
   const incomplete =
     data && (data.cells === null || data.hosts.some((h) => h.error));
+  const cloudPage =
+    page === "alerts" ||
+    page === "storage" ||
+    page === "networking" ||
+    page === "catalog" ||
+    page === "identity";
+  const canMutateCloud = manager && !operator;
   const actions =
-    manager && detail && !(operator && page === "hosts")
+    manager && detail && !cloudPage && !(operator && page === "hosts")
       ? actionsFor(detail, page, id)
       : [];
   const locked = !data || info.isError || blocked;
@@ -390,7 +404,21 @@ function App({ me }: { me: Account }) {
                 activity={activity}
               />
             )}
+            {page === "alerts" && <AlertsConsole canMutate={canMutateCloud} />}
+            {page === "storage" && (
+              <StorageConsole canMutate={canMutateCloud} />
+            )}
+            {page === "networking" && (
+              <NetworkingConsole canMutate={canMutateCloud} />
+            )}
+            {page === "catalog" && (
+              <CatalogConsole canMutate={canMutateCloud} />
+            )}
+            {page === "identity" && (
+              <IdentityConsole canMutate={canMutateCloud} />
+            )}
             {!listed &&
+              !cloudPage &&
               data &&
               (id ? (
                 <Details page={page} id={id} data={detail ?? data} />
