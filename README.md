@@ -569,6 +569,33 @@ races saves against the same revision and verifies teardown. Recovery
 assumes the controller received the worker's reply. The outer host is
 disposable and substitutes local process management and placement reports.
 
+### Verify shared team budgets
+
+Use the [combined stack prerequisites](#verify-the-combined-compute-stack)
+and two different offline Firecracker fixtures. Prepare a standard
+[ARM64 lifecycle fixture](#verify-agent-terminals-in-firecracker) with
+`--with-lifecycle` and a separate [snapshot fixture](#verify-agent-snapshots-and-clones).
+
+```bash
+(
+  set -euo pipefail
+  CELLS_TEST_FIRECRACKER="${lifecycle_lab:?}" ./check budgets
+  CELLS_TEST_FIRECRACKER="${snapshot_lab:?}" ./check budget-snapshots
+)
+```
+
+The first check runs two concurrent, independently authenticated requests
+for the last GiB of scratch. A simulated worker exercises resource
+overrides, site filters, membership boundaries and network approvals.
+The ARM64 phase stops a real guest, restarts the controller and boots
+the guest again. The second member can allocate only after verified
+deletion. The second check repeats the snapshot test with two individual
+slots and a one-GiB team scratch limit. It verifies both clone reservations
+against their original launch keys. Each run uses its own PostgreSQL
+database and test credentials. The controller's
+[budget feature](https://github.com/bitop-cells/cells-controller#shared-team-budgets-in-a-disposable-installation)
+is disabled by default.
+
 ### Verify the combined compute stack
 
 For one repeatable run, set `CELLS_TEST_PG_IMAGE` as above and

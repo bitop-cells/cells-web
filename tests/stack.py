@@ -69,6 +69,8 @@ def agent(sock):
                 args = json.load(request)
             op = args[0]
             if op == "inspect":
+                if hasattr(project_worker, "budget_inspections"):
+                    project_worker.budget_inspections += 1
                 pool = {"vcpu": 2, "memory_mib": 6144, "scratch_gib": 48}
                 value = {
                     "pool": pool,
@@ -472,9 +474,13 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
     with_cache = os.environ.get("CELLS_TEST_CACHE") == "1"
     with_snapshots = os.environ.get("CELLS_TEST_SNAPSHOTS") == "1"
     with_volumes = os.environ.get("CELLS_TEST_VOLUMES") == "1"
+    with_budgets = os.environ.get("CELLS_TEST_BUDGETS") == "1"
+    budget_snapshots = os.environ.get("CELLS_TEST_SNAPSHOT_BUDGETS") == "1"
+    assert not budget_snapshots or with_snapshots
     assert sum((with_member, with_previews, with_insights, with_lifecycle, with_policy,
-                with_development, with_templates, with_cache, with_volumes, with_snapshots)) <= 1
-    with_guest_compute = with_development or with_templates or with_cache or with_volumes or with_snapshots
+                with_development, with_templates, with_cache, with_volumes, with_snapshots, with_budgets)) <= 1
+    with_guest_compute = any((with_development, with_templates, with_cache, with_volumes,
+                              with_snapshots, with_budgets))
     if with_guest_compute:
         assert with_mcp and firecracker and not (with_compute or with_forward or durable or with_sandbox)
     with_guest_portal = with_previews or with_member or with_insights or with_lifecycle or with_policy
@@ -498,7 +504,7 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         compute_task_worker = prepare_compute(
             tmp, env, accounts, provision, durable=durable
         )
-        if with_templates or with_cache or with_volumes or with_snapshots:
+        if with_templates or with_cache or with_volumes or (with_snapshots and not budget_snapshots):
             accounts["compute-one"]["quota"] = 1
         if durable or with_guest_portal:
             for person in ("one", "two"):
@@ -506,6 +512,10 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         if terminal_guest or with_volumes or with_snapshots:
             for person in ("one", "two"):
                 accounts["compute-" + person]["compute_owner"] = "compute-owner"
+        if with_budgets:
+            from compute_fixture import NET_OWNER
+            accounts["compute-one"]["compute_owner"] = "compute-owner"
+            accounts["compute-two"]["compute_owner"] = NET_OWNER
     with_relay = os.environ.get("CELLS_TEST_RELAY") == "1"
     portal = None  # Set by the portal phase for the later compute phase.
     if with_relay:
@@ -552,22 +562,31 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
     sock.bind(str(path))
     sock.listen()
 
+    def sql(q):
+        return (
+            inside("psql", "-X", "-h", "/tmp", "-U", "cells", "-d", "cells", "-Atc", q)
+            .decode()
+            .strip()
+        )
+
+    def controller_options(**extra):
+        return dict(
+            env,
+            CELLS_LISTEN=address,
+            CELLS_GATEWAY=gateway,
+            CELLS_API=api,
+            CREDENTIALS_DIRECTORY=str(ctrl),
+            STATE_DIRECTORY=str(tmp / "state"),
+            CELLS_SITES=str(tmp / "sites"),
+            CELLS_PG_HOST="127.0.0.1",
+            CELLS_PG_DIR=d,
+            **extra,
+        )
+
     def launch_controller(**extra):
         controller = sp.Popen(
             [stack_binary(root, "cells-controller", "cells-controller")],
-            cwd=d,
-            env=dict(
-                env,
-                CELLS_LISTEN=address,
-                CELLS_GATEWAY=gateway,
-                CELLS_API=api,
-                CREDENTIALS_DIRECTORY=str(ctrl),
-                STATE_DIRECTORY=str(tmp / "state"),
-                CELLS_SITES=str(tmp / "sites"),
-                CELLS_PG_HOST="127.0.0.1",
-                CELLS_PG_DIR=d,
-                **extra,
-            ),
+            cwd=d, env=controller_options(**extra),
         )
         cleanup.callback(stop, controller)
         deadline = time.monotonic() + 6
@@ -582,6 +601,20 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         return controller
 
     controller = launch_controller()
+    if with_budgets or budget_snapshots:
+        from budget_fixture import install, verify_startup
+        stop(controller)
+        budget_server = stack_binary(root, "cells-controller", "cells-controller")
+        install(tmp, sql, budget_server, controller_options(), snapshots=budget_snapshots)
+        controller = launch_controller()
+        applied = time.monotonic() + 6
+        while sql("SELECT count(*) FROM team_budget_versions") != "1":
+            assert controller.poll() is None and time.monotonic() < applied
+            time.sleep(.05)
+        stop(controller)
+        verify_startup(tmp, sql, budget_server, controller_options())
+        controller = launch_controller()
+
     def launch_link(*, legacy=False):
         binary = (os.environ["CELLS_TEST_LEGACY_LINK"] if legacy
                   else stack_binary(root, "cells-agent", "cells-link"))
@@ -615,13 +648,6 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         raise RuntimeError("disposable manager failed to start")
     code = re.search(rb"[0-9a-f]{32}", os.read(master, 1024))[0].decode()
     threading.Thread(target=agent, args=(sock,), daemon=True).start()
-
-    def sql(q):
-        return (
-            inside("psql", "-X", "-h", "/tmp", "-U", "cells", "-d", "cells", "-Atc", q)
-            .decode()
-            .strip()
-        )
 
     def open_mcp(
         project=None,
@@ -922,6 +948,12 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
                       os.environ["CELLS_TEST_HYBRID_CURL"], restart_controller)
         if not firecracker:
             print("Simulated worker only. Set CELLS_TEST_FIRECRACKER for the ARM64 reservation check.")
+    if with_budgets:
+        from budget_fixture import verify_budgets
+        from compute_fixture import ComputeWorker
+        project_worker = ComputeWorker()
+        project_worker.budget_inspections = 0
+        verify_budgets(tmp, sql, project_worker, api, os.environ["CELLS_TEST_HYBRID_CURL"])
     if with_lifecycle or with_guest_compute or (with_policy and firecracker):
         # The nested supervisor only accepts explicit ARM64 placement.
         sites = json.loads((tmp / "sites").read_text())
@@ -934,11 +966,17 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             from snapshot_fixture import install_snapshot
             install_snapshot(tmp)
         restart_controller(lambda roster: None)
+    if with_budgets:
+        from budget_guest import verify_guest
+        from firecracker.managed import ManagedWorker
+        project_worker = ManagedWorker(cleanup, firecracker)
+        verify_guest(tmp, open_mcp, sql, project_worker, restart_controller,
+                     api, os.environ["CELLS_TEST_HYBRID_CURL"])
     if with_snapshots:
         from snapshot_fixture import SnapshotWorker, verify_snapshots
         project_worker = SnapshotWorker(cleanup, firecracker)
         verify_snapshots(tmp, open_mcp, sql, project_worker, restart_controller, api,
-                         os.environ["CELLS_TEST_HYBRID_CURL"])
+                         os.environ["CELLS_TEST_HYBRID_CURL"], budgets=budget_snapshots)
     if with_volumes:
         from volume_fixture import VolumeWorker, verify_volumes
         from volume_unmount import verify_busy

@@ -78,7 +78,7 @@ def _empty(revision=1, last=None):
     return dict(snapshot_id=SID, revision=revision, source=None, last_request_id=last)
 
 
-def verify_snapshots(tmp, open_mcp, sql, worker, restart_controller, api, curl):
+def verify_snapshots(tmp, open_mcp, sql, worker, restart_controller, api, curl, *, budgets=False):
     data = Data()
 
     def direct(actor=ONE, action=None, body=None, key=None, *, keyed=True):
@@ -105,6 +105,10 @@ def verify_snapshots(tmp, open_mcp, sql, worker, restart_controller, api, curl):
     def charged(count):
         assert sql("SELECT count(*) FROM assignments") == str(count)
         assert sql("SELECT count(*) FROM ownership WHERE released_at IS NULL") == str(count)
+        if budgets:
+            assert sql("SELECT count(*) FROM team_charges JOIN ownership USING(request_id) "
+                       "WHERE released_at IS NULL AND team='alpha' AND actor='compute-one' "
+                       "AND vcpu=1 AND memory_mib=768 AND scratch_gib=1") == str(count)
 
     def recorded(key, verb, state="ok"):
         row = sql("SELECT concat_ws(',',actor,verb,state,host) FROM operations "
@@ -255,7 +259,12 @@ def verify_snapshots(tmp, open_mcp, sql, worker, restart_controller, api, curl):
             for selector in ({"arch": "amd64"}, {"ttl": 300}, {"network": "internet"}):
                 client.call("launch_cell_snapshot", deny=True, request_id=_key(), **choice, **selector)
                 assert direct(ONE, "launch", dict(choice, **selector))[0] == 400
-            assert direct(ONE, "launch", choice)[0] == 429
+            if budgets:
+                assert _hybrid(curl, tmp, api, ONE, "GET", "/v1/me")[1]["max_cells"] == 2
+            denied_key = _key()
+            assert direct(ONE, "launch", choice, key=denied_key)[0] == 429
+            if budgets:
+                assert sql("SELECT verb FROM operations WHERE request_id='" + denied_key + "'") == "run-refused"
             assert worker.launches == 1
             charged(1)
             check_history()
@@ -359,6 +368,11 @@ def verify_snapshots(tmp, open_mcp, sql, worker, restart_controller, api, curl):
     receipts[final] = (_empty(5, final), None)
     check_history()
     assert len(receipts) == 4 and len(clones) == 2
+    if budgets:
+        charged(0)
+        assert sql("SELECT count(*) FROM team_charges") == "3"
+        assert sql("SELECT count(*) FROM team_charges JOIN snapshot_launches USING(request_id)") == "2"
+        print("PASS team scratch limit blocks a clone with spare runner quota and charges both fresh launches")
     assert sql("SELECT count(*) FROM ownership WHERE actor='compute-one' "
                "AND released_at IS NOT NULL AND cell_id IS NOT NULL") == "3"
     print("PASS independent clone disks, separate retained data, lost deletion, concurrent saves and cleanup")
