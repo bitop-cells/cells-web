@@ -596,6 +596,21 @@ database and test credentials. The controller's
 [budget feature](https://github.com/bitop-cells/cells-controller#shared-team-budgets-in-a-disposable-installation)
 is disabled by default.
 
+### Verify recurring checks after disconnect
+
+Use the [SDK prerequisites](#verify-python-and-typescript-clients) and
+the isolated ARM64 lifecycle fixture. Run
+`CELLS_TEST_FIRECRACKER=/absolute/path/to/lab ./check schedules`.
+Keep the guest lab free of other builds and guest suites during the run.
+
+The test uses one private Ubuntu Cell. It drops a start response, closes
+the clients and compares guest writes, PostgreSQL receipts and runner
+events across a controller restart. A second series tests cancellation.
+The suite damages a worker result after real execution, checks that no
+later run starts, and verifies that a stopped Cell prevents admission.
+The original runner deletes the Cell and reads its historical receipt.
+The ordinary `./check stack` covers disabled builds.
+
 ### Verify private runner event delivery
 
 Use the [SDK prerequisites](#verify-python-and-typescript-clients) and a
