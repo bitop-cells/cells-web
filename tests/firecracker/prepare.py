@@ -32,9 +32,13 @@ def development_recipe():
     return recipe
 
 
-def sources(development=False):
+def sources(development=False, *, volumes=False):
     """Identify the fixture and the exact sibling sources it builds."""
     paths = [HERE / name for name in ("init", "host.rs", "lifecycle.rs", "runner.m", "prepare.py")]
+    if volumes:
+        if development:
+            raise ValueError("cannot combine development and volumes")
+        paths.append(HERE / "volumes.rs")
     paths.append(ROOT / "cells-runtime/managed/init")
     for name in ("cells-core", "cells-runtime"):
         repo = ROOT / name
@@ -56,22 +60,23 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def fingerprint(out, expected=None, *, development=False):
+def fingerprint(out, expected=None, *, development=False, volumes=False):
     """Detect stale local builds. The local fixture directory itself must be trusted."""
-    current = sources(development)
+    current = sources(development, volumes=volumes)
     if expected is not None and current != expected:
         raise ValueError("sources changed during the Firecracker build")
     return {**current, **{name: digest(out / name)
                           for name in ("runner", "boot/vmlinux", "lab.cpio")}}
 
 
-def verify(out, *, development=False):
+def verify(out, *, development=False, volumes=False):
     info = out.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise ValueError("the disposable lab must be private to this user")
     receipt = out / "checksums.json"
     if (not stat.S_ISREG(receipt.lstat().st_mode)
-            or json.loads(receipt.read_bytes()) != fingerprint(out, development=development)):
+            or json.loads(receipt.read_bytes()) != fingerprint(
+                out, development=development, volumes=volumes)):
         raise ValueError("rebuild the Firecracker lab for these sources")
 
 
@@ -146,13 +151,16 @@ for name in cells-guest host; do
     readelf -ld /output/$name > /tmp/headers
     if grep -E 'INTERP|NEEDED' /tmp/headers; then exit 1; fi
 done
-# Format a regular file with the signed Ubuntu tools. No device or mount access.
+# Format regular files with the signed Ubuntu tools. No device or mount access.
 cd /tmp
 tar --no-same-owner -xzf /ubuntu.gz usr/sbin/mke2fs usr/lib/aarch64-linux-gnu etc/mke2fs.conf
 lib=/tmp/usr/lib/aarch64-linux-gnu
-MKE2FS_CONFIG=/tmp/etc/mke2fs.conf "$lib/ld-linux-aarch64.so.1" --library-path "$lib" \
-    /tmp/usr/sbin/mke2fs -q -t ext4 -F -m 0 /tmp/work.ext4 1G
-gzip -1c /tmp/work.ext4 > /output/empty.gz
+format_disk() {
+    MKE2FS_CONFIG=/tmp/etc/mke2fs.conf "$lib/ld-linux-aarch64.so.1" --library-path "$lib" \
+        /tmp/usr/sbin/mke2fs -q -t ext4 -F -m 0 "/tmp/$1.ext4" "$2"
+    gzip -1c "/tmp/$1.ext4" > "/output/$1.gz"
+}
+format_disk empty 1G
 """
 
 
@@ -186,7 +194,8 @@ def curl_assets(docker, env):
     return files
 
 
-def build(tmp, registry, ubuntu, forward, previews=False, member=False, insights=False, lifecycle=False):
+def build(tmp, registry, ubuntu, forward, previews=False, member=False, insights=False,
+          lifecycle=False, volumes=False):
     source, output = tmp / "source", tmp / "output"
     for repo in ("cells-core", "cells-runtime"):
         shutil.copytree(ROOT / repo / "src", source / repo / "src")
@@ -200,6 +209,8 @@ def build(tmp, registry, ubuntu, forward, previews=False, member=False, insights
     if lifecycle:
         (src / "bin/host").mkdir(exist_ok=True)
         shutil.copyfile(HERE / "lifecycle.rs", src / "bin/host/lifecycle.rs")
+        if volumes:
+            shutil.copyfile(HERE / "volumes.rs", src / "bin/host/volumes.rs")
     # A registry cache is sufficient. Never mount $HOME or Cargo credentials.
     for part in ("cache", "index", "src"):
         shutil.copytree(registry / part, output / "cargo/registry" / part)
@@ -211,25 +222,41 @@ def build(tmp, registry, ubuntu, forward, previews=False, member=False, insights
     if not endpoint.startswith(b"unix:///"):
         raise ValueError("local Docker Desktop socket required")
     http = curl_assets(docker, env) if forward else {}
-    flags = {"previews": previews, "member": member, "insights": insights, "lifecycle": lifecycle}
+    flags = {"previews": previews, "member": member, "insights": insights,
+             "lifecycle": lifecycle, "volumes": volumes}
     features = ",".join(name for name, enabled in flags.items() if enabled)
+    script = BUILD
+    if features:
+        script = script.replace("--bin cells-guest", f"--features {features} --bin cells-guest")
+    if volumes:
+        script += "format_disk volume 64M\n"
     run(*docker, "run", "--rm", "--platform=linux/arm64", "--pull=never",
         "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
         "--pids-limit=128", "--tmpfs=/tmp:rw,nosuid,nodev,exec,mode=1777,size=1536m",
         "--user", f"{os.getuid()}:{os.getgid()}", "-v", f"{source}:/build:ro",
         "-v", f"{tmp}/ubuntu.gz:/ubuntu.gz:ro", "-v", f"{output}:/output",
-        "-w", "/build/cells-runtime", RUST, "sh", "-ec",
-        BUILD.replace("--bin cells-guest", f"--features {features} --bin cells-guest")
-        if features else BUILD, env=env, timeout=600)
+        "-w", "/build/cells-runtime", RUST, "sh", "-ec", script, env=env, timeout=600)
     return output, http
+
+
+def isolated_lifecycle(args):
+    return (args.with_lifecycle and not args.with_forward and not args.with_previews
+            and not args.with_insights and not args.with_member)
 
 
 def development_mode(args):
     if args.development is None:
         return False
-    if (not args.with_lifecycle or args.with_forward or args.with_previews
-            or args.with_insights or args.with_member):
+    if args.with_volumes or not isolated_lifecycle(args):
         raise ValueError("use --development with --with-lifecycle only")
+    return True
+
+
+def volumes_mode(args):
+    if not args.with_volumes:
+        return False
+    if args.development is not None or not isolated_lifecycle(args):
+        raise ValueError("use --with-volumes with --with-lifecycle only")
     return True
 
 
@@ -237,7 +264,8 @@ def prepare(args):
     if platform.system() != "Darwin" or platform.machine() != "arm64" or not os.getuid():
         raise ValueError("use a non-root account on Apple silicon")
     development = development_mode(args)
-    start = sources(development)
+    volumes = volumes_mode(args)
+    start = sources(development, volumes=volumes)
     inputs = signed_assets(args.stage, args.receipt, args.public, args.boot)
     # The signed Ubuntu drive stays unchanged. The development fixture
     # initializes a fresh private work disk from its own verified bytes.
@@ -253,7 +281,8 @@ def prepare(args):
     with tempfile.TemporaryDirectory(dir=out) as temp:
         tmp = Path(temp)
         binary, http = build(tmp, args.registry, inputs["ubuntu.gz"], args.with_forward,
-                             args.with_previews, args.with_member, args.with_insights, args.with_lifecycle)
+                             args.with_previews, args.with_member, args.with_insights,
+                             args.with_lifecycle, volumes=volumes)
         guest = {}
         for name in ("bin/busybox", "bin/vsock.ko", "bin/vmw_vsock_virtio_transport_common.ko",
                      "bin/vmw_vsock_virtio_transport.ko", "etc/ssl/certs/ca-certificates.crt"):
@@ -272,6 +301,8 @@ def prepare(args):
             "assets/scratch.gz": (False, scratch if development else (binary / "empty.gz").read_bytes()),
             ASSETS + "/initrd.gz": (False, initrd),
         }
+        if volumes:
+            host["assets/volume.gz"] = (False, (binary / "volume.gz").read_bytes())
         for asset in ("firecracker", "vmlinux", "ubuntu.gz"):
             host[ASSETS + "/" + asset] = (asset == "firecracker", inputs[asset])
         if args.with_lifecycle:
@@ -285,7 +316,7 @@ def prepare(args):
         run("clang", "-fobjc-arc", "-fblocks", "-Wall", "-Werror", "-framework", "Foundation",
             "-framework", "Virtualization", HERE / "runner.m", "-o", out / "runner")
         run("codesign", "--force", "--sign", "-", "--entitlements", entitlements, out / "runner")
-        built = fingerprint(out, expected=start, development=development)
+        built = fingerprint(out, expected=start, development=development, volumes=volumes)
         (out / "checksums.json").write_text(json.dumps(built, sort_keys=True))
         print("Verified both signatures and four base hashes. Test guest SHA-256",
               hashlib.sha256(guest["bin/cells-guest"][1]).hexdigest())
@@ -300,6 +331,7 @@ if __name__ == "__main__":
     parser.add_argument("--with-member", action="store_true", help="enable time-limited member PTY and file access")
     parser.add_argument("--with-insights", action="store_true", help="enable bounded VM resource measurements")
     parser.add_argument("--with-lifecycle", action="store_true", help="exercise approved transitions with ARM admission")
+    parser.add_argument("--with-volumes", action="store_true", help="add a 64 MiB ext4 disk to the isolated lifecycle lab")
     parser.add_argument("--with-forward", action="store_true", help="include pinned ARM64 curl in the test host")
     for option in ("stage", "receipt", "public", "boot", "registry", "output"):
         parser.add_argument("--" + option, type=Path, required=True)

@@ -5,6 +5,9 @@ use cells_runtime::managed;
 #[cfg(feature = "lifecycle")]
 #[path = "host/lifecycle.rs"]
 mod lifecycle;
+#[cfg(feature = "volumes")]
+#[path = "host/volumes.rs"]
+mod volumes;
 use rustix::process::getuid;
 use serde_json::{Value, json};
 use std::{

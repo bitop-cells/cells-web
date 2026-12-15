@@ -8,8 +8,9 @@ from .client import exchange, machine
 class ManagedWorker:
     """Forward ordinary commands unchanged and mirror confirmed transitions for list."""
 
-    def __init__(self, cleanup, lab, *, development=False, transfers=False):
-        self.host = cleanup.enter_context(machine(lab, lifecycle=True, development=development))
+    def __init__(self, cleanup, lab, *, development=False, transfers=False, volumes=False):
+        self.host = cleanup.enter_context(machine(lab, lifecycle=True, development=development, volumes=volumes))
+        self.volumes = volumes
         self.development = development
         self.allow_transfers = development or transfers
         self.record = None
@@ -18,6 +19,7 @@ class ManagedWorker:
     def handle(self, op, args, cells):
         # The multi-call process launcher uploads its supervisor script.
         assert (op in {"run", "status", "exec", "stop", "start", "delete"}
+                or self.volumes and op == "volume-v1"
                 or self.allow_transfers and op in {"put", "get"}), op
         assert args[0] == op and "member-v1" not in args
         if op == "run":

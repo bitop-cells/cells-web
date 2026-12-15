@@ -510,6 +510,36 @@ The VM, supervisor logic, file transport, controller and launcher run in
 the lab. Placement and the systemd unit manager are simulated. No pilot
 endpoint or external guest network is needed.
 
+### Verify a persistent volume
+
+Use the [combined stack prerequisites](#verify-the-combined-compute-stack)
+and the signed inputs from the [ARM64 guest setup](#verify-agent-terminals-in-firecracker).
+Choose a fresh private `lab` path. Run from `cells-web` with
+`CELLS_TEST_TERMINAL_GUEST` unset.
+
+```bash
+(
+  set -euo pipefail
+  python3 -B tests/firecracker/prepare.py --with-lifecycle --with-volumes \
+    --stage "${worker:?}" --receipt "${receipt:?}" --public "${public:?}" \
+    --boot "${boot:?}" --registry "${registry:?}" --output "${lab:?}"
+  CELLS_TEST_FIRECRACKER="$lab" ./check volumes
+)
+```
+
+This variant requires its own receipt. It cannot use forwarding, a
+development root or a standard lifecycle fixture. The test creates a
+separate 64 MiB disk on each RAM-only worker. One guest holds the mount
+busy and then blocks scratch shutdown. A second test waits for a real
+lease to expire and interrupts a running guest to verify quarantine.
+
+The authenticated test checks placement, runner isolation, competing
+attachments, reconnect, retained file hashes, fresh scratch and cleanup.
+It uses a real controller, PostgreSQL, launcher, encrypted link and
+Firecracker guests. The lab substitutes placement reports and a local
+child supervisor for systemd. Persistence ends with the outer test VM.
+No public endpoint or live worker is involved.
+
 ### Verify the combined compute stack
 
 For one repeatable run, set `CELLS_TEST_PG_IMAGE` as above and

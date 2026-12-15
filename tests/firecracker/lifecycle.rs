@@ -160,7 +160,7 @@ impl Unit {
         let mut line = String::new();
         BufReader::new((&peer).take(129)).read_line(&mut line)?;
         let parts = line.split_whitespace().collect::<Vec<_>>();
-        let [id, "start", "1", "768", "1073741824", seconds] = parts.as_slice() else {
+        let [id, verb, "1", "768", "1073741824", seconds] = parts.as_slice() else {
             return Err(io::Error::other("unexpected VM service request"));
         };
         require(
@@ -180,9 +180,17 @@ impl Unit {
                 && record["expires_at"]
                     .as_u64()
                     .is_some_and(|end| end > now().unwrap_or(u64::MAX))
-                && matches!(record["generation"].as_u64(), Some(1 | 2)),
+                && (matches!(record["generation"].as_u64(), Some(1 | 2))
+                    || (cfg!(feature = "volumes") && record["generation"] == 3)),
             "invalid isolated VM",
         )?;
+        #[cfg(feature = "volumes")]
+        let config_path = volumes::configuration(id, verb, &record, config)?;
+        #[cfg(not(feature = "volumes"))]
+        let config_path = {
+            require(*verb == "start", "unexpected launch type")?;
+            "config.json"
+        };
         let input = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -191,13 +199,7 @@ impl Unit {
             .write(true)
             .open(dir.join("serial.out"))?;
         let child = Command::new(Path::new(ASSETS).join("firecracker"))
-            .args([
-                "--no-api",
-                "--level",
-                "Error",
-                "--config-file",
-                "config.json",
-            ])
+            .args(["--no-api", "--level", "Error", "--config-file", config_path])
             .current_dir(&dir)
             .stdin(input)
             .stdout(output)
@@ -229,7 +231,8 @@ impl Unit {
                         && spec.resources.vcpu == 1
                         && spec.resources.memory_mib == 512
                         && spec.resources.scratch_gib == 1
-                        && spec.lease_seconds == 300
+                        && (spec.lease_seconds == 300
+                            || cfg!(feature = "volumes") && spec.lease_seconds == 30)
                         && self.0.is_none(),
                     "unexpected launch",
                 )?;
@@ -240,6 +243,12 @@ impl Unit {
                 ..,
             ] if valid(reference.split('@').next().unwrap_or("")) => (),
             ["list"] => (),
+            #[cfg(feature = "volumes")]
+            ["reconcile"] => (),
+            #[cfg(feature = "volumes")]
+            ["volume-v1", "status" | "attach" | "detach", ..] => (),
+            #[cfg(feature = "volumes")]
+            ["snapshot", id, "reserved"] if valid(id) => (),
             _ => return Err(io::Error::other("unexpected lifecycle command")),
         }
         let result = if matches!(cmd[0], "run" | "start") {
@@ -277,6 +286,18 @@ impl Unit {
                         .filter(|s| valid(s))
                         .ok_or_else(|| io::Error::other("missing stop id"))?;
                     let dir = base.join(id);
+                    let serial = fs::read_to_string(dir.join("serial.out"))?;
+                    // A partial volume shutdown can be retried. Only the
+                    // final halt after the busy indication can certify it.
+                    let clean_halt = match serial.rsplit_once("CELLS_DISK_BUSY") {
+                        None => true,
+                        Some((_, last)) => {
+                            cfg!(feature = "volumes")
+                                && last.split_once("CELLS_VOLUME_UNMOUNTED").is_some_and(
+                                    |(_, after)| after.lines().any(|l| l == "CELLS_HALTED"),
+                                )
+                        }
+                    };
                     let child = self
                         .0
                         .as_mut()
@@ -285,8 +306,7 @@ impl Unit {
                         child.try_wait()?.is_some_and(|s| s.success())
                             && v["state"] == "stopped"
                             && dir.join("scratch.ext4").metadata()?.len() == 1 << 30
-                            && !fs::read_to_string(dir.join("serial.out"))?
-                                .contains("CELLS_DISK_BUSY"),
+                            && clean_halt,
                         "failed VM halt",
                     )?;
                     self.0 = None;
@@ -316,15 +336,25 @@ fn serve() -> io::Result<()> {
     let listener = UnixListener::bind(SOCKET)?;
     listener.set_nonblocking(true)?;
     fs::create_dir(Path::new(STORE).join("snapshots"))?;
+    #[cfg(feature = "volumes")]
+    let mut reservation = volumes::provision()?;
     send(json!("ready"))?;
     loop {
         let message = receive_bounded(66 * 1024)?;
         let cmd = args(&message);
+        #[cfg(feature = "volumes")]
+        if let ["fixture-power-loss", target] = cmd.as_slice() {
+            reservation.interrupt(&mut unit.0, target)?;
+            send(json!({"lost": true}))?;
+            continue;
+        }
         if cmd == ["exit"] {
             require(
                 unit.0.is_none() && managed::dispatch(Path::new(STORE), &["list"])? == json!([]),
                 "live allocation at teardown",
             )?;
+            #[cfg(feature = "volumes")]
+            reservation.remove()?;
             return send(json!("finished"));
         }
         send(unit.route(&listener, &cmd)?)?;
