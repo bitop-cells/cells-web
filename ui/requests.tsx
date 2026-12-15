@@ -3,6 +3,7 @@ import { Modal } from "./dialogs";
 import { RefreshCw } from "lucide-react";
 import { api, lock } from "./session";
 import { operation, type Account, type Operation } from "./model";
+import { describeVerb } from "./activity";
 import { labels, type Action } from "./management";
 
 type Receipt = {
@@ -116,6 +117,12 @@ export function useManagement(me: Account, refresh: () => void) {
           uncertain: false,
           message: labels[action.verb][0] + " acknowledged.",
         });
+        if (
+          action.verb === "delete" &&
+          location.hash === "#cells/" + action.id
+        ) {
+          location.hash = "#cells";
+        }
       } else if (response.status === 401) {
         requests.remove(key);
         lock();
@@ -164,12 +171,22 @@ export function useManagement(me: Account, refresh: () => void) {
       const record = operation.parse(await response.json());
       if (record.actor !== me.principal || record.request_id !== r.key)
         throw new Error();
+      const [opName, , refused] = describeVerb(record.verb);
       settle({
         key: r.key,
-        uncertain: record.state !== "ok",
+        uncertain: !refused && record.state !== "ok",
         checked: true,
         record,
-        message: record.verb + " · " + record.state + " · " + record.actor,
+        message:
+          opName +
+          " · " +
+          (refused
+            ? "Refused"
+            : record.state === "ok"
+              ? "Completed"
+              : record.state) +
+          " · " +
+          record.actor,
       });
     } catch {
       show({
@@ -249,5 +266,15 @@ export function useManagement(me: Account, refresh: () => void) {
       )}
     </div>
   );
-  return { send, feedback, blocked: !!receipt?.uncertain || !!receipt?.busy };
+  const clearSettled = () => {
+    show((current) =>
+      current && !current.uncertain && !current.busy ? null : current,
+    );
+  };
+  return {
+    send,
+    feedback,
+    clearSettled,
+    blocked: !!receipt?.uncertain || !!receipt?.busy,
+  };
 }

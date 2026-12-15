@@ -819,6 +819,28 @@ header .bar {
   word-break: break-all;
 }
 @media (max-width: 740px) {
+  header .bar {
+    flex-wrap: wrap;
+    padding-block: 10px 0;
+    gap: 8px 12px;
+  }
+  .personal-nav {
+    order: 3;
+    width: 100%;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    gap: 16px;
+    border-top: 1px solid var(--line);
+    padding-top: 4px;
+  }
+  .personal-nav::-webkit-scrollbar {
+    display: none;
+  }
+  .personal-nav a {
+    white-space: nowrap;
+    flex: none;
+  }
   .ownership-canvas {
     max-height: none;
     gap: 26px;

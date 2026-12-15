@@ -120,11 +120,22 @@ function saveText(name: string, text: string) {
 }
 
 function Timeline({ events }: { events: NonNullable<Detail["events"]> }) {
+  const deduped = events.filter((e, i) => {
+    if (i === 0) return true;
+    const prev = events[i - 1];
+    return !(
+      prev.at === e.at &&
+      prev.state === e.state &&
+      prev.step === e.step &&
+      prev.cleanup === e.cleanup &&
+      prev.cancel_request === e.cancel_request
+    );
+  });
   return (
     <section>
       <h2>History</h2>
       <ol className="timeline">
-        {events.map((e, i) => (
+        {deduped.map((e, i) => (
           <li key={i}>
             <time
               dateTime={new Date(e.at * 1000).toISOString()}

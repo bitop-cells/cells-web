@@ -92,6 +92,13 @@ type TemplateRow = {
 
 /* =========================== LAUNCH CELL WIZARD (RC70) =========================== */
 
+const SIZE_PRESETS = [
+  { id: "nano", label: "nano", vcpu: 1, memoryMib: 512, diskGib: 1 },
+  { id: "micro", label: "micro", vcpu: 1, memoryMib: 1024, diskGib: 4 },
+  { id: "small", label: "small", vcpu: 2, memoryMib: 2048, diskGib: 16 },
+  { id: "medium", label: "medium", vcpu: 4, memoryMib: 4096, diskGib: 32 },
+] as const;
+
 export function LaunchCellWizard({ csrf }: { csrf: string }) {
   const [open, setOpen] = useState(false);
   const [isolation, setIsolation] = useState<"microvm" | "container">(
@@ -99,9 +106,11 @@ export function LaunchCellWizard({ csrf }: { csrf: string }) {
   );
   const [arch, setArch] = useState<"amd64" | "arm64">("amd64");
   const [templateId, setTemplateId] = useState("");
-  const [vcpu, setVcpu] = useState(2);
-  const [memoryMib, setMemoryMib] = useState(2048);
-  const [diskGib, setDiskGib] = useState(16);
+  const [imageId, setImageId] = useState("");
+  const [sizePreset, setSizePreset] = useState<string>("nano");
+  const [vcpu, setVcpu] = useState(1);
+  const [memoryMib, setMemoryMib] = useState(512);
+  const [diskGib, setDiskGib] = useState(1);
   const [network, setNetwork] = useState("none");
   const [leaseSeconds, setLeaseSeconds] = useState(1800);
   const [previewResult, setPreviewResult] = useState<string | null>(null);
@@ -135,12 +144,25 @@ export function LaunchCellWizard({ csrf }: { csrf: string }) {
     open,
   );
 
+  const applyPreset = (presetId: string) => {
+    const preset = SIZE_PRESETS.find((s) => s.id === presetId);
+    if (!preset) return;
+    setSizePreset(preset.id);
+    setVcpu(preset.vcpu);
+    setMemoryMib(preset.memoryMib);
+    setDiskGib(preset.diskGib);
+    setPreviewResult(null);
+  };
+
   const applyTemplate = (id: string) => {
     setTemplateId(id);
+    setPreviewResult(null);
     const tpl = (templates.data?.items ?? []).find((t) => t.id === id);
     if (!tpl) return;
     setIsolation(tpl.runtime === "container" ? "container" : "microvm");
     setArch(tpl.arch === "arm64" ? "arm64" : "amd64");
+    setImageId(tpl.image_id);
+    setSizePreset("custom");
     setVcpu(tpl.vcpu);
     setMemoryMib(tpl.memory_mib);
     setDiskGib(tpl.disk_gib);
@@ -148,11 +170,51 @@ export function LaunchCellWizard({ csrf }: { csrf: string }) {
     setLeaseSeconds(tpl.lease_seconds);
   };
 
-  const resolveTemplate = async () => {
+  const p = policy.data;
+  const maxVcpu = p?.max_vcpu_per_cell ?? 16;
+  const maxMem = p?.max_memory_mib_per_cell ?? 32768;
+  const maxDisk = p?.max_disk_gib_per_cell ?? 256;
+  const maxLease = p?.max_lease_seconds ?? 86400;
+
+  const validateAndPreview = async () => {
+    const errs: string[] = [];
+    if (!Number.isInteger(vcpu) || vcpu < 1 || vcpu > maxVcpu) {
+      errs.push(`vCPU must be between 1 and ${maxVcpu}`);
+    }
+    if (!Number.isInteger(memoryMib) || memoryMib < 256 || memoryMib > maxMem) {
+      errs.push(`Memory must be between 256 and ${maxMem} MiB`);
+    }
+    if (!Number.isInteger(diskGib) || diskGib < 1 || diskGib > maxDisk) {
+      errs.push(`Disk must be between 1 and ${maxDisk} GiB`);
+    }
+    if (
+      !Number.isInteger(leaseSeconds) ||
+      leaseSeconds < 60 ||
+      leaseSeconds > maxLease
+    ) {
+      errs.push(`Lease must be between 60 and ${maxLease} seconds`);
+    }
+    if (p && !p.allowed_isolations.includes(isolation)) {
+      errs.push(`Isolation "${isolation}" is not permitted by policy ${p.id}`);
+    }
+    if (p && !p.allowed_networks.includes(network)) {
+      errs.push(`Network "${network}" is not permitted by policy ${p.id}`);
+    }
+    if (errs.length > 0) {
+      setPreviewResult(`Invalid specification: ${errs.join("; ")}.`);
+      return;
+    }
+
     if (!templateId) {
-      setPreviewResult(
-        `Validated launch spec: ${isolation} (${arch}) · ${vcpu} vCPU · ${memoryMib} MiB RAM · ${diskGib} GiB disk · net=${network} · lease=${leaseSeconds}s`,
-      );
+      if (!p) {
+        setPreviewResult(
+          `Spec within default bounds (${isolation}/${arch}, ${vcpu} vCPU, ${memoryMib} MiB, ${diskGib} GiB, ${leaseSeconds}s). No platform policy is assigned to your user yet — ask an admin to assign a policy, or launch via your linked MCP agent / cells-ctl CLI.`,
+        );
+      } else {
+        setPreviewResult(
+          `Spec validated against policy ${p.name} (${isolation}/${arch}, ${vcpu} vCPU, ${memoryMib} MiB, ${diskGib} GiB, net=${network}, lease=${leaseSeconds}s). Copy the cells-ctl command below or launch via your linked MCP agent.`,
+        );
+      }
       return;
     }
     const res = await workspaceCloudRequest(
@@ -171,12 +233,19 @@ export function LaunchCellWizard({ csrf }: { csrf: string }) {
     );
     setPreviewResult(
       res.ok
-        ? `Template ${templateId} verified against policy and ready to launch.`
+        ? `Template ${templateId} verified against control-plane policy. Use the cells-ctl CLI or your linked MCP agent to launch.`
         : res.error,
     );
   };
 
-  const cliCommand = `cells run --isolation ${isolation} --arch ${arch} --vcpu ${vcpu} --memory ${memoryMib} --disk ${diskGib} --network ${network} --lease ${leaseSeconds}s`;
+  const selectedImage = imageId || "ubuntu:24.04";
+  const cliClass =
+    sizePreset !== "custom"
+      ? sizePreset
+      : vcpu <= 1 && memoryMib <= 512
+        ? "nano"
+        : "micro";
+  const cliCommand = `cells-ctl preview --image ${selectedImage} --class ${cliClass} --arch ${arch} --network ${network} --ttl ${leaseSeconds}`;
 
   const copyCmd = async () => {
     try {
@@ -192,38 +261,59 @@ export function LaunchCellWizard({ csrf }: { csrf: string }) {
     return (
       <div className="wk-bar">
         <span className="wk-meta">
-          Launch an isolated microVM or containerd Cell directly, or delegate to
-          one of your AI agents.
+          Preview a Cell specification against your policy, or delegate launches
+          to your linked AI agents.
         </span>
         <button className="wk-btn primary" onClick={() => setOpen(true)}>
           <Rocket size={16} />
-          Launch Cell
+          Plan & Preview Cell
         </button>
       </div>
     );
   }
 
-  const p = policy.data;
-  const maxVcpu = p?.max_vcpu_per_cell ?? 16;
-  const maxMem = p?.max_memory_mib_per_cell ?? 32768;
-  const maxDisk = p?.max_disk_gib_per_cell ?? 256;
+  const availableImages = (images.data?.items ?? []).filter(
+    (i) => i.runtime === isolation && i.arch === arch,
+  );
 
   return (
-    <section className="wk-card" aria-label="Launch Cell wizard">
+    <section className="wk-card" aria-label="Cell specification planner">
       <div className="wk-card-head">
-        <h3>Launch a new Cell</h3>
+        <h3>Plan & Preview a Cell</h3>
         <button className="wk-btn" onClick={() => setOpen(false)}>
           Close
         </button>
       </div>
-      {p && (
+      {p ? (
         <div className="wk-notice">
           <ShieldCheck size={14} /> Policy <strong>{p.name}</strong>: up to{" "}
           {p.max_cells_per_owner} Cells · {p.max_vcpu_per_cell} vCPU ·{" "}
           {p.max_memory_mib_per_cell} MiB · networks:{" "}
           {p.allowed_networks.join(", ")}
         </div>
+      ) : (
+        !policy.isPending && (
+          <div className="wk-notice">
+            No platform policy is assigned to your account yet. Limits shown are
+            client defaults; ask an administrator to assign a policy in Admin →
+            Identity & Policies → Users.
+          </div>
+        )
       )}
+      <div className="wk-presets" role="group" aria-label="Size presets">
+        {SIZE_PRESETS.map((preset) => (
+          <button
+            key={preset.id}
+            type="button"
+            className="wk-preset"
+            aria-pressed={sizePreset === preset.id}
+            onClick={() => applyPreset(preset.id)}
+          >
+            {preset.label} ({preset.vcpu} vCPU · {preset.memoryMib} MiB ·{" "}
+            {preset.diskGib} GiB)
+          </button>
+        ))}
+      </div>
       <div className="wk-form">
         <div className="wk-field">
           <label htmlFor="wk-tpl">Template (optional)</label>
@@ -241,13 +331,36 @@ export function LaunchCellWizard({ csrf }: { csrf: string }) {
           </select>
         </div>
         <div className="wk-field">
+          <label htmlFor="wk-img">Base Image</label>
+          <select
+            id="wk-img"
+            value={imageId}
+            onChange={(e) => {
+              setImageId(e.target.value);
+              setPreviewResult(null);
+            }}
+          >
+            <option value="">
+              {availableImages.length === 0
+                ? "Default worker image (ubuntu:24.04)"
+                : "Select catalog image…"}
+            </option>
+            {availableImages.map((img) => (
+              <option key={img.id} value={img.id}>
+                {img.name} ({img.id})
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="wk-field">
           <label htmlFor="wk-iso">Isolation</label>
           <select
             id="wk-iso"
             value={isolation}
-            onChange={(e) =>
-              setIsolation(e.target.value as "microvm" | "container")
-            }
+            onChange={(e) => {
+              setIsolation(e.target.value as "microvm" | "container");
+              setPreviewResult(null);
+            }}
           >
             <option value="microvm">MicroVM (Firecracker)</option>
             <option value="container">Container (containerd)</option>
@@ -258,7 +371,10 @@ export function LaunchCellWizard({ csrf }: { csrf: string }) {
           <select
             id="wk-arch"
             value={arch}
-            onChange={(e) => setArch(e.target.value as "amd64" | "arm64")}
+            onChange={(e) => {
+              setArch(e.target.value as "amd64" | "arm64");
+              setPreviewResult(null);
+            }}
           >
             <option value="amd64">amd64</option>
             <option value="arm64">arm64</option>
@@ -272,7 +388,11 @@ export function LaunchCellWizard({ csrf }: { csrf: string }) {
             min={1}
             max={maxVcpu}
             value={vcpu}
-            onChange={(e) => setVcpu(Number(e.target.value))}
+            onChange={(e) => {
+              setSizePreset("custom");
+              setVcpu(Number(e.target.value));
+              setPreviewResult(null);
+            }}
           />
         </div>
         <div className="wk-field">
@@ -284,7 +404,11 @@ export function LaunchCellWizard({ csrf }: { csrf: string }) {
             max={maxMem}
             step={256}
             value={memoryMib}
-            onChange={(e) => setMemoryMib(Number(e.target.value))}
+            onChange={(e) => {
+              setSizePreset("custom");
+              setMemoryMib(Number(e.target.value));
+              setPreviewResult(null);
+            }}
           />
         </div>
         <div className="wk-field">
@@ -295,7 +419,11 @@ export function LaunchCellWizard({ csrf }: { csrf: string }) {
             min={1}
             max={maxDisk}
             value={diskGib}
-            onChange={(e) => setDiskGib(Number(e.target.value))}
+            onChange={(e) => {
+              setSizePreset("custom");
+              setDiskGib(Number(e.target.value));
+              setPreviewResult(null);
+            }}
           />
         </div>
         <div className="wk-field">
@@ -303,7 +431,10 @@ export function LaunchCellWizard({ csrf }: { csrf: string }) {
           <select
             id="wk-net"
             value={network}
-            onChange={(e) => setNetwork(e.target.value)}
+            onChange={(e) => {
+              setNetwork(e.target.value);
+              setPreviewResult(null);
+            }}
           >
             <option value="none">Isolated (none)</option>
             <option value="project">Private Project Mesh</option>
@@ -311,39 +442,33 @@ export function LaunchCellWizard({ csrf }: { csrf: string }) {
           </select>
         </div>
         <div className="wk-field">
-          <label htmlFor="wk-lease">Lease (seconds)</label>
+          <label htmlFor="wk-lease">Lease (seconds, max {maxLease})</label>
           <input
             id="wk-lease"
             type="number"
             min={60}
-            max={p?.max_lease_seconds ?? 86400}
+            max={maxLease}
             value={leaseSeconds}
-            onChange={(e) => setLeaseSeconds(Number(e.target.value))}
+            onChange={(e) => {
+              setLeaseSeconds(Number(e.target.value));
+              setPreviewResult(null);
+            }}
           />
         </div>
       </div>
-      {(images.data?.items.length ?? 0) > 0 && (
-        <div className="wk-meta">
-          Available catalog images for {isolation}/{arch}:{" "}
-          {(images.data?.items ?? [])
-            .filter((i) => i.runtime === isolation && i.arch === arch)
-            .map((i) => i.name)
-            .join(", ") || "Default base image"}
-        </div>
-      )}
       <pre className="wk-code">{cliCommand}</pre>
       {previewResult && <div className="wk-notice">{previewResult}</div>}
       <div className="wk-bar">
         <button className="wk-btn" onClick={() => void copyCmd()}>
           {copied ? <Check size={15} /> : <Copy size={15} />}
-          {copied ? "Copied CLI command" : "Copy CLI command"}
+          {copied ? "Copied CLI command" : "Copy cells-ctl preview"}
         </button>
         <button
           className="wk-btn primary"
-          onClick={() => void resolveTemplate()}
+          onClick={() => void validateAndPreview()}
         >
           <Rocket size={15} />
-          Validate & Preview Launch
+          {templateId ? "Resolve Template" : "Validate Spec"}
         </button>
       </div>
     </section>
@@ -447,40 +572,48 @@ export function ProjectsWorkspace({ csrf }: { csrf: string }) {
                   streams
                 </span>
               </div>
-              <svg
-                className="wk-topo"
-                viewBox="0 0 640 150"
-                role="img"
-                aria-label={`Topology for ${m.name}`}
-              >
-                {m.member_cells.map((cellId, idx) => {
-                  const x = 40 + idx * 190;
-                  return (
-                    <g key={cellId} transform={`translate(${x}, 48)`}>
-                      <rect
-                        width="145"
-                        height="52"
-                        rx="8"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeOpacity="0.35"
-                      />
-                      <text x="12" y="24" fontSize="12" fill="currentColor">
-                        {cellId.slice(0, 14)}
-                      </text>
-                      <text
-                        x="12"
-                        y="42"
-                        fontSize="10"
-                        fill="currentColor"
-                        opacity="0.65"
-                      >
-                        member #{idx + 1}
-                      </text>
-                    </g>
-                  );
-                })}
-              </svg>
+              {m.member_cells.length === 0 ? (
+                <div className="wk-notice">
+                  No Cells joined to this project mesh yet. Join Cells via MCP{" "}
+                  <code>set_project</code> / <code>connect_project</code> to see
+                  the live topology graph here.
+                </div>
+              ) : (
+                <svg
+                  className="wk-topo"
+                  viewBox="0 0 640 150"
+                  role="img"
+                  aria-label={`Topology for ${m.name}`}
+                >
+                  {m.member_cells.map((cellId, idx) => {
+                    const x = 40 + idx * 190;
+                    return (
+                      <g key={cellId} transform={`translate(${x}, 48)`}>
+                        <rect
+                          width="145"
+                          height="52"
+                          rx="8"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeOpacity="0.35"
+                        />
+                        <text x="12" y="24" fontSize="12" fill="currentColor">
+                          {cellId.slice(0, 14)}
+                        </text>
+                        <text
+                          x="12"
+                          y="42"
+                          fontSize="10"
+                          fill="currentColor"
+                          opacity="0.65"
+                        >
+                          member #{idx + 1}
+                        </text>
+                      </g>
+                    );
+                  })}
+                </svg>
+              )}
               <div className="wk-table-wrap">
                 <table className="wk-table" aria-label={`Rules for ${m.name}`}>
                   <thead>
@@ -493,17 +626,25 @@ export function ProjectsWorkspace({ csrf }: { csrf: string }) {
                     </tr>
                   </thead>
                   <tbody>
-                    {m.rules.map((r, i) => (
-                      <tr key={`${r.from_cell}-${r.to_cell}-${r.port}-${i}`}>
-                        <td>{r.from_cell}</td>
-                        <td>{r.to_cell}</td>
-                        <td>:{r.port}</td>
-                        <td>
-                          <span className="wk-pill">{r.transport}</span>
+                    {m.rules.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="wk-meta">
+                          No directed TCP rules configured in this mesh yet.
                         </td>
-                        <td>{r.active_streams}</td>
                       </tr>
-                    ))}
+                    ) : (
+                      m.rules.map((r, i) => (
+                        <tr key={`${r.from_cell}-${r.to_cell}-${r.port}-${i}`}>
+                          <td>{r.from_cell}</td>
+                          <td>{r.to_cell}</td>
+                          <td>:{r.port}</td>
+                          <td>
+                            <span className="wk-pill">{r.transport}</span>
+                          </td>
+                          <td>{r.active_streams}</td>
+                        </tr>
+                      ))
+                    )}
                   </tbody>
                 </table>
               </div>
@@ -637,20 +778,31 @@ type CacheRow = {
   hit_count: number;
 };
 
-export function StorageWorkspace({
-  csrf,
-  owner,
-}: {
-  csrf: string;
-  owner: string;
-}) {
+type StoragePoolOption = {
+  id: string;
+  name: string;
+  backend: string;
+  region: string;
+  zone: string;
+  total_gib: number;
+  used_gib: number;
+  reserved_gib: number;
+};
+
+export function StorageWorkspace({ csrf }: { csrf: string; owner: string }) {
   const qc = useQueryClient();
   const [tab, setTab] = useState<"volumes" | "snapshots" | "caches">("volumes");
-  const [volName, setVolName] = useState("workspace-data");
-  const [volPool, setVolPool] = useState("local-nvme-01");
+  const [volName, setVolName] = useState("");
+  const [volPool, setVolPool] = useState("");
   const [volSize, setVolSize] = useState(10);
   const [feedback, setFeedback] = useState<string | null>(null);
 
+  const pools = useWorkspaceList<StoragePoolOption>(
+    csrf,
+    "storage-pools",
+    "storage/pools",
+    "pools",
+  );
   const volumes = useWorkspaceList<VolumeRow>(
     csrf,
     "volumes",
@@ -670,8 +822,17 @@ export function StorageWorkspace({
     "caches",
   );
 
+  const activePools = pools.data?.items ?? [];
+  const effectivePool = volPool || activePools[0]?.id || "";
+
   const createVolume = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!effectivePool) {
+      setFeedback(
+        "No healthy storage pools are configured yet. Ask an administrator to register one in Admin → Storage → Storage Pools.",
+      );
+      return;
+    }
     const id =
       "vol-" +
       Array.from(crypto.getRandomValues(new Uint8Array(8)))
@@ -682,12 +843,12 @@ export function StorageWorkspace({
       body: {
         id,
         name: volName.trim(),
-        pool_id: volPool.trim(),
-        owner,
+        pool_id: effectivePool,
         size_gib: Number(volSize),
       },
     });
-    setFeedback(res.ok ? `Created volume ${volName}` : res.error);
+    setFeedback(res.ok ? `Created volume ${volName.trim()}` : res.error);
+    if (res.ok) setVolName("");
     void qc.invalidateQueries({ queryKey: ["work-cloud", "volumes"] });
   };
 
@@ -750,6 +911,13 @@ export function StorageWorkspace({
           {volumes.data?.unavailable && (
             <div className="wk-notice">{volumes.data.unavailable}</div>
           )}
+          {!pools.isPending && activePools.length === 0 && (
+            <div className="wk-notice">
+              No active storage pools are available yet. Ask an administrator to
+              register a storage pool in Admin → Storage → Storage Pools before
+              creating volumes.
+            </div>
+          )}
           <form
             className="wk-card wk-form"
             onSubmit={(e) => void createVolume(e)}
@@ -759,18 +927,38 @@ export function StorageWorkspace({
               <input
                 id="wk-vol-name"
                 value={volName}
-                onChange={(e) => setVolName(e.target.value)}
+                placeholder="e.g. workspace-data"
+                onChange={(e) => {
+                  setVolName(e.target.value);
+                  setFeedback(null);
+                }}
                 required
               />
             </div>
             <div className="wk-field">
               <label htmlFor="wk-vol-pool">Storage Pool</label>
-              <input
+              <select
                 id="wk-vol-pool"
-                value={volPool}
-                onChange={(e) => setVolPool(e.target.value)}
+                value={effectivePool}
+                disabled={activePools.length === 0}
+                onChange={(e) => {
+                  setVolPool(e.target.value);
+                  setFeedback(null);
+                }}
                 required
-              />
+              >
+                {activePools.length === 0 ? (
+                  <option value="">No storage pools available</option>
+                ) : (
+                  activePools.map((pool) => (
+                    <option key={pool.id} value={pool.id}>
+                      {pool.name} ({pool.id} ·{" "}
+                      {Math.max(0, pool.total_gib - pool.reserved_gib)} GiB
+                      free)
+                    </option>
+                  ))
+                )}
+              </select>
             </div>
             <div className="wk-field">
               <label htmlFor="wk-vol-size">Size (GiB)</label>
@@ -780,10 +968,17 @@ export function StorageWorkspace({
                 min={1}
                 max={512}
                 value={volSize}
-                onChange={(e) => setVolSize(Number(e.target.value))}
+                onChange={(e) => {
+                  setVolSize(Number(e.target.value));
+                  setFeedback(null);
+                }}
               />
             </div>
-            <button className="wk-btn primary" type="submit">
+            <button
+              className="wk-btn primary"
+              type="submit"
+              disabled={activePools.length === 0}
+            >
               <Plus size={15} /> Create Volume
             </button>
           </form>
@@ -950,14 +1145,15 @@ export function TemplatesWorkspace({
   owner: string;
 }) {
   const qc = useQueryClient();
-  const [tplId, setTplId] = useState("rust-dev-vm");
-  const [tplName, setTplName] = useState("Rust Dev Environment");
-  const [tplImage, setTplImage] = useState("ubuntu-24-04");
+  const [tplId, setTplId] = useState("");
+  const [tplName, setTplName] = useState("");
+  const [tplImage, setTplImage] = useState("");
   const [tplRuntime, setTplRuntime] = useState("microvm");
   const [tplVcpu, setTplVcpu] = useState(2);
   const [tplMem, setTplMem] = useState(4096);
   const [feedback, setFeedback] = useState<string | null>(null);
 
+  const images = useWorkspaceList<ImageRow>(csrf, "images", "images", "images");
   const templates = useWorkspaceList<TemplateRow>(
     csrf,
     "templates",
@@ -965,8 +1161,18 @@ export function TemplatesWorkspace({
     "templates",
   );
 
+  const catalogImages = images.data?.items ?? [];
+  const effectiveImage = tplImage || catalogImages[0]?.id || "";
+
   const saveTemplate = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!effectiveImage) {
+      setFeedback(
+        "No catalog images are registered yet. Ask an administrator to register a base image in Admin → Catalog → Base & Dev Images.",
+      );
+      return;
+    }
+    const chosenImg = catalogImages.find((i) => i.id === effectiveImage);
     const res = await workspaceCloudRequest(csrf, "templates", {
       method: "POST",
       body: {
@@ -975,9 +1181,9 @@ export function TemplatesWorkspace({
         description: "Personal template created in User Portal",
         scope: "user",
         owner,
-        image_id: tplImage.trim(),
-        runtime: tplRuntime,
-        arch: "amd64",
+        image_id: effectiveImage,
+        runtime: chosenImg?.runtime ?? tplRuntime,
+        arch: chosenImg?.arch ?? "amd64",
         vcpu: Number(tplVcpu),
         memory_mib: Number(tplMem),
         disk_gib: 16,
@@ -989,7 +1195,13 @@ export function TemplatesWorkspace({
         env_keys: [],
       },
     });
-    setFeedback(res.ok ? `Saved personal template ${tplName}` : res.error);
+    setFeedback(
+      res.ok ? `Saved personal template ${tplName.trim()}` : res.error,
+    );
+    if (res.ok) {
+      setTplId("");
+      setTplName("");
+    }
     void qc.invalidateQueries({ queryKey: ["work-cloud", "templates"] });
   };
 
@@ -1014,13 +1226,24 @@ export function TemplatesWorkspace({
       {templates.data?.unavailable && (
         <div className="wk-notice">{templates.data.unavailable}</div>
       )}
+      {!images.isPending && catalogImages.length === 0 && (
+        <div className="wk-notice">
+          No base images are registered in the catalog yet. Ask an administrator
+          to register pinned images in Admin → Catalog before creating
+          templates.
+        </div>
+      )}
       <form className="wk-card wk-form" onSubmit={(e) => void saveTemplate(e)}>
         <div className="wk-field">
           <label htmlFor="wt-id">Template ID</label>
           <input
             id="wt-id"
             value={tplId}
-            onChange={(e) => setTplId(e.target.value)}
+            placeholder="e.g. rust-dev-vm"
+            onChange={(e) => {
+              setTplId(e.target.value);
+              setFeedback(null);
+            }}
             required
           />
         </div>
@@ -1029,25 +1252,48 @@ export function TemplatesWorkspace({
           <input
             id="wt-name"
             value={tplName}
-            onChange={(e) => setTplName(e.target.value)}
+            placeholder="e.g. Rust Dev Environment"
+            onChange={(e) => {
+              setTplName(e.target.value);
+              setFeedback(null);
+            }}
             required
           />
         </div>
         <div className="wk-field">
-          <label htmlFor="wt-img">Image ID</label>
-          <input
+          <label htmlFor="wt-img">Base Image</label>
+          <select
             id="wt-img"
-            value={tplImage}
-            onChange={(e) => setTplImage(e.target.value)}
+            value={effectiveImage}
+            disabled={catalogImages.length === 0}
+            onChange={(e) => {
+              setTplImage(e.target.value);
+              const img = catalogImages.find((i) => i.id === e.target.value);
+              if (img) setTplRuntime(img.runtime);
+              setFeedback(null);
+            }}
             required
-          />
+          >
+            {catalogImages.length === 0 ? (
+              <option value="">No catalog images available</option>
+            ) : (
+              catalogImages.map((img) => (
+                <option key={img.id} value={img.id}>
+                  {img.name} ({img.id} · {img.runtime}/{img.arch})
+                </option>
+              ))
+            )}
+          </select>
         </div>
         <div className="wk-field">
           <label htmlFor="wt-rt">Runtime</label>
           <select
             id="wt-rt"
             value={tplRuntime}
-            onChange={(e) => setTplRuntime(e.target.value)}
+            onChange={(e) => {
+              setTplRuntime(e.target.value);
+              setFeedback(null);
+            }}
           >
             <option value="microvm">microvm</option>
             <option value="container">container</option>
@@ -1061,7 +1307,10 @@ export function TemplatesWorkspace({
             min={1}
             max={16}
             value={tplVcpu}
-            onChange={(e) => setTplVcpu(Number(e.target.value))}
+            onChange={(e) => {
+              setTplVcpu(Number(e.target.value));
+              setFeedback(null);
+            }}
           />
         </div>
         <div className="wk-field">
@@ -1072,10 +1321,17 @@ export function TemplatesWorkspace({
             min={256}
             max={32768}
             value={tplMem}
-            onChange={(e) => setTplMem(Number(e.target.value))}
+            onChange={(e) => {
+              setTplMem(Number(e.target.value));
+              setFeedback(null);
+            }}
           />
         </div>
-        <button className="wk-btn primary" type="submit">
+        <button
+          className="wk-btn primary"
+          type="submit"
+          disabled={catalogImages.length === 0}
+        >
           <Plus size={15} /> Save Template
         </button>
       </form>
@@ -1138,7 +1394,7 @@ export function SelfServiceAgents({
   owner: string;
 }) {
   const qc = useQueryClient();
-  const [name, setName] = useState("coding-agent");
+  const [name, setName] = useState("");
   const [quota, setQuota] = useState(2);
   const [network, setNetwork] = useState("none");
   const [snippetTab, setSnippetTab] = useState<"mcp" | "python" | "ts" | "cli">(
@@ -1147,6 +1403,18 @@ export function SelfServiceAgents({
   const [copied, setCopied] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
 
+  const policy = useQuery({
+    queryKey: ["work-cloud", "policy"],
+    retry: false,
+    queryFn: async ({ signal }) => {
+      const res = await workspaceCloudRequest<{ policy: PolicyInfo | null }>(
+        csrf,
+        "policy",
+        { signal },
+      );
+      return res.ok ? res.data.policy : null;
+    },
+  });
   const agents = useWorkspaceList<DynamicAgentRow>(
     csrf,
     "agents",
@@ -1160,6 +1428,10 @@ export function SelfServiceAgents({
       .trim()
       .toLowerCase()
       .replace(/[^a-z0-9-_]/g, "-");
+    if (!clean) {
+      setFeedback("Enter an agent name first.");
+      return;
+    }
     const res = await workspaceCloudRequest(csrf, "agents", {
       method: "POST",
       body: {
@@ -1178,6 +1450,7 @@ export function SelfServiceAgents({
       },
     });
     setFeedback(res.ok ? `Saved agent ${clean}` : res.error);
+    if (res.ok) setName("");
     void qc.invalidateQueries({ queryKey: ["work-cloud", "agents"] });
   };
 
@@ -1189,6 +1462,10 @@ export function SelfServiceAgents({
     void qc.invalidateQueries({ queryKey: ["work-cloud", "agents"] });
   };
 
+  const samplePrincipal =
+    name.trim() || agents.data?.items[0]?.id || "ci-pilot";
+  const sampleDir = `$HOME/.config/bitop-cells/${samplePrincipal}`;
+
   const snippets: Record<"mcp" | "python" | "ts" | "cli", string> = {
     mcp: JSON.stringify(
       {
@@ -1196,8 +1473,9 @@ export function SelfServiceAgents({
           "cells-compute": {
             command: "cells-mcp",
             env: {
-              CELLS_RUNNER: name,
-              CELLS_CREDENTIALS: `~/.config/bitop-cells/${name}`,
+              CELLS_RUNNER_DIR: `~/.config/bitop-cells/${samplePrincipal}`,
+              CELLS_RUNNER_PRINCIPAL: samplePrincipal,
+              CELLS_API_ADDRESS: "127.0.0.1:7443",
             },
           },
         },
@@ -1205,9 +1483,9 @@ export function SelfServiceAgents({
       null,
       2,
     ),
-    python: `from bitop_cells import CellsClient\nclient = CellsClient.from_dir("~/.config/bitop-cells/${name}")\ncell = client.create_cell(isolation="container", vcpu=2, memory_mib=2048)`,
-    ts: `import { CellsClient } from "@bitop-cells/sdk";\nconst client = await CellsClient.fromDir("~/.config/bitop-cells/${name}");\nconst cell = await client.createCell({ isolation: "container", vcpu: 2, memoryMib: 2048 });`,
-    cli: `export CELLS_CREDENTIALS="$HOME/.config/bitop-cells/${name}"\ncells list && cells preview --vcpu 2 --memory 2048`,
+    python: `from bitop_cells import Client, command_id, request_id\n\nclient = Client(\n    runner_dir="${sampleDir}",\n    principal="${samplePrincipal}",\n    api_address="127.0.0.1:7443",\n)\ncell = client.create_cell(image="ubuntu:24.04", size="nano", network="isolated", request_id=request_id())\nout = client.exec_cell(cell["cell_id"], cell["generation"], command_id("check"), ["uname", "-a"])`,
+    ts: `import { Client, commandId, requestId } from "@bitop/cells";\n\nconst client = new Client({\n  runnerDir: "${sampleDir}",\n  principal: "${samplePrincipal}",\n  apiAddress: "127.0.0.1:7443",\n});\nconst cell = await client.createCell({ image: "ubuntu:24.04", size: "nano", network: "isolated", requestId: requestId() });\nconst out = await client.execCell(cell.cell_id, cell.generation, commandId("check"), ["uname", "-a"]);`,
+    cli: `export CELLS_API_ADDRESS="127.0.0.1:7443"\ncells-ctl --json overview\ncells-ctl preview --image ubuntu:24.04 --class nano --network none`,
   };
 
   const copySnippet = async () => {
@@ -1220,6 +1498,8 @@ export function SelfServiceAgents({
     }
   };
 
+  const canCreateAgent = policy.data?.allow_self_service_agents === true;
+
   return (
     <section className="wk-card" aria-label="Self-service AI agents">
       <div className="wk-card-head">
@@ -1227,6 +1507,19 @@ export function SelfServiceAgents({
           <Bot size={16} /> Self-Service AI Agents & Setup Snippets
         </h3>
       </div>
+      {!policy.isPending && !policy.data && (
+        <div className="wk-notice">
+          Your account does not have a control-plane user record or assigned
+          policy yet. Ask an administrator to create your user in Admin →
+          Identity & Policies → Users to enable self-service agent creation.
+        </div>
+      )}
+      {policy.data && !policy.data.allow_self_service_agents && (
+        <div className="wk-notice">
+          Self-service AI agent creation is disabled by your policy (
+          {policy.data.name}).
+        </div>
+      )}
       {feedback && <div className="wk-notice">{feedback}</div>}
       <form className="wk-form" onSubmit={(e) => void createAgent(e)}>
         <div className="wk-field">
@@ -1234,7 +1527,11 @@ export function SelfServiceAgents({
           <input
             id="wa-name"
             value={name}
-            onChange={(e) => setName(e.target.value)}
+            placeholder="e.g. coding-agent"
+            onChange={(e) => {
+              setName(e.target.value);
+              setFeedback(null);
+            }}
             required
           />
         </div>
@@ -1244,9 +1541,12 @@ export function SelfServiceAgents({
             id="wa-quota"
             type="number"
             min={1}
-            max={16}
+            max={policy.data?.max_cells_per_owner ?? 16}
             value={quota}
-            onChange={(e) => setQuota(Number(e.target.value))}
+            onChange={(e) => {
+              setQuota(Number(e.target.value));
+              setFeedback(null);
+            }}
           />
         </div>
         <div className="wk-field">
@@ -1254,14 +1554,21 @@ export function SelfServiceAgents({
           <select
             id="wa-net"
             value={network}
-            onChange={(e) => setNetwork(e.target.value)}
+            onChange={(e) => {
+              setNetwork(e.target.value);
+              setFeedback(null);
+            }}
           >
             <option value="none">none (offline)</option>
             <option value="project">project (private mesh)</option>
             <option value="internet">internet (HTTPS)</option>
           </select>
         </div>
-        <button className="wk-btn primary" type="submit">
+        <button
+          className="wk-btn primary"
+          type="submit"
+          disabled={!canCreateAgent}
+        >
           <Plus size={15} /> Create / Update Agent
         </button>
       </form>

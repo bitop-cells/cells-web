@@ -7,6 +7,21 @@ use serde_json::Value;
 #[async_trait::async_trait]
 pub trait Controller: Send + Sync {
     async fn send(&self, req: Request<Full<Bytes>>, seconds: u64) -> Result<Value, StatusCode>;
+    async fn send_json(
+        &self,
+        req: Request<Full<Bytes>>,
+        seconds: u64,
+    ) -> Result<(StatusCode, Value), StatusCode> {
+        match self.send(req, seconds).await {
+            Ok(v) => Ok((StatusCode::OK, v)),
+            Err(status) => Ok((
+                status,
+                serde_json::json!({
+                    "error": status.canonical_reason().unwrap_or("request failed")
+                }),
+            )),
+        }
+    }
     async fn get(&self, path: &str) -> Result<Value, StatusCode> {
         let req = Request::get(format!("/v1/{path}"))
             .header("host", NAME)
@@ -36,5 +51,12 @@ pub trait Controller: Send + Sync {
 impl Controller for Remote {
     async fn send(&self, req: Request<Full<Bytes>>, seconds: u64) -> Result<Value, StatusCode> {
         Remote::send(self, req, seconds).await
+    }
+    async fn send_json(
+        &self,
+        req: Request<Full<Bytes>>,
+        seconds: u64,
+    ) -> Result<(StatusCode, Value), StatusCode> {
+        Remote::send_json_response(self, req, seconds).await
     }
 }

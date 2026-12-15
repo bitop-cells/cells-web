@@ -33,14 +33,14 @@ export async function beginFleet(signal: AbortSignal) {
     throw new Error("Cannot check session");
   const s = r.ok ? fleetSession.safeParse(await r.json()) : null;
   if (!s?.success) {
-    lock();
+    lock("expired");
     throw new Error("Sign in required");
   }
   csrf = s.data.csrf;
   expires = Date.now() + s.data.expires_in * 1000;
-  window.setTimeout(lock, s.data.expires_in * 1000);
+  window.setTimeout(() => lock("expired"), s.data.expires_in * 1000);
   notifications = new BroadcastChannel("cells-session");
-  notifications.onmessage = lock;
+  notifications.onmessage = () => lock();
   window.addEventListener("pageshow", (event) => {
     if (event.persisted) lock();
   });
@@ -65,7 +65,8 @@ export async function api(path: string, options: RequestInit = {}) {
       credentials: "same-origin",
       cache: "no-store",
     });
-    if ((r.status === 401 || r.status === 403) && path !== "actions") lock();
+    if ((r.status === 401 || r.status === 403) && path !== "actions")
+      lock("expired");
     return r;
   }
   headers.set("X-Cells-Console", "1");
@@ -80,12 +81,12 @@ export async function api(path: string, options: RequestInit = {}) {
   if (response.status === 401 && token && path !== "actions") lock();
   return response;
 }
-export function lock() {
+export function lock(reason?: "expired") {
   token = "";
   if (remoteFleet) {
     csrf = "";
     document.getElementById("root")?.replaceChildren();
-    location.replace("/work");
+    location.replace(reason === "expired" ? "/work?error=expired" : "/work");
     return;
   }
   location.reload();
@@ -270,6 +271,12 @@ export type CloudResult<T = unknown> =
   | { ok: true; status: number; data: T }
   | { ok: false; status: number; error: string };
 
+function idempotencyKey(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 /** Authenticated Admin Cloud Platform API helper (never forces logout on 404/503). */
 export async function adminCloudRequest<T = Record<string, unknown>>(
   path: string,
@@ -279,6 +286,7 @@ export async function adminCloudRequest<T = Record<string, unknown>>(
     signal?: AbortSignal;
   } = {},
 ): Promise<CloudResult<T>> {
+  const method = options.method ?? "GET";
   const headers: Record<string, string> = {};
   const url = remoteFleet ? "/api/admin/cloud/" + path : "/api/cloud/" + path;
   if (remoteFleet) {
@@ -288,6 +296,9 @@ export async function adminCloudRequest<T = Record<string, unknown>>(
     headers["X-Cells-Console"] = "1";
     if (token) headers["Authorization"] = "Bearer " + token;
   }
+  if (method !== "GET" && !path.endsWith("/resolve")) {
+    headers["Idempotency-Key"] = idempotencyKey();
+  }
   let body: string | undefined;
   if (options.body !== undefined) {
     headers["Content-Type"] = "application/json";
@@ -295,7 +306,7 @@ export async function adminCloudRequest<T = Record<string, unknown>>(
   }
   try {
     const r = await fetch(url, {
-      method: options.method ?? "GET",
+      method,
       headers,
       body,
       credentials: remoteFleet ? "same-origin" : "omit",
@@ -340,7 +351,11 @@ export async function workspaceCloudRequest<T = Record<string, unknown>>(
     signal?: AbortSignal;
   } = {},
 ): Promise<CloudResult<T>> {
+  const method = options.method ?? "GET";
   const headers: Record<string, string> = { "X-Cells-CSRF": csrfToken };
+  if (method !== "GET" && !path.endsWith("/resolve")) {
+    headers["Idempotency-Key"] = idempotencyKey();
+  }
   let body: string | undefined;
   if (options.body !== undefined) {
     headers["Content-Type"] = "application/json";
@@ -348,7 +363,7 @@ export async function workspaceCloudRequest<T = Record<string, unknown>>(
   }
   try {
     const r = await fetch("/api/workspace/cloud/" + path, {
-      method: options.method ?? "GET",
+      method,
       headers,
       body,
       credentials: "same-origin",

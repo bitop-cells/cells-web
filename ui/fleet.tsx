@@ -1,4 +1,4 @@
-import { Events, verbs } from "./activity";
+import { Events, describeVerb } from "./activity";
 import { useState } from "react";
 import {
   Box,
@@ -291,7 +291,14 @@ export function Inventory({ page, data }: { page: string; data: Fleet }) {
   const events = data.events.filter(
     (e) =>
       (!status || e.state === status) &&
-      match(e.actor, e.id, e.host, e.verb, e.request_id, verbs[e.verb]?.[0]),
+      match(
+        e.actor,
+        e.id,
+        e.host,
+        e.verb,
+        e.request_id,
+        describeVerb(e.verb)[0],
+      ),
   );
   if (desc) {
     hosts.reverse();
@@ -490,12 +497,13 @@ export function Details({
         <Events events={data.events.filter((x) => x.id === id)} />
       </>
     );
-  if (page === "activity" && e)
+  if (page === "activity" && e) {
+    const [opName, , refused] = describeVerb(e.verb);
     return (
       <Fields
         values={{
-          Operation: verbs[e.verb]?.[0] ?? e.verb,
-          State: e.state,
+          Operation: opName,
+          State: refused ? "Refused" : e.state === "ok" ? "Completed" : e.state,
           Actor: e.actor,
           Host: hostLink(e.host),
           Cell: data.cells?.some((x) => x.id === e.id) ? (
@@ -511,6 +519,7 @@ export function Details({
         }}
       />
     );
+  }
   return (
     <p className="empty">
       Resource not found in the current inventory or recent activity.

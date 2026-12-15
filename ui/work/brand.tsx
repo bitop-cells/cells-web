@@ -170,6 +170,8 @@ export const loginError = () => {
   switch (new URLSearchParams(location.search).get("error")) {
     case "access":
       return "Your account doesn’t have access to this workspace.";
+    case "expired":
+      return "Your admin session expired. Sign in again to continue.";
     case "login":
       return "Sign-in didn’t finish. Please try again.";
     case "unavailable":

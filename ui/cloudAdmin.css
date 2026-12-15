@@ -217,6 +217,13 @@
   font-size: 12px;
 }
 
+.cp-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
 .cp-btn-danger {
   color: var(--warning);
 }

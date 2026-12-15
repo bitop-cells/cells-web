@@ -11,7 +11,7 @@ import {
   MemoryStick,
   Server,
 } from "lucide-react";
-import { verbs, relative } from "./activity";
+import { describeVerb, relative } from "./activity";
 import { groupBy, hostState, poolLink } from "./fleet";
 import {
   lease,
@@ -376,7 +376,10 @@ function Attention({ data, now }: { data: Fleet; now: number }) {
       items.push([
         "e" + e.request_id,
         "#activity/" + e.request_id,
-        (verbs[e.verb]?.[0] ?? e.verb) + " " + e.state,
+        (() => {
+          const [label, , refused] = describeVerb(e.verb);
+          return label + " " + (refused ? "refused" : e.state);
+        })(),
         [e.actor, e.host, relative(e.started_at)].filter(Boolean).join(" · "),
       ]);
   return (
@@ -475,7 +478,7 @@ function Recent({ data }: { data: Fleet }) {
       {data.events.length ? (
         <ol className="list feed">
           {data.events.slice(0, 6).map((e) => {
-            const [name, Icon] = verbs[e.verb] || [e.verb, Activity];
+            const [name, Icon, refused] = describeVerb(e.verb);
             return (
               <li key={e.request_id}>
                 <Icon />
@@ -496,18 +499,22 @@ function Recent({ data }: { data: Fleet }) {
                 <span
                   className={
                     "tag " +
-                    (e.state === "ok"
-                      ? "good"
-                      : e.state === "dispatched"
-                        ? "info"
-                        : "warn")
+                    (refused
+                      ? "bad"
+                      : e.state === "ok"
+                        ? "good"
+                        : e.state === "dispatched"
+                          ? "info"
+                          : "warn")
                   }
                 >
-                  {e.state === "ok"
-                    ? "Completed"
-                    : e.state === "dispatched"
-                      ? "In progress"
-                      : e.state}
+                  {refused
+                    ? "Refused"
+                    : e.state === "ok"
+                      ? "Completed"
+                      : e.state === "dispatched"
+                        ? "In progress"
+                        : e.state}
                 </span>
               </li>
             );

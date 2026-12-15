@@ -13,6 +13,7 @@ import {
   HardDrive,
   Layers,
   Network,
+  Pencil,
   Plus,
   RefreshCw,
   Shield,
@@ -38,6 +39,26 @@ function useCloudList<T>(key: string, path: string, field: string) {
       return { items, unavailable: null as string | null, status: res.status };
     },
   });
+}
+
+function confirmSave(
+  kind: string,
+  id: string,
+  existingIds: string[],
+  editingId: string | null,
+): string | null {
+  const trimmed = id.trim();
+  if (!trimmed) return `Enter a ${kind} ID before saving.`;
+  if (editingId !== trimmed && existingIds.includes(trimmed)) {
+    if (
+      !window.confirm(
+        `A ${kind} with ID "${trimmed}" already exists. Overwrite it?`,
+      )
+    ) {
+      return `Cancelled overwriting existing ${kind} "${trimmed}".`;
+    }
+  }
+  return null;
 }
 
 function Notice({
@@ -85,7 +106,8 @@ export function AlertsConsole({ canMutate }: { canMutate: boolean }) {
   const qc = useQueryClient();
   const [tab, setTab] = useState<"active" | "history" | "rules">("active");
   const [feedback, setFeedback] = useState<string | null>(null);
-  const [ruleId, setRuleId] = useState("cpu-pressure");
+  const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
+  const [ruleId, setRuleId] = useState("");
   const [ruleCategory, setRuleCategory] = useState("capacity_pressure");
   const [warnPct, setWarnPct] = useState(80);
   const [critPct, setCritPct] = useState(95);
@@ -118,10 +140,21 @@ export function AlertsConsole({ canMutate }: { canMutate: boolean }) {
 
   const saveRule = async (e: React.FormEvent) => {
     e.preventDefault();
+    const err = confirmSave(
+      "alert rule",
+      ruleId,
+      (rules.data?.items ?? []).map((r) => r.id),
+      editingRuleId,
+    );
+    if (err) {
+      setFeedback(err);
+      return;
+    }
+    const id = ruleId.trim();
     const res = await adminCloudRequest("alerts/rules", {
       method: "POST",
       body: {
-        id: ruleId.trim(),
+        id,
         category: ruleCategory,
         warn_percent: Number(warnPct),
         critical_percent: Number(critPct),
@@ -129,7 +162,11 @@ export function AlertsConsole({ canMutate }: { canMutate: boolean }) {
         updated_at: Math.floor(Date.now() / 1000),
       },
     });
-    setFeedback(res.ok ? `Saved alert rule ${ruleId}` : res.error);
+    setFeedback(res.ok ? `Saved alert rule ${id}` : res.error);
+    if (res.ok) {
+      setEditingRuleId(null);
+      setRuleId("");
+    }
     void qc.invalidateQueries({ queryKey: ["admin-cloud", "alerts-rules"] });
   };
 
@@ -249,6 +286,8 @@ export function AlertsConsole({ canMutate }: { canMutate: boolean }) {
                 <input
                   id="rule-id"
                   value={ruleId}
+                  placeholder="e.g. cpu-pressure"
+                  readOnly={editingRuleId !== null}
                   onChange={(e) => setRuleId(e.target.value)}
                   required
                 />
@@ -290,8 +329,20 @@ export function AlertsConsole({ canMutate }: { canMutate: boolean }) {
               </div>
               <button className="primary" type="submit">
                 <Plus />
-                Save Rule
+                {editingRuleId ? `Update ${editingRuleId}` : "Create Rule"}
               </button>
+              {editingRuleId && (
+                <button
+                  type="button"
+                  className="cp-btn-sm"
+                  onClick={() => {
+                    setEditingRuleId(null);
+                    setRuleId("");
+                  }}
+                >
+                  Cancel edit
+                </button>
+              )}
             </form>
           )}
           <div className="cp-table-wrap">
@@ -303,12 +354,13 @@ export function AlertsConsole({ canMutate }: { canMutate: boolean }) {
                   <th>Warning</th>
                   <th>Critical</th>
                   <th>Status</th>
+                  <th>Action</th>
                 </tr>
               </thead>
               <tbody>
                 {(rules.data?.items ?? []).length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="cp-meta">
+                    <td colSpan={6} className="cp-meta">
                       No custom alert threshold rules configured yet.
                     </td>
                   </tr>
@@ -323,6 +375,25 @@ export function AlertsConsole({ canMutate }: { canMutate: boolean }) {
                         <span className={`cp-badge ${r.enabled ? "ok" : ""}`}>
                           {r.enabled ? "Enabled" : "Disabled"}
                         </span>
+                      </td>
+                      <td>
+                        {canMutate ? (
+                          <button
+                            className="cp-btn-sm"
+                            onClick={() => {
+                              setEditingRuleId(r.id);
+                              setRuleId(r.id);
+                              setRuleCategory(r.category);
+                              setWarnPct(r.warn_percent);
+                              setCritPct(r.critical_percent);
+                            }}
+                          >
+                            <Pencil />
+                            Edit
+                          </button>
+                        ) : (
+                          "—"
+                        )}
                       </td>
                     </tr>
                   ))
@@ -394,10 +465,11 @@ export function StorageConsole({ canMutate }: { canMutate: boolean }) {
     "volumes" | "snapshots" | "caches" | "pools" | "orphans"
   >("volumes");
   const [feedback, setFeedback] = useState<string | null>(null);
-  const [poolId, setPoolId] = useState("local-nvme-01");
-  const [poolName, setPoolName] = useState("Local NVMe Pool");
-  const [poolRegion, setPoolRegion] = useState("homelab");
-  const [poolZone, setPoolZone] = useState("lan");
+  const [editingPoolId, setEditingPoolId] = useState<string | null>(null);
+  const [poolId, setPoolId] = useState("");
+  const [poolName, setPoolName] = useState("");
+  const [poolRegion, setPoolRegion] = useState("");
+  const [poolZone, setPoolZone] = useState("");
   const [poolBackend, setPoolBackend] = useState("local-ext4");
   const [poolTotal, setPoolTotal] = useState(512);
 
@@ -429,10 +501,21 @@ export function StorageConsole({ canMutate }: { canMutate: boolean }) {
 
   const savePool = async (e: React.FormEvent) => {
     e.preventDefault();
+    const err = confirmSave(
+      "storage pool",
+      poolId,
+      (pools.data?.items ?? []).map((p) => p.id),
+      editingPoolId,
+    );
+    if (err) {
+      setFeedback(err);
+      return;
+    }
+    const id = poolId.trim();
     const res = await adminCloudRequest("storage/pools", {
       method: "POST",
       body: {
-        id: poolId.trim(),
+        id,
         name: poolName.trim(),
         region: poolRegion.trim(),
         zone: poolZone.trim(),
@@ -443,7 +526,12 @@ export function StorageConsole({ canMutate }: { canMutate: boolean }) {
         status: "healthy",
       },
     });
-    setFeedback(res.ok ? `Saved storage pool ${poolId}` : res.error);
+    setFeedback(res.ok ? `Saved storage pool ${id}` : res.error);
+    if (res.ok) {
+      setEditingPoolId(null);
+      setPoolId("");
+      setPoolName("");
+    }
     void qc.invalidateQueries({ queryKey: ["admin-cloud", "storage-pools"] });
   };
 
@@ -730,6 +818,10 @@ export function StorageConsole({ canMutate }: { canMutate: boolean }) {
             message={pools.data?.unavailable ?? null}
             onRefresh={() => void pools.refetch()}
           />
+          {!pools.data?.unavailable &&
+            (pools.data?.items ?? []).length === 0 && (
+              <Notice message="No storage pools registered yet. Register at least one healthy storage pool so members can create persistent volumes." />
+            )}
           {canMutate && (
             <form className="cp-form" onSubmit={(e) => void savePool(e)}>
               <div className="cp-field">
@@ -737,6 +829,8 @@ export function StorageConsole({ canMutate }: { canMutate: boolean }) {
                 <input
                   id="sp-id"
                   value={poolId}
+                  placeholder="e.g. local-nvme-01"
+                  readOnly={editingPoolId !== null}
                   onChange={(e) => setPoolId(e.target.value)}
                   required
                 />
@@ -746,6 +840,7 @@ export function StorageConsole({ canMutate }: { canMutate: boolean }) {
                 <input
                   id="sp-name"
                   value={poolName}
+                  placeholder="e.g. Local NVMe Pool"
                   onChange={(e) => setPoolName(e.target.value)}
                   required
                 />
@@ -755,6 +850,7 @@ export function StorageConsole({ canMutate }: { canMutate: boolean }) {
                 <input
                   id="sp-region"
                   value={poolRegion}
+                  placeholder="e.g. homelab"
                   onChange={(e) => setPoolRegion(e.target.value)}
                   required
                 />
@@ -764,6 +860,7 @@ export function StorageConsole({ canMutate }: { canMutate: boolean }) {
                 <input
                   id="sp-zone"
                   value={poolZone}
+                  placeholder="e.g. lan"
                   onChange={(e) => setPoolZone(e.target.value)}
                   required
                 />
@@ -792,8 +889,21 @@ export function StorageConsole({ canMutate }: { canMutate: boolean }) {
               </div>
               <button className="primary" type="submit">
                 <Plus />
-                Save Pool
+                {editingPoolId ? `Update ${editingPoolId}` : "Create Pool"}
               </button>
+              {editingPoolId && (
+                <button
+                  type="button"
+                  className="cp-btn-sm"
+                  onClick={() => {
+                    setEditingPoolId(null);
+                    setPoolId("");
+                    setPoolName("");
+                  }}
+                >
+                  Cancel edit
+                </button>
+              )}
             </form>
           )}
           <div className="cp-table-wrap">
@@ -805,12 +915,13 @@ export function StorageConsole({ canMutate }: { canMutate: boolean }) {
                   <th>Backend</th>
                   <th>Used / Total</th>
                   <th>Status</th>
+                  <th>Action</th>
                 </tr>
               </thead>
               <tbody>
                 {(pools.data?.items ?? []).length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="cp-meta">
+                    <td colSpan={6} className="cp-meta">
                       No storage pools configured yet.
                     </td>
                   </tr>
@@ -834,6 +945,27 @@ export function StorageConsole({ canMutate }: { canMutate: boolean }) {
                         >
                           {p.status}
                         </span>
+                      </td>
+                      <td>
+                        {canMutate ? (
+                          <button
+                            className="cp-btn-sm"
+                            onClick={() => {
+                              setEditingPoolId(p.id);
+                              setPoolId(p.id);
+                              setPoolName(p.name);
+                              setPoolRegion(p.region);
+                              setPoolZone(p.zone);
+                              setPoolBackend(p.backend);
+                              setPoolTotal(p.total_gib);
+                            }}
+                          >
+                            <Pencil />
+                            Edit
+                          </button>
+                        ) : (
+                          "—"
+                        )}
                       </td>
                     </tr>
                   ))
@@ -982,22 +1114,21 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
     "meshes" | "ingress" | "services" | "egress" | "wireguard"
   >("meshes");
   const [feedback, setFeedback] = useState<string | null>(null);
-  const [egId, setEgId] = useState("dev-egress");
-  const [egName, setEgName] = useState("Developer Allowlist");
+  const [editingEgId, setEditingEgId] = useState<string | null>(null);
+  const [egId, setEgId] = useState("");
+  const [egName, setEgName] = useState("");
   const [egMode, setEgMode] = useState("allowlist");
-  const [egDomains, setEgDomains] = useState(
-    "github.com, crates.io, registry.npmjs.org",
-  );
+  const [egDomains, setEgDomains] = useState("");
   // WireGuard Mesh form + bootstrap/sync state
   const [wgSubnet, setWgSubnet] = useState("10.90.0");
   const [wgPort, setWgPort] = useState(51820);
-  const [wgHost, setWgHost] = useState("bitop-coder-01-lan");
-  const [wgRegion, setWgRegion] = useState("homelab");
-  const [wgZone, setWgZone] = useState("lan");
-  const [wgPool, setWgPool] = useState("coders");
+  const [wgHost, setWgHost] = useState("");
+  const [wgRegion, setWgRegion] = useState("");
+  const [wgZone, setWgZone] = useState("");
+  const [wgPool, setWgPool] = useState("");
   const [wgPubkey, setWgPubkey] = useState("");
-  const [wgMeshIp, setWgMeshIp] = useState("10.90.0.1");
-  const [wgEndpoint, setWgEndpoint] = useState("10.10.10.15:51820");
+  const [wgMeshIp, setWgMeshIp] = useState("");
+  const [wgEndpoint, setWgEndpoint] = useState("");
   const [wgDirect, setWgDirect] = useState(true);
   const [wgConfigView, setWgConfigView] = useState<{
     host: string;
@@ -1005,16 +1136,19 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
   } | null>(null);
   const [wgBusy, setWgBusy] = useState(false);
   // Project Mesh form state
-  const [meshId, setMeshId] = useState("homelab-mesh");
-  const [meshName, setMeshName] = useState("Homelab Private Mesh");
-  const [meshOwner, setMeshOwner] = useState("nick-work");
+  const [editingMeshId, setEditingMeshId] = useState<string | null>(null);
+  const [meshId, setMeshId] = useState("");
+  const [meshName, setMeshName] = useState("");
+  const [meshOwner, setMeshOwner] = useState("");
   // Ingress form state
-  const [ingId, setIngId] = useState("app-route");
-  const [ingHost, setIngHost] = useState("app.cells.bitop.dev");
+  const [editingIngId, setEditingIngId] = useState<string | null>(null);
+  const [ingId, setIngId] = useState("");
+  const [ingHost, setIngHost] = useState("");
   const [ingPath, setIngPath] = useState("/");
-  const [ingSvcId, setIngSvcId] = useState("app-svc");
+  const [ingProjectId, setIngProjectId] = useState("");
+  const [ingSvcId, setIngSvcId] = useState("");
   const [ingPort, setIngPort] = useState(8080);
-  const [ingOwner, setIngOwner] = useState("nick-work");
+  const [ingOwner, setIngOwner] = useState("");
   const [ingTls, setIngTls] = useState("auto_acme");
   const [ingAuth, setIngAuth] = useState("portal_oidc");
 
@@ -1042,6 +1176,17 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
 
   const saveEgress = async (e: React.FormEvent) => {
     e.preventDefault();
+    const err = confirmSave(
+      "egress policy",
+      egId,
+      (egress.data?.items ?? []).map((p) => p.id),
+      editingEgId,
+    );
+    if (err) {
+      setFeedback(err);
+      return;
+    }
+    const id = egId.trim();
     const domains = egDomains
       .split(",")
       .map((s) => s.trim())
@@ -1049,7 +1194,7 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
     const res = await adminCloudRequest("network/egress", {
       method: "POST",
       body: {
-        id: egId.trim(),
+        id,
         name: egName.trim(),
         description: "Managed from Admin Console",
         mode: egMode,
@@ -1060,7 +1205,13 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
         updated_at: Math.floor(Date.now() / 1000),
       },
     });
-    setFeedback(res.ok ? `Saved egress policy ${egId}` : res.error);
+    setFeedback(res.ok ? `Saved egress policy ${id}` : res.error);
+    if (res.ok) {
+      setEditingEgId(null);
+      setEgId("");
+      setEgName("");
+      setEgDomains("");
+    }
     void qc.invalidateQueries({ queryKey: ["admin-cloud", "net-egress"] });
   };
 
@@ -1125,10 +1276,21 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
 
   const saveWgPeer = async (e: React.FormEvent) => {
     e.preventDefault();
+    const err = confirmSave(
+      "WireGuard peer",
+      wgHost,
+      (peers.data?.items ?? []).map((p) => p.host),
+      null,
+    );
+    if (err) {
+      setFeedback(err);
+      return;
+    }
+    const host = wgHost.trim();
     const ip = wgMeshIp.trim();
     const cidr = ip.includes(":") ? `${ip}/128` : `${ip}/32`;
     const body: Record<string, unknown> = {
-      host: wgHost.trim(),
+      host,
       region: wgRegion.trim(),
       zone: wgZone.trim(),
       pool: wgPool.trim(),
@@ -1146,7 +1308,13 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
       method: "POST",
       body,
     });
-    setFeedback(res.ok ? `Saved WireGuard peer ${wgHost}` : res.error);
+    setFeedback(res.ok ? `Saved WireGuard peer ${host}` : res.error);
+    if (res.ok) {
+      setWgHost("");
+      setWgPubkey("");
+      setWgMeshIp("");
+      setWgEndpoint("");
+    }
     void qc.invalidateQueries({ queryKey: ["admin-cloud", "net-wg"] });
   };
 
@@ -1172,10 +1340,21 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
 
   const saveMesh = async (e: React.FormEvent) => {
     e.preventDefault();
+    const err = confirmSave(
+      "project mesh",
+      meshId,
+      (meshes.data?.items ?? []).map((m) => m.project_id),
+      editingMeshId,
+    );
+    if (err) {
+      setFeedback(err);
+      return;
+    }
+    const id = meshId.trim();
     const res = await adminCloudRequest("network/meshes", {
       method: "POST",
       body: {
-        project_id: meshId.trim(),
+        project_id: id,
         name: meshName.trim(),
         owner: meshOwner.trim(),
         member_cells: [],
@@ -1184,7 +1363,13 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
         updated_at: Math.floor(Date.now() / 1000),
       },
     });
-    setFeedback(res.ok ? `Saved project mesh ${meshId}` : res.error);
+    setFeedback(res.ok ? `Saved project mesh ${id}` : res.error);
+    if (res.ok) {
+      setEditingMeshId(null);
+      setMeshId("");
+      setMeshName("");
+      setMeshOwner("");
+    }
     void qc.invalidateQueries({ queryKey: ["admin-cloud", "net-meshes"] });
   };
 
@@ -1198,13 +1383,25 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
 
   const saveIngress = async (e: React.FormEvent) => {
     e.preventDefault();
+    const err = confirmSave(
+      "ingress route",
+      ingId,
+      (ingress.data?.items ?? []).map((r) => r.id),
+      editingIngId,
+    );
+    if (err) {
+      setFeedback(err);
+      return;
+    }
+    const id = ingId.trim();
     const res = await adminCloudRequest("ingress", {
       method: "POST",
       body: {
-        id: ingId.trim(),
+        id,
         hostname: ingHost.trim(),
         path_prefix: ingPath.trim() || "/",
-        project_id: meshId.trim() || "homelab-mesh",
+        project_id:
+          ingProjectId.trim() || meshes.data?.items[0]?.project_id || "",
         owner: ingOwner.trim(),
         target_service_id: ingSvcId.trim(),
         target_port: ingPort,
@@ -1217,6 +1414,13 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
       },
     });
     setFeedback(res.ok ? `Saved ingress route ${ingHost}` : res.error);
+    if (res.ok) {
+      setEditingIngId(null);
+      setIngId("");
+      setIngHost("");
+      setIngSvcId("");
+      setIngOwner("");
+    }
     void qc.invalidateQueries({ queryKey: ["admin-cloud", "net-ingress"] });
   };
 
@@ -1315,6 +1519,8 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
                 <input
                   id="mesh-id"
                   value={meshId}
+                  placeholder="e.g. homelab-mesh"
+                  readOnly={editingMeshId !== null}
                   onChange={(e) => setMeshId(e.target.value)}
                   required
                 />
@@ -1324,6 +1530,7 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
                 <input
                   id="mesh-name"
                   value={meshName}
+                  placeholder="e.g. Homelab Private Mesh"
                   onChange={(e) => setMeshName(e.target.value)}
                   required
                 />
@@ -1333,14 +1540,29 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
                 <input
                   id="mesh-owner"
                   value={meshOwner}
+                  placeholder="e.g. nick-work"
                   onChange={(e) => setMeshOwner(e.target.value)}
                   required
                 />
               </div>
               <button className="primary" type="submit">
                 <Plus />
-                Create Mesh
+                {editingMeshId ? `Update ${editingMeshId}` : "Create Mesh"}
               </button>
+              {editingMeshId && (
+                <button
+                  type="button"
+                  className="cp-btn-sm"
+                  onClick={() => {
+                    setEditingMeshId(null);
+                    setMeshId("");
+                    setMeshName("");
+                    setMeshOwner("");
+                  }}
+                >
+                  Cancel edit
+                </button>
+              )}
             </form>
           )}
           <div className="cp-table-wrap">
@@ -1379,13 +1601,27 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
                       </td>
                       <td>
                         {canMutate ? (
-                          <button
-                            className="cp-btn-sm cp-btn-danger"
-                            onClick={() => void deleteMesh(m.project_id)}
-                          >
-                            <Trash2 />
-                            Delete
-                          </button>
+                          <div className="cp-actions">
+                            <button
+                              className="cp-btn-sm"
+                              onClick={() => {
+                                setEditingMeshId(m.project_id);
+                                setMeshId(m.project_id);
+                                setMeshName(m.name);
+                                setMeshOwner(m.owner);
+                              }}
+                            >
+                              <Pencil />
+                              Edit
+                            </button>
+                            <button
+                              className="cp-btn-sm cp-btn-danger"
+                              onClick={() => void deleteMesh(m.project_id)}
+                            >
+                              <Trash2 />
+                              Delete
+                            </button>
+                          </div>
                         ) : (
                           "—"
                         )}
@@ -1412,6 +1648,8 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
                 <input
                   id="eg-id"
                   value={egId}
+                  placeholder="e.g. dev-egress"
+                  readOnly={editingEgId !== null}
                   onChange={(e) => setEgId(e.target.value)}
                   required
                 />
@@ -1421,6 +1659,7 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
                 <input
                   id="eg-name"
                   value={egName}
+                  placeholder="e.g. Developer Allowlist"
                   onChange={(e) => setEgName(e.target.value)}
                   required
                 />
@@ -1444,13 +1683,28 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
                 <input
                   id="eg-domains"
                   value={egDomains}
+                  placeholder="github.com, crates.io, registry.npmjs.org"
                   onChange={(e) => setEgDomains(e.target.value)}
                 />
               </div>
               <button className="primary" type="submit">
                 <Plus />
-                Save Policy
+                {editingEgId ? `Update ${editingEgId}` : "Create Policy"}
               </button>
+              {editingEgId && (
+                <button
+                  type="button"
+                  className="cp-btn-sm"
+                  onClick={() => {
+                    setEditingEgId(null);
+                    setEgId("");
+                    setEgName("");
+                    setEgDomains("");
+                  }}
+                >
+                  Cancel edit
+                </button>
+              )}
             </form>
           )}
           <div className="cp-table-wrap">
@@ -1487,13 +1741,28 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
                       <td>{p.block_private_cidrs ? "Blocked" : "Custom"}</td>
                       <td>
                         {canMutate ? (
-                          <button
-                            className="cp-btn-sm cp-btn-danger"
-                            onClick={() => void deleteEgress(p.id)}
-                          >
-                            <Trash2 />
-                            Delete
-                          </button>
+                          <div className="cp-actions">
+                            <button
+                              className="cp-btn-sm"
+                              onClick={() => {
+                                setEditingEgId(p.id);
+                                setEgId(p.id);
+                                setEgName(p.name);
+                                setEgMode(p.mode);
+                                setEgDomains(p.allowed_domains.join(", "));
+                              }}
+                            >
+                              <Pencil />
+                              Edit
+                            </button>
+                            <button
+                              className="cp-btn-sm cp-btn-danger"
+                              onClick={() => void deleteEgress(p.id)}
+                            >
+                              <Trash2 />
+                              Delete
+                            </button>
+                          </div>
                         ) : (
                           "—"
                         )}
@@ -1520,6 +1789,7 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
                 <input
                   id="ing-id"
                   value={ingId}
+                  placeholder="e.g. app-route"
                   onChange={(e) => setIngId(e.target.value)}
                   required
                 />
@@ -1529,6 +1799,7 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
                 <input
                   id="ing-host"
                   value={ingHost}
+                  placeholder="e.g. app.cells.bitop.dev"
                   onChange={(e) => setIngHost(e.target.value)}
                   required
                 />
@@ -1538,14 +1809,31 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
                 <input
                   id="ing-path"
                   value={ingPath}
+                  placeholder="/"
                   onChange={(e) => setIngPath(e.target.value)}
                 />
+              </div>
+              <div className="cp-field">
+                <label htmlFor="ing-proj">Project Mesh</label>
+                <select
+                  id="ing-proj"
+                  value={ingProjectId}
+                  onChange={(e) => setIngProjectId(e.target.value)}
+                >
+                  <option value="">Select project…</option>
+                  {(meshes.data?.items ?? []).map((m) => (
+                    <option key={m.project_id} value={m.project_id}>
+                      {m.name} ({m.project_id})
+                    </option>
+                  ))}
+                </select>
               </div>
               <div className="cp-field">
                 <label htmlFor="ing-svc">Target Service ID</label>
                 <input
                   id="ing-svc"
                   value={ingSvcId}
+                  placeholder="e.g. app-svc"
                   onChange={(e) => setIngSvcId(e.target.value)}
                   required
                 />
@@ -1566,6 +1854,7 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
                 <input
                   id="ing-owner"
                   value={ingOwner}
+                  placeholder="e.g. nick-work"
                   onChange={(e) => setIngOwner(e.target.value)}
                   required
                 />
@@ -1972,14 +2261,13 @@ export function CatalogConsole({ canMutate }: { canMutate: boolean }) {
   const qc = useQueryClient();
   const [tab, setTab] = useState<"images" | "templates">("images");
   const [feedback, setFeedback] = useState<string | null>(null);
-  const [imgId, setImgId] = useState("ubuntu-24-04-ct");
-  const [imgName, setImgName] = useState("Ubuntu 24.04 Container");
-  const [imgRuntime, setImgRuntime] = useState("container");
+  const [editingImgId, setEditingImgId] = useState<string | null>(null);
+  const [imgId, setImgId] = useState("");
+  const [imgName, setImgName] = useState("");
+  const [imgRuntime, setImgRuntime] = useState("microvm");
   const [imgArch, setImgArch] = useState("amd64");
-  const [imgRef, setImgRef] = useState(
-    "oci://ghcr.io/bitop-cells/ubuntu-24.04",
-  );
-  const [imgDigest, setImgDigest] = useState("sha256:" + "0".repeat(64));
+  const [imgRef, setImgRef] = useState("");
+  const [imgDigest, setImgDigest] = useState("");
 
   const images = useCloudList<ImageRow>("cat-images", "images", "images");
   const templates = useCloudList<TemplateRow>(
@@ -1988,18 +2276,30 @@ export function CatalogConsole({ canMutate }: { canMutate: boolean }) {
     "templates",
   );
 
-  const [tplId, setTplId] = useState("ubuntu-dev");
-  const [tplName, setTplName] = useState("Ubuntu 24.04 Dev");
-  const [tplImageId, setTplImageId] = useState("ubuntu-2404");
+  const [editingTplId, setEditingTplId] = useState<string | null>(null);
+  const [tplId, setTplId] = useState("");
+  const [tplName, setTplName] = useState("");
+  const [tplImageId, setTplImageId] = useState("");
   const [tplRuntime, setTplRuntime] = useState("microvm");
   const [tplArch, setTplArch] = useState("amd64");
 
   const saveImage = async (e: React.FormEvent) => {
     e.preventDefault();
+    const err = confirmSave(
+      "catalog image",
+      imgId,
+      (images.data?.items ?? []).map((i) => i.id),
+      editingImgId,
+    );
+    if (err) {
+      setFeedback(err);
+      return;
+    }
+    const id = imgId.trim();
     const res = await adminCloudRequest("images", {
       method: "POST",
       body: {
-        id: imgId.trim(),
+        id,
         name: imgName.trim(),
         runtime: imgRuntime,
         kind: "base",
@@ -2015,16 +2315,38 @@ export function CatalogConsole({ canMutate }: { canMutate: boolean }) {
         description: "Registered from Admin Console",
       },
     });
-    setFeedback(res.ok ? `Saved image ${imgId}` : res.error);
+    setFeedback(res.ok ? `Saved image ${id}` : res.error);
+    if (res.ok) {
+      setEditingImgId(null);
+      setImgId("");
+      setImgName("");
+      setImgRef("");
+      setImgDigest("");
+    }
     void qc.invalidateQueries({ queryKey: ["admin-cloud", "cat-images"] });
   };
 
   const saveTemplate = async (e: React.FormEvent) => {
     e.preventDefault();
+    const err = confirmSave(
+      "launch template",
+      tplId,
+      (templates.data?.items ?? []).map((t) => t.id),
+      editingTplId,
+    );
+    if (err) {
+      setFeedback(err);
+      return;
+    }
+    if (!tplImageId.trim()) {
+      setFeedback("Register and select a catalog image first.");
+      return;
+    }
+    const id = tplId.trim();
     const res = await adminCloudRequest("templates", {
       method: "POST",
       body: {
-        id: tplId.trim(),
+        id,
         name: tplName.trim(),
         description: "Global launch template from Admin Console",
         scope: "global",
@@ -2043,7 +2365,12 @@ export function CatalogConsole({ canMutate }: { canMutate: boolean }) {
         env_keys: [],
       },
     });
-    setFeedback(res.ok ? `Saved template ${tplId}` : res.error);
+    setFeedback(res.ok ? `Saved template ${id}` : res.error);
+    if (res.ok) {
+      setEditingTplId(null);
+      setTplId("");
+      setTplName("");
+    }
     void qc.invalidateQueries({ queryKey: ["admin-cloud", "cat-templates"] });
   };
 
@@ -2084,6 +2411,10 @@ export function CatalogConsole({ canMutate }: { canMutate: boolean }) {
             message={images.data?.unavailable ?? null}
             onRefresh={() => void images.refetch()}
           />
+          {!images.data?.unavailable &&
+            (images.data?.items ?? []).length === 0 && (
+              <Notice message="No dynamic catalog images registered yet. Register pinned images below so members can create templates in /work. (Built-in worker images like Ubuntu 24.04 and BusyBox remain available in the admin Create Cell dialog.)" />
+            )}
           {canMutate && (
             <form className="cp-form" onSubmit={(e) => void saveImage(e)}>
               <div className="cp-field">
@@ -2091,6 +2422,8 @@ export function CatalogConsole({ canMutate }: { canMutate: boolean }) {
                 <input
                   id="img-id"
                   value={imgId}
+                  placeholder="e.g. ubuntu-24-04"
+                  readOnly={editingImgId !== null}
                   onChange={(e) => setImgId(e.target.value)}
                   required
                 />
@@ -2100,6 +2433,7 @@ export function CatalogConsole({ canMutate }: { canMutate: boolean }) {
                 <input
                   id="img-name"
                   value={imgName}
+                  placeholder="e.g. Ubuntu 24.04"
                   onChange={(e) => setImgName(e.target.value)}
                   required
                 />
@@ -2127,10 +2461,11 @@ export function CatalogConsole({ canMutate }: { canMutate: boolean }) {
                 </select>
               </div>
               <div className="cp-field">
-                <label htmlFor="img-ref">Reference</label>
+                <label htmlFor="img-ref">Pinned Reference</label>
                 <input
                   id="img-ref"
                   value={imgRef}
+                  placeholder="e.g. oci://ghcr.io/bitop-cells/ubuntu-24.04"
                   onChange={(e) => setImgRef(e.target.value)}
                   required
                 />
@@ -2140,14 +2475,31 @@ export function CatalogConsole({ canMutate }: { canMutate: boolean }) {
                 <input
                   id="img-digest"
                   value={imgDigest}
+                  placeholder="sha256:<64 lowercase hex chars>"
+                  pattern="^sha256:[a-f0-9]{64}$"
                   onChange={(e) => setImgDigest(e.target.value)}
                   required
                 />
               </div>
               <button className="primary" type="submit">
                 <Plus />
-                Register Image
+                {editingImgId ? `Update ${editingImgId}` : "Register Image"}
               </button>
+              {editingImgId && (
+                <button
+                  type="button"
+                  className="cp-btn-sm"
+                  onClick={() => {
+                    setEditingImgId(null);
+                    setImgId("");
+                    setImgName("");
+                    setImgRef("");
+                    setImgDigest("");
+                  }}
+                >
+                  Cancel edit
+                </button>
+              )}
             </form>
           )}
           <div className="cp-table-wrap">
@@ -2223,6 +2575,8 @@ export function CatalogConsole({ canMutate }: { canMutate: boolean }) {
                 <input
                   id="cat-tpl-id"
                   value={tplId}
+                  placeholder="e.g. ubuntu-dev"
+                  readOnly={editingTplId !== null}
                   onChange={(e) => setTplId(e.target.value)}
                   required
                 />
@@ -2232,18 +2586,30 @@ export function CatalogConsole({ canMutate }: { canMutate: boolean }) {
                 <input
                   id="cat-tpl-name"
                   value={tplName}
+                  placeholder="e.g. Ubuntu 24.04 Dev"
                   onChange={(e) => setTplName(e.target.value)}
                   required
                 />
               </div>
               <div className="cp-field">
-                <label htmlFor="cat-tpl-img">Image ID</label>
-                <input
+                <label htmlFor="cat-tpl-img">Base Image</label>
+                <select
                   id="cat-tpl-img"
                   value={tplImageId}
                   onChange={(e) => setTplImageId(e.target.value)}
                   required
-                />
+                >
+                  <option value="">
+                    {(images.data?.items ?? []).length === 0
+                      ? "No catalog images registered"
+                      : "Select image…"}
+                  </option>
+                  {(images.data?.items ?? []).map((img) => (
+                    <option key={img.id} value={img.id}>
+                      {img.name} ({img.id} · {img.runtime}/{img.arch})
+                    </option>
+                  ))}
+                </select>
               </div>
               <div className="cp-field">
                 <label htmlFor="cat-tpl-rt">Runtime</label>
@@ -2401,22 +2767,27 @@ export function IdentityConsole({ canMutate }: { canMutate: boolean }) {
   const [feedback, setFeedback] = useState<string | null>(null);
 
   // Policy form
-  const [polId, setPolId] = useState("dev-default");
-  const [polName, setPolName] = useState("Default Developer Policy");
+  const [editingPolId, setEditingPolId] = useState<string | null>(null);
+  const [polId, setPolId] = useState("");
+  const [polName, setPolName] = useState("");
   const [polCells, setPolCells] = useState(4);
   const [polVcpu, setPolVcpu] = useState(4);
   const [polMem, setPolMem] = useState(8192);
   const [polLease, setPolLease] = useState(3600);
   const [polHuman, setPolHuman] = useState(true);
   const [polAgents, setPolAgents] = useState(true);
-  const [teamId, setTeamId] = useState("engineering");
-  const [teamName, setTeamName] = useState("Engineering");
+  const [editingTeamId, setEditingTeamId] = useState<string | null>(null);
+  const [teamId, setTeamId] = useState("");
+  const [teamName, setTeamName] = useState("");
   const [teamCells, setTeamCells] = useState(12);
-  const [userId, setUserId] = useState("nick-work");
-  const [userEmail, setUserEmail] = useState("nick@bitop.dev");
-  const [userDisplay, setUserDisplay] = useState("Nick");
+  const [teamPolicyId, setTeamPolicyId] = useState("");
+  const [editingUserId, setEditingUserId] = useState<string | null>(null);
+  const [userId, setUserId] = useState("");
+  const [userEmail, setUserEmail] = useState("");
+  const [userDisplay, setUserDisplay] = useState("");
   const [userRole, setUserRole] = useState("member");
   const [userMaxAgents, setUserMaxAgents] = useState(4);
+  const [userPolicyId, setUserPolicyId] = useState("");
 
   const policies = useCloudList<PolicyRow>(
     "cp-policies",
@@ -2430,10 +2801,21 @@ export function IdentityConsole({ canMutate }: { canMutate: boolean }) {
 
   const savePolicy = async (e: React.FormEvent) => {
     e.preventDefault();
+    const err = confirmSave(
+      "platform policy",
+      polId,
+      (policies.data?.items ?? []).map((p) => p.id),
+      editingPolId,
+    );
+    if (err) {
+      setFeedback(err);
+      return;
+    }
+    const id = polId.trim();
     const res = await adminCloudRequest("policies", {
       method: "POST",
       body: {
-        id: polId.trim(),
+        id,
         name: polName.trim(),
         description: "Platform policy managed in Admin Console",
         allowed_isolations: ["microvm", "container"],
@@ -2452,7 +2834,12 @@ export function IdentityConsole({ canMutate }: { canMutate: boolean }) {
         updated_at: 0,
       },
     });
-    setFeedback(res.ok ? `Saved policy ${polId}` : res.error);
+    setFeedback(res.ok ? `Saved policy ${id}` : res.error);
+    if (res.ok) {
+      setEditingPolId(null);
+      setPolId("");
+      setPolName("");
+    }
     void qc.invalidateQueries({ queryKey: ["admin-cloud", "cp-policies"] });
   };
 
@@ -2464,43 +2851,78 @@ export function IdentityConsole({ canMutate }: { canMutate: boolean }) {
 
   const saveTeam = async (e: React.FormEvent) => {
     e.preventDefault();
+    const err = confirmSave(
+      "team",
+      teamId,
+      (teams.data?.items ?? []).map((t) => t.id),
+      editingTeamId,
+    );
+    if (err) {
+      setFeedback(err);
+      return;
+    }
+    const id = teamId.trim();
     const res = await adminCloudRequest("teams", {
       method: "POST",
       body: {
-        id: teamId.trim(),
+        id,
         name: teamName.trim(),
         description: "Team managed from Admin Console",
         max_cells: Number(teamCells),
         max_vcpu: 16,
         max_memory_mib: 32768,
         max_storage_gib: 256,
-        default_policy_id: polId.trim() || null,
+        default_policy_id: teamPolicyId.trim() || null,
         created_at: 0,
         updated_at: 0,
       },
     });
-    setFeedback(res.ok ? `Saved team ${teamId}` : res.error);
+    setFeedback(res.ok ? `Saved team ${id}` : res.error);
+    if (res.ok) {
+      setEditingTeamId(null);
+      setTeamId("");
+      setTeamName("");
+      setTeamPolicyId("");
+    }
     void qc.invalidateQueries({ queryKey: ["admin-cloud", "cp-teams"] });
   };
 
   const saveUser = async (e: React.FormEvent) => {
     e.preventDefault();
+    const err = confirmSave(
+      "user",
+      userId,
+      (users.data?.items ?? []).map((u) => u.id),
+      editingUserId,
+    );
+    if (err) {
+      setFeedback(err);
+      return;
+    }
+    const id = userId.trim();
     const res = await adminCloudRequest("users", {
       method: "POST",
       body: {
-        id: userId.trim(),
+        id,
         email: userEmail.trim(),
         display_name: userDisplay.trim(),
         role: userRole,
         team_ids: [],
-        policy_id: polId.trim() || null,
+        policy_id: userPolicyId.trim() || null,
         max_agents: Number(userMaxAgents),
         enabled: true,
         created_at: 0,
         updated_at: 0,
       },
     });
-    setFeedback(res.ok ? `Saved user ${userId}` : res.error);
+    setFeedback(res.ok ? `Saved user ${id}` : res.error);
+    if (res.ok) {
+      setEditingUserId(null);
+      setUserId("");
+      setUserEmail("");
+      setUserDisplay("");
+      setUserPolicyId("");
+    }
     void qc.invalidateQueries({ queryKey: ["admin-cloud", "cp-users"] });
   };
 
@@ -2593,6 +3015,8 @@ export function IdentityConsole({ canMutate }: { canMutate: boolean }) {
                 <input
                   id="pol-id"
                   value={polId}
+                  placeholder="e.g. dev-default"
+                  readOnly={editingPolId !== null}
                   onChange={(e) => setPolId(e.target.value)}
                   required
                 />
@@ -2602,6 +3026,7 @@ export function IdentityConsole({ canMutate }: { canMutate: boolean }) {
                 <input
                   id="pol-name"
                   value={polName}
+                  placeholder="e.g. Default Developer Policy"
                   onChange={(e) => setPolName(e.target.value)}
                   required
                 />
@@ -2666,8 +3091,21 @@ export function IdentityConsole({ canMutate }: { canMutate: boolean }) {
               </label>
               <button className="primary" type="submit">
                 <Plus />
-                Save Policy
+                {editingPolId ? `Update ${editingPolId}` : "Create Policy"}
               </button>
+              {editingPolId && (
+                <button
+                  type="button"
+                  className="cp-btn-sm"
+                  onClick={() => {
+                    setEditingPolId(null);
+                    setPolId("");
+                    setPolName("");
+                  }}
+                >
+                  Cancel edit
+                </button>
+              )}
             </form>
           )}
           <div className="cp-table-wrap">
@@ -2710,15 +3148,34 @@ export function IdentityConsole({ canMutate }: { canMutate: boolean }) {
                       </td>
                       <td>
                         {canMutate ? (
-                          <button
-                            className="cp-btn-sm cp-btn-danger"
-                            onClick={() =>
-                              void deleteResource("policies", p.id)
-                            }
-                          >
-                            <Trash2 />
-                            Delete
-                          </button>
+                          <div className="cp-actions">
+                            <button
+                              className="cp-btn-sm"
+                              onClick={() => {
+                                setEditingPolId(p.id);
+                                setPolId(p.id);
+                                setPolName(p.name);
+                                setPolCells(p.max_cells_per_owner);
+                                setPolVcpu(p.max_vcpu_per_cell);
+                                setPolMem(p.max_memory_mib_per_cell);
+                                setPolLease(p.max_lease_seconds);
+                                setPolHuman(p.allow_human_direct_launch);
+                                setPolAgents(p.allow_self_service_agents);
+                              }}
+                            >
+                              <Pencil />
+                              Edit
+                            </button>
+                            <button
+                              className="cp-btn-sm cp-btn-danger"
+                              onClick={() =>
+                                void deleteResource("policies", p.id)
+                              }
+                            >
+                              <Trash2 />
+                              Delete
+                            </button>
+                          </div>
                         ) : (
                           "—"
                         )}
@@ -2741,6 +3198,8 @@ export function IdentityConsole({ canMutate }: { canMutate: boolean }) {
                 <input
                   id="tm-id"
                   value={teamId}
+                  placeholder="e.g. engineering"
+                  readOnly={editingTeamId !== null}
                   onChange={(e) => setTeamId(e.target.value)}
                   required
                 />
@@ -2750,6 +3209,7 @@ export function IdentityConsole({ canMutate }: { canMutate: boolean }) {
                 <input
                   id="tm-name"
                   value={teamName}
+                  placeholder="e.g. Engineering"
                   onChange={(e) => setTeamName(e.target.value)}
                   required
                 />
@@ -2764,10 +3224,39 @@ export function IdentityConsole({ canMutate }: { canMutate: boolean }) {
                   onChange={(e) => setTeamCells(Number(e.target.value))}
                 />
               </div>
+              <div className="cp-field">
+                <label htmlFor="tm-policy">Default Policy</label>
+                <select
+                  id="tm-policy"
+                  value={teamPolicyId}
+                  onChange={(e) => setTeamPolicyId(e.target.value)}
+                >
+                  <option value="">None</option>
+                  {(policies.data?.items ?? []).map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} ({p.id})
+                    </option>
+                  ))}
+                </select>
+              </div>
               <button className="primary" type="submit">
                 <Plus />
-                Save Team
+                {editingTeamId ? `Update ${editingTeamId}` : "Create Team"}
               </button>
+              {editingTeamId && (
+                <button
+                  type="button"
+                  className="cp-btn-sm"
+                  onClick={() => {
+                    setEditingTeamId(null);
+                    setTeamId("");
+                    setTeamName("");
+                    setTeamPolicyId("");
+                  }}
+                >
+                  Cancel edit
+                </button>
+              )}
             </form>
           )}
           <div className="cp-table-wrap">
@@ -2811,6 +3300,9 @@ export function IdentityConsole({ canMutate }: { canMutate: boolean }) {
 
       {tab === "users" && (
         <>
+          {(users.data?.items ?? []).length === 0 && (
+            <Notice message="No dynamic user records yet. Add portal members below and assign a platform policy so they can create self-service agents, volumes, and templates in /work." />
+          )}
           {canMutate && (
             <form className="cp-form" onSubmit={(e) => void saveUser(e)}>
               <div className="cp-field">
@@ -2818,6 +3310,8 @@ export function IdentityConsole({ canMutate }: { canMutate: boolean }) {
                 <input
                   id="usr-id"
                   value={userId}
+                  placeholder="e.g. nick-work"
+                  readOnly={editingUserId !== null}
                   onChange={(e) => setUserId(e.target.value)}
                   required
                 />
@@ -2828,6 +3322,7 @@ export function IdentityConsole({ canMutate }: { canMutate: boolean }) {
                   id="usr-email"
                   type="email"
                   value={userEmail}
+                  placeholder="e.g. nick@bitop.dev"
                   onChange={(e) => setUserEmail(e.target.value)}
                   required
                 />
@@ -2837,6 +3332,7 @@ export function IdentityConsole({ canMutate }: { canMutate: boolean }) {
                 <input
                   id="usr-name"
                   value={userDisplay}
+                  placeholder="e.g. Nick"
                   onChange={(e) => setUserDisplay(e.target.value)}
                   required
                 />
@@ -2855,6 +3351,21 @@ export function IdentityConsole({ canMutate }: { canMutate: boolean }) {
                 </select>
               </div>
               <div className="cp-field">
+                <label htmlFor="usr-policy">Assigned Policy</label>
+                <select
+                  id="usr-policy"
+                  value={userPolicyId}
+                  onChange={(e) => setUserPolicyId(e.target.value)}
+                >
+                  <option value="">None</option>
+                  {(policies.data?.items ?? []).map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} ({p.id})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="cp-field">
                 <label htmlFor="usr-agents">Max Agents</label>
                 <input
                   id="usr-agents"
@@ -2867,8 +3378,23 @@ export function IdentityConsole({ canMutate }: { canMutate: boolean }) {
               </div>
               <button className="primary" type="submit">
                 <Plus />
-                Save User
+                {editingUserId ? `Update ${editingUserId}` : "Create User"}
               </button>
+              {editingUserId && (
+                <button
+                  type="button"
+                  className="cp-btn-sm"
+                  onClick={() => {
+                    setEditingUserId(null);
+                    setUserId("");
+                    setUserEmail("");
+                    setUserDisplay("");
+                    setUserPolicyId("");
+                  }}
+                >
+                  Cancel edit
+                </button>
+              )}
             </form>
           )}
           <div className="cp-table-wrap">

@@ -76,8 +76,9 @@ trait Tasks: Send + Sync {
         &self,
         _method: Method,
         _path: &str,
+        _idempotency_key: Option<&str>,
         _body: Vec<u8>,
-    ) -> Result<Value, StatusCode> {
+    ) -> Result<(StatusCode, Value), StatusCode> {
         Err(StatusCode::SERVICE_UNAVAILABLE)
     }
     #[cfg(feature = "member")]
@@ -128,7 +129,13 @@ impl Tasks for Remote {
                 _ => StatusCode::BAD_GATEWAY,
             })
     }
-    async fn cloud(&self, method: Method, path: &str, body: Vec<u8>) -> Result<Value, StatusCode> {
+    async fn cloud(
+        &self,
+        method: Method,
+        path: &str,
+        idempotency_key: Option<&str>,
+        body: Vec<u8>,
+    ) -> Result<(StatusCode, Value), StatusCode> {
         let mut builder = hyper::Request::builder()
             .method(method)
             .uri(path)
@@ -136,19 +143,13 @@ impl Tasks for Remote {
         if !body.is_empty() {
             builder = builder.header("content-type", "application/json");
         }
+        if let Some(key) = idempotency_key {
+            builder = builder.header("idempotency-key", key);
+        }
         let request = builder
             .body(Full::new(Bytes::from(body)))
             .map_err(|_| StatusCode::BAD_REQUEST)?;
-        self.send(request, 15)
-            .await
-            .map_err(|status| match status.as_u16() {
-                400 => StatusCode::BAD_REQUEST,
-                401 | 403 => StatusCode::FORBIDDEN,
-                404 => StatusCode::NOT_FOUND,
-                409 => StatusCode::CONFLICT,
-                503 | 504 => status,
-                _ => StatusCode::BAD_GATEWAY,
-            })
+        self.send_json_response(request, 15).await
     }
     #[cfg(feature = "previews")]
     async fn open_preview(&self, preview_id: &str) -> Result<Value, StatusCode> {
@@ -465,8 +466,29 @@ fn router(app: Shared, dist: PathBuf) -> Router {
                 .post(cloud::workspace_proxy)
                 .delete(cloud::workspace_proxy),
         )
+        .fallback(not_found)
         .layer(middleware::from_fn_with_state(app.clone(), protect))
         .with_state(app)
+}
+
+async fn not_found(req: axum::extract::Request) -> Response {
+    let is_browser_get = req.method() == Method::GET
+        && !req.uri().path().starts_with("/api/")
+        && req
+            .headers()
+            .get(axum::http::header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("text/html"));
+    if !is_browser_get {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let html = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Page not found · Bitop Cells</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#090d16;color:#e5edf7;font-family:system-ui,-apple-system,sans-serif}.card{max-width:420px;padding:28px;border-radius:12px;border:1px solid #223047;background:#101726;text-align:center}h1{margin:0 0 8px;font-size:20px}p{margin:0 0 20px;color:#9bb0cb;font-size:14px;line-height:1.5}a{display:inline-block;padding:9px 16px;border-radius:8px;background:#3b82f6;color:#fff;text-decoration:none;font-weight:600;font-size:14px}a:hover{background:#2563eb}</style></head><body><main class="card"><h1>Page not found</h1><p>The page you requested does not exist on this Bitop Cells portal.</p><a href="/work">Return to My work</a></main></body></html>"#;
+    (
+        StatusCode::NOT_FOUND,
+        [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        html,
+    )
+        .into_response()
 }
 
 // Only immutable, regular build output may be served. A symlink within

@@ -151,7 +151,12 @@ function App({ me }: { me: Account }) {
     void info.refetch();
     if (direct) void status.refetch();
   };
-  const { send, blocked, feedback } = useManagement(me, refresh);
+  const { send, blocked, feedback, clearSettled } = useManagement(me, refresh);
+  useEffect(() => {
+    clearSettled();
+    // Only clear settled feedback when switching top-level views.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page]);
   // Keep the direct response out of fleet totals, inventory and creation.
   const detail =
     direct && data && status.data?.id === id && !status.isError

@@ -134,6 +134,7 @@ pub(super) fn workspace_controller_path(method: &Method, rest: &str) -> Option<S
 
         // Personal storage (RC63 / RC72)
         (&Method::GET, ["storage"]) => Some("/v1/workspace/storage".into()),
+        (&Method::GET, ["storage", "pools"]) => Some("/v1/workspace/storage/pools".into()),
         (
             &Method::GET | &Method::POST,
             ["storage", kind @ ("volumes" | "snapshots" | "caches")],
@@ -170,43 +171,82 @@ pub(super) fn workspace_controller_path(method: &Method, rest: &str) -> Option<S
     }
 }
 
+type CloudReply = (StatusCode, Json<Value>);
+
+fn cloud_err(status: StatusCode, msg: &str) -> CloudReply {
+    (status, Json(json!({ "error": msg })))
+}
+
+fn status_message(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::BAD_REQUEST => "Invalid request",
+        StatusCode::UNAUTHORIZED => "Session expired. Please sign in again.",
+        StatusCode::FORBIDDEN => "You do not have permission for this action.",
+        StatusCode::NOT_FOUND => "Resource or endpoint not found.",
+        StatusCode::CONFLICT => "Request conflicts with existing state or policy.",
+        StatusCode::PAYLOAD_TOO_LARGE => "Request body exceeds maximum allowed size.",
+        StatusCode::TOO_MANY_REQUESTS => "Quota or rate limit exceeded.",
+        StatusCode::GATEWAY_TIMEOUT => "Control plane timed out.",
+        StatusCode::SERVICE_UNAVAILABLE => "Control plane is temporarily unavailable.",
+        _ => "Control plane request failed.",
+    }
+}
+
 pub(super) async fn admin_proxy(
     State(app): State<Shared>,
     h: HeaderMap,
     method: Method,
     Path(rest): Path<String>,
     body: AxumBytes,
-) -> Reply {
+) -> CloudReply {
     if body.len() > MAX_CLOUD_BODY {
-        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        return cloud_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            status_message(StatusCode::PAYLOAD_TOO_LARGE),
+        );
     }
-    let uri = admin_controller_path(&method, &rest).ok_or(StatusCode::NOT_FOUND)?;
+    let Some(uri) = admin_controller_path(&method, &rest) else {
+        return cloud_err(StatusCode::NOT_FOUND, "Unknown admin cloud endpoint");
+    };
     let fleet = {
         let sessions = app.sessions.lock().unwrap();
-        let session = sessions.bound(&h)?;
-        session.fleet.clone().ok_or(StatusCode::FORBIDDEN)?
+        let session = match sessions.bound(&h) {
+            Ok(s) => s,
+            Err(status) => return cloud_err(status, status_message(status)),
+        };
+        match session.fleet.clone() {
+            Some(f) => f,
+            None => return cloud_err(StatusCode::FORBIDDEN, "Admin role required"),
+        }
     };
     if method != Method::GET && fleet.role != fleet::Role::Admin {
-        return Err(StatusCode::FORBIDDEN);
+        return cloud_err(StatusCode::FORBIDDEN, "Admin write permissions required");
     }
-    fleet.verify().await?;
+    if let Err(status) = fleet.verify().await {
+        return cloud_err(status, status_message(status));
+    }
     let mut builder = hyper::Request::builder()
-        .method(method)
+        .method(method.clone())
         .uri(&uri)
         .header("host", NAME);
     if !body.is_empty() {
         builder = builder.header("content-type", "application/json");
     }
-    if let Some(key) = single(&h, "idempotency-key")
+    if method != Method::GET
+        && !uri.ends_with("/resolve")
+        && let Some(key) = single(&h, "idempotency-key")
         && cells_web::hex_id(key)
     {
         builder = builder.header("idempotency-key", key);
     }
-    let req = builder
-        .body(Full::new(Bytes::from(body.to_vec())))
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-    let data = fleet.client.send(req, 15).await?;
-    Ok(Json(data))
+    let req = match builder.body(Full::new(Bytes::from(body.to_vec()))) {
+        Ok(r) => r,
+        Err(_) => return cloud_err(StatusCode::BAD_REQUEST, "Malformed request"),
+    };
+    match fleet.client.send_json(req, 15).await {
+        Ok((status, data)) => (status, Json(data)),
+        Err(status) => cloud_err(status, status_message(status)),
+    }
 }
 
 pub(super) async fn workspace_proxy(
@@ -215,17 +255,36 @@ pub(super) async fn workspace_proxy(
     method: Method,
     Path(rest): Path<String>,
     body: AxumBytes,
-) -> Reply {
+) -> CloudReply {
     if body.len() > MAX_CLOUD_BODY {
-        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        return cloud_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            status_message(StatusCode::PAYLOAD_TOO_LARGE),
+        );
     }
-    let uri = workspace_controller_path(&method, &rest).ok_or(StatusCode::NOT_FOUND)?;
+    let Some(uri) = workspace_controller_path(&method, &rest) else {
+        return cloud_err(StatusCode::NOT_FOUND, "Unknown workspace cloud endpoint");
+    };
     let member = {
         let sessions = app.sessions.lock().unwrap();
-        sessions.bound(&h)?.member.clone()
+        match sessions.bound(&h) {
+            Ok(s) => s.member.clone(),
+            Err(status) => return cloud_err(status, status_message(status)),
+        }
     };
-    let data = member.tasks.cloud(method, &uri, body.to_vec()).await?;
-    Ok(Json(data))
+    let idempotency_key = if method != Method::GET && !uri.ends_with("/resolve") {
+        single(&h, "idempotency-key").filter(|key| cells_web::hex_id(key))
+    } else {
+        None
+    };
+    match member
+        .tasks
+        .cloud(method, &uri, idempotency_key, body.to_vec())
+        .await
+    {
+        Ok((status, data)) => (status, Json(data)),
+        Err(status) => cloud_err(status, status_message(status)),
+    }
 }
 
 #[cfg(test)]

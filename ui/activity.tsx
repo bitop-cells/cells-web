@@ -10,6 +10,10 @@ import {
   Trash2,
   Copy,
   Clock,
+  Upload,
+  Download,
+  Network,
+  Ban,
 } from "lucide-react";
 import type { Operation } from "./model";
 export function relative(start: number) {
@@ -28,13 +32,35 @@ export const verbs: Record<string, [string, typeof Activity]> = {
   snapshot: ["Snapshot", Camera],
   exec: ["Execute command", Terminal],
   tty: ["Terminal", Terminal],
+  terminal: ["Terminal", Terminal],
   start: ["Start Cell", Play],
   stop: ["Stop Cell", Square],
   delete: ["Delete Cell", Trash2],
   clone: ["Clone Cell", Copy],
   create: ["Create Cell", Box],
   run: ["Run Cell", Play],
+  put: ["Upload file", Upload],
+  get: ["Download file", Download],
+  "project-set": ["Update project", Network],
+  "project-delete": ["Delete project", Trash2],
+  "project-connect": ["Connect project", Network],
+  "project-disconnect": ["Disconnect project", Network],
+  "process-start": ["Start process", Play],
+  "process-stop": ["Stop process", Square],
+  "wg-status": ["WireGuard status", Network],
+  "wg-sync": ["WireGuard sync", Network],
 };
+
+export function describeVerb(verb: string): [string, typeof Activity, boolean] {
+  if (verb.endsWith("-refused")) {
+    const base = verb.slice(0, -"-refused".length);
+    const [baseName] = verbs[base] || [base, Activity];
+    return [`${baseName} (refused)`, Ban, true];
+  }
+  const [name, Icon] = verbs[verb] || [verb, Activity];
+  return [name, Icon, false];
+}
+
 export function Events({ events }: { events: Operation[] }) {
   if (!events.length)
     return <p className="empty">No matching operations in recent history.</p>;
@@ -54,7 +80,7 @@ export function Events({ events }: { events: Operation[] }) {
         </thead>
         <tbody>
           {events.map((e) => {
-            const [name, Icon] = verbs[e.verb] || [e.verb, Activity];
+            const [name, Icon, refused] = describeVerb(e.verb);
             return (
               <tr key={e.request_id}>
                 <td>
@@ -64,7 +90,12 @@ export function Events({ events }: { events: Operation[] }) {
                   </a>
                 </td>
                 <td>
-                  {e.state === "ok" ? (
+                  {refused ? (
+                    <span className="bad">
+                      <Ban />
+                      Refused
+                    </span>
+                  ) : e.state === "ok" ? (
                     <span className="good">
                       <Check />
                       Completed
