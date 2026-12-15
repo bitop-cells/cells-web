@@ -1,7 +1,11 @@
 # Bitop Cells console
 
-For personal task history see the [My work portal](PORTAL.md), a separate
-server with OIDC login and owner-scoped reads. Explicit fleet grants
+For self-hosting, [install the controller](https://docs.cells.bitop.dev/docs/operators/installation),
+[register a worker](https://docs.cells.bitop.dev/docs/operators/hosts) and
+[configure browser sign-in](https://docs.cells.bitop.dev/docs/operators/identity).
+The optional [My work portal](PORTAL.md) shows a member's assigned Cells,
+leases, private connections and task history. It uses OIDC for sign-in.
+Explicit fleet grants
 enable [Administration](PORTAL.md#optional-administration-workspace) on
 that server. Building locally leaves all live routes unchanged.
 

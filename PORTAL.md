@@ -163,7 +163,7 @@ Never place credential contents in Git, arguments or environment variables.
 
 ```json
 {
-  "origin": "https://platform.cells.bitop.dev",
+  "origin": "https://cells.example.org",
   "issuer": "https://id.example.org/tenants/engineering",
   "client_id": "example-client-id",
   "client_secret_file": "/run/secrets/portal/client-secret",
@@ -289,6 +289,7 @@ Use a fresh output directory so the workstation viewer keeps its own build.
 
 ```sh
 cargo build --locked --release --bin cells-portal
+npm ci --ignore-scripts --no-audit --no-fund
 npm run build -- --mode portal --outDir /absolute/new-portal-dist
 cargo test --locked --bin cells-portal
 ./check
