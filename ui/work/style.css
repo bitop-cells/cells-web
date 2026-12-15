@@ -18,6 +18,12 @@
   background: var(--bg);
   color: var(--ink);
 }
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
 * {
   box-sizing: border-box;
 }
@@ -231,6 +237,53 @@ summary {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.theme-toggle {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  justify-content: center;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  color: var(--soft);
+}
+.theme-toggle:hover {
+  border-color: var(--blue);
+  color: var(--blue);
+}
+.session-banner {
+  background: color-mix(in srgb, var(--amber) 12%, var(--surface));
+  border-bottom: 1px solid color-mix(in srgb, var(--amber) 35%, var(--line));
+  font-size: 13px;
+}
+.session-banner-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 9px 0;
+}
+.session-banner-inner > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--ink);
+}
+.session-banner-err {
+  color: var(--amber);
+  font-weight: 560;
+}
+.session-renew-btn {
+  padding: 6px 12px;
+  border-radius: 7px;
+  background: #265ee2;
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 580;
+}
+.session-renew-btn:hover:not(:disabled) {
+  background: #154dcf;
 }
 .logout {
   flex: none;
@@ -1098,13 +1151,15 @@ footer button {
     min-height: 40px;
   }
 }
+@media (max-width: 420px) {
+  .user {
+    display: none;
+  }
+}
 @media (max-width: 370px) {
   .wrap,
   .wrap.narrow {
     width: calc(100% - 24px);
-  }
-  .user {
-    display: none;
   }
   .views button {
     padding: 10px 7px;

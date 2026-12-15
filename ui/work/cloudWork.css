@@ -262,3 +262,36 @@
   font-size: 13px;
   color: var(--soft);
 }
+
+.wk-quota-track {
+  width: 100%;
+  height: 10px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+
+.wk-quota-fill {
+  height: 100%;
+  background: #265ee2;
+  transition: width 0.2s ease;
+}
+
+.wk-quota-fill.warn {
+  background: var(--amber);
+}
+
+.wk-cell-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+
+.wk-cell-controls h4 {
+  margin: 0;
+  font-size: 13px;
+}

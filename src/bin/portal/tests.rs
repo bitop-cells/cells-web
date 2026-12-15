@@ -1863,6 +1863,148 @@ mod preview_tests {
     }
 }
 
+#[tokio::test]
+async fn session_renewal_extends_valid_session_and_rejects_invalid_requests() {
+    let app = App::new().await;
+    let post_renew = |cookie: &str, headers: &[(&str, &str)]| {
+        let routes = app.routes.clone();
+        let mut req = hyper::Request::builder()
+            .uri("/api/session/renew")
+            .method(Method::POST)
+            .header("host", HOST);
+        if !cookie.is_empty() {
+            req = req.header("cookie", cookie);
+        }
+        for &(k, v) in headers {
+            req = req.header(k, v);
+        }
+        async move {
+            routes
+                .oneshot(req.body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+        }
+    };
+
+    // Open a short-lived valid session (120s) for alice.
+    let member = app.state.members["subject-a"].clone();
+    let cookie = {
+        let mut sessions = app.state.sessions.lock().unwrap();
+        let header = sessions
+            .open(&HeaderMap::new(), member, Duration::from_secs(120), None)
+            .unwrap();
+        header
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let info = body(app.call("/api/session", &cookie, &[]).await).await;
+    let csrf = info["csrf"].as_str().unwrap().to_owned();
+    let initial_ttl = info["expires_in"].as_u64().unwrap();
+    assert!(initial_ttl <= 120);
+
+    // Missing or wrong Origin is rejected (403).
+    assert_eq!(
+        post_renew(&cookie, &[("x-cells-csrf", &csrf)])
+            .await
+            .status(),
+        403
+    );
+    assert_eq!(
+        post_renew(
+            &cookie,
+            &[
+                ("origin", "https://evil.example.test"),
+                ("x-cells-csrf", &csrf)
+            ]
+        )
+        .await
+        .status(),
+        403
+    );
+
+    // Missing or wrong CSRF is rejected (403).
+    assert_eq!(
+        post_renew(&cookie, &[("origin", ORIGIN)]).await.status(),
+        403
+    );
+    assert_eq!(
+        post_renew(&cookie, &[("origin", ORIGIN), ("x-cells-csrf", "wrong")])
+            .await
+            .status(),
+        403
+    );
+
+    // Missing or unknown cookie is rejected (401).
+    assert_eq!(
+        post_renew("", &[("origin", ORIGIN), ("x-cells-csrf", &csrf)])
+            .await
+            .status(),
+        401
+    );
+    assert_eq!(
+        post_renew(
+            &format!("{SESSION}=unknown"),
+            &[("origin", ORIGIN), ("x-cells-csrf", &csrf)]
+        )
+        .await
+        .status(),
+        401
+    );
+
+    // Valid authenticated request extends the session up to MAX_SESSION_TTL (1800s).
+    let renewed = post_renew(&cookie, &[("origin", ORIGIN), ("x-cells-csrf", &csrf)]).await;
+    assert_eq!(renewed.status(), 200);
+    let set_cookie = renewed
+        .headers()
+        .get(SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(set_cookie.starts_with(&cookie));
+    assert!(set_cookie.contains("Max-Age=1800"));
+    let renewed_json: Value =
+        serde_json::from_slice(&to_bytes(renewed.into_body(), 16384).await.unwrap()).unwrap();
+    assert_eq!(renewed_json["name"], "alice");
+    assert_eq!(renewed_json["csrf"], csrf);
+    assert!(renewed_json["expires_in"].as_u64().unwrap() > 1700);
+
+    // Expired session is strictly rejected (401) and never resurrected.
+    let expired_member = app.state.members["subject-a"].clone();
+    let expired_cookie = {
+        let mut sessions = app.state.sessions.lock().unwrap();
+        let header = sessions
+            .open(
+                &HeaderMap::new(),
+                expired_member,
+                Duration::from_millis(20),
+                None,
+            )
+            .unwrap();
+        header
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        post_renew(
+            &expired_cookie,
+            &[("origin", ORIGIN), ("x-cells-csrf", &csrf)]
+        )
+        .await
+        .status(),
+        401
+    );
+}
+
 #[cfg(feature = "member")]
 #[path = "tests/access.rs"]
 mod member_tests;

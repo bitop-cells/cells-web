@@ -174,7 +174,7 @@ function Results({ report: r }: { report: Report }) {
           {r.steps.map((s, i) => (
             <details key={i}>
               <summary>
-                <Terminal size={16} />
+                <Terminal size={16} aria-hidden="true" />
                 <code>{s.script}</code>
                 <span className={s.exit_code === 0 ? "ok" : "warning"}>
                   {s.exit_code === 0
@@ -204,7 +204,7 @@ function Results({ report: r }: { report: Report }) {
           {r.artifacts.map((a) => (
             <details key={a.name}>
               <summary>
-                <FileText size={16} />
+                <FileText size={16} aria-hidden="true" />
                 <code>{a.name}</code>
                 <span>{a.size.toLocaleString()} bytes</span>
               </summary>

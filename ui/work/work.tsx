@@ -16,13 +16,15 @@ import {
   History,
   GitCommitHorizontal,
   LogOut,
+  Moon,
   RefreshCw,
   Search,
+  Sun,
   Timer,
   X,
   CircleMinus,
 } from "lucide-react";
-import { Brand } from "./brand";
+import { Brand, SessionExpiryBanner } from "./brand";
 import { TaskDetails } from "./detail";
 import { Rail } from "./rail";
 import {
@@ -178,8 +180,30 @@ function Row({
   );
 }
 
-export function Work({ me, signOut }: { me: Session; signOut: () => void }) {
+export function Work({
+  me,
+  deadline,
+  onRenew,
+  signOut,
+}: {
+  me: Session;
+  deadline: number;
+  onRenew: () => Promise<{ ok: boolean; error?: string }>;
+  signOut: () => void;
+}) {
   const [page, setPage] = useState(section);
+  const [theme, setTheme] = useState<"light" | "dark" | null>(null);
+  useEffect(() => {
+    if (theme) {
+      document.documentElement.dataset.theme = theme;
+    } else {
+      delete document.documentElement.dataset.theme;
+    }
+  }, [theme]);
+  const prefersDark =
+    typeof matchMedia === "function" &&
+    matchMedia("(prefers-color-scheme: dark)").matches;
+  const dark = theme ? theme === "dark" : prefersDark;
   // Survive navigation to Tasks and back, but never carry a clock across logins.
   const [serverOffset, setServerOffset] = useState(0);
   const [linked, setLinked] = useState(linkedTask);
@@ -337,6 +361,15 @@ export function Work({ me, signOut }: { me: Session; signOut: () => void }) {
             </span>
             <span className="user">{me.name}</span>
             <button
+              type="button"
+              className="theme-toggle"
+              aria-label={dark ? "Use light theme" : "Use dark theme"}
+              title={dark ? "Use light theme" : "Use dark theme"}
+              onClick={() => setTheme(dark ? "light" : "dark")}
+            >
+              {dark ? <Sun size={16} /> : <Moon size={16} />}
+            </button>
+            <button
               className="logout"
               aria-label="Sign out"
               title="Sign out"
@@ -348,6 +381,7 @@ export function Work({ me, signOut }: { me: Session; signOut: () => void }) {
           </div>
         </div>
       </header>
+      <SessionExpiryBanner deadline={deadline} onRenew={onRenew} />
       <main className={"wrap work" + (linked ? " narrow" : "")}>
         {linked ? (
           <section className="permalink">

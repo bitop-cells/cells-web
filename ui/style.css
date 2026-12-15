@@ -1593,3 +1593,10 @@ a.kpi:hover {
     clip-path: inset(50%);
   }
 }
+.session-warning {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}

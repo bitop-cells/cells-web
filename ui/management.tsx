@@ -8,7 +8,12 @@ import {
   Pause,
   Check,
 } from "lucide-react";
-import { connect, minutesLeft, remoteFleet } from "./session";
+import {
+  connect,
+  minutesLeft,
+  remoteFleet,
+  renewFleetSession,
+} from "./session";
 import { type Fleet, sizes, fits, type Cell } from "./model";
 
 export function Pair({ done }: { done: () => void }) {
@@ -82,16 +87,43 @@ export function Pair({ done }: { done: () => void }) {
 
 export function SessionWarning() {
   const [minutes, set] = useState(minutesLeft);
+  const [renewing, setRenewing] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
   useEffect(() => {
     const t = setInterval(() => set(minutesLeft()), 10000);
     return () => clearInterval(t);
   }, []);
-  return minutes <= 2 ? (
-    <div role="alert">
-      Session expires in {minutes} min.{" "}
-      {remoteFleet
-        ? "Finish your review or sign in again."
-        : "Finish your review or pair again from the management terminal."}
+  const renew = async () => {
+    setRenewing(true);
+    setNotice(null);
+    const res = await renewFleetSession();
+    setRenewing(false);
+    if (res.ok) {
+      set(minutesLeft());
+      setNotice("Session renewed.");
+    } else if (res.error) {
+      setNotice(res.error);
+    }
+  };
+  return minutes <= 5 ? (
+    <div role="alert" className="session-warning">
+      <span>
+        Session expires in {minutes} min.{" "}
+        {remoteFleet
+          ? "Renew in place to keep your work."
+          : "Finish your review or pair again from the management terminal."}
+      </span>
+      {remoteFleet && (
+        <button
+          type="button"
+          className="primary"
+          disabled={renewing}
+          onClick={() => void renew()}
+        >
+          {renewing ? "Renewing…" : "Renew Session"}
+        </button>
+      )}
+      {notice && <span role="status">{notice}</span>}
     </div>
   ) : null;
 }

@@ -22,6 +22,7 @@ import {
   Waypoints,
 } from "lucide-react";
 import { adminCloudRequest } from "./session";
+import { PolicyEnginePanel } from "./policyEngine";
 import "./cloudAdmin.css";
 
 function useCloudList<T>(key: string, path: string, field: string) {
@@ -3186,6 +3187,7 @@ export function IdentityConsole({ canMutate }: { canMutate: boolean }) {
               </tbody>
             </table>
           </div>
+          <PolicyEnginePanel canMutate={canMutate} />
         </>
       )}
 

@@ -197,6 +197,7 @@ pub(super) fn routes(app: Shared, file: ServeFile) -> Router<Shared> {
             "/api/admin/cloud/{*rest}",
             get(cloud::admin_proxy)
                 .post(cloud::admin_proxy)
+                .patch(cloud::admin_proxy)
                 .delete(cloud::admin_proxy),
         )
         .layer(DefaultBodyLimit::max(64 * 1024))

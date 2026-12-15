@@ -1,4 +1,5 @@
 import { Events, describeVerb } from "./activity";
+import { AdminPoolsConsole } from "./adminPools";
 import { HostOnboardingPanel } from "./hostOnboarding";
 import { useState } from "react";
 import {
@@ -349,7 +350,10 @@ export function Inventory({
         </button>
       </div>
       {page === "pools" ? (
-        <Pools hosts={hosts} />
+        <>
+          <Pools hosts={hosts} />
+          <AdminPoolsConsole canMutate={canMutate} />
+        </>
       ) : page === "hosts" ? (
         <>
           {hosts.length ? (

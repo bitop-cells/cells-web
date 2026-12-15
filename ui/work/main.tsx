@@ -18,9 +18,11 @@ type LocalSession = Session & { deadline: number };
 
 function MyWork({
   me,
+  onRenew,
   end,
 }: {
   me: LocalSession;
+  onRenew: () => Promise<{ ok: boolean; error?: string }>;
   end: (message: string | null) => void;
 }) {
   const [client] = useState(
@@ -66,10 +68,11 @@ function MyWork({
     const checkClock = () => {
       if (Date.now() >= me.deadline) expire();
     };
-    const timer = window.setTimeout(
-      expire,
+    const remainingMs = Math.max(
+      0,
       Math.min(me.deadline - Date.now(), me.expires_in * 1000),
     );
+    const timer = window.setTimeout(expire, remainingMs);
     window.addEventListener("focus", checkClock);
     document.addEventListener("visibilitychange", checkClock);
     const events = new BroadcastChannel("cells-session");
@@ -79,9 +82,9 @@ function MyWork({
       window.removeEventListener("focus", checkClock);
       document.removeEventListener("visibilitychange", checkClock);
       events.close();
-      client.clear();
     };
-  }, [client, end, me]);
+  }, [end, me]);
+  useEffect(() => () => client.clear(), [client]);
 
   async function signOut() {
     setClosing(true);
@@ -117,7 +120,12 @@ function MyWork({
     );
   return (
     <QueryClientProvider client={client}>
-      <Work me={me} signOut={signOut} />
+      <Work
+        me={me}
+        deadline={me.deadline}
+        onRenew={onRenew}
+        signOut={signOut}
+      />
     </QueryClientProvider>
   );
 }
@@ -131,6 +139,27 @@ function App() {
     setMessage(reason);
     history.replaceState(null, "", "/work");
   }, []);
+  const renew = useCallback(async (): Promise<{
+    ok: boolean;
+    error?: string;
+  }> => {
+    if (!me) return { ok: false, error: "Not signed in." };
+    try {
+      const started = Date.now();
+      const r = await portalRequest({ renew: me.csrf });
+      if (r.status === 401 || r.status === 403) {
+        end("Your session expired. Sign in again to view your tasks.");
+        return { ok: false, error: "Session expired." };
+      }
+      if (!r.ok) return { ok: false, error: `Renewal failed (${r.status}).` };
+      const identity = session.parse(await r.json());
+      const deadline = started + identity.expires_in * 1000;
+      setMe({ ...identity, deadline });
+      return { ok: true };
+    } catch {
+      return { ok: false, error: "Network unavailable while renewing." };
+    }
+  }, [end, me]);
   useEffect(() => {
     const abort = new AbortController();
     async function load() {
@@ -177,7 +206,11 @@ function App() {
         )}
       </main>
     );
-  return me ? <MyWork me={me} end={end} /> : <Login message={message} />;
+  return me ? (
+    <MyWork me={me} onRenew={renew} end={end} />
+  ) : (
+    <Login message={message} />
+  );
 }
 
 createRoot(document.getElementById("root")!).render(<App />);

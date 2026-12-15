@@ -1,5 +1,6 @@
+import { useEffect, useState } from "react";
 import { rememberLink } from "./returnLink";
-import { ArrowRight, LockKeyhole } from "lucide-react";
+import { ArrowRight, Clock3, LockKeyhole, RefreshCw } from "lucide-react";
 
 export function Brand() {
   return (
@@ -207,5 +208,66 @@ export function Login({ message }: { message: string | null }) {
         <LockKeyhole size={14} /> Private workspace
       </small>
     </main>
+  );
+}
+
+const WARN_WINDOW_SECONDS = 300;
+
+export function SessionExpiryBanner({
+  deadline,
+  onRenew,
+}: {
+  deadline: number;
+  onRenew: () => Promise<{ ok: boolean; error?: string }>;
+}) {
+  const [now, setNow] = useState(Date.now);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 15000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const secondsLeft = Math.ceil((deadline - now) / 1000);
+  if (secondsLeft <= 0 || secondsLeft > WARN_WINDOW_SECONDS) return null;
+  const minutes = Math.max(1, Math.ceil(secondsLeft / 60));
+
+  const handleRenew = async () => {
+    setBusy(true);
+    setError(null);
+    const res = await onRenew();
+    setBusy(false);
+    if (res.ok) {
+      setNow(Date.now());
+    } else if (res.error) {
+      setError(res.error);
+    }
+  };
+
+  return (
+    <section
+      className="session-banner"
+      role="status"
+      aria-label="Session expiry warning"
+    >
+      <div className="wrap session-banner-inner">
+        <span>
+          <Clock3 size={15} aria-hidden="true" />
+          Session expires in {minutes} min. Renew in place to keep unsaved form
+          work.
+        </span>
+        {error && <span className="session-banner-err">{error}</span>}
+        <button
+          type="button"
+          className="session-renew-btn"
+          disabled={busy}
+          onClick={() => void handleRenew()}
+        >
+          <RefreshCw size={14} aria-hidden="true" />
+          {busy ? "Renewing…" : "Renew Session"}
+        </button>
+      </div>
+    </section>
   );
 }

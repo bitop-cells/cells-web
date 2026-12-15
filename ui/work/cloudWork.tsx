@@ -17,11 +17,18 @@ import {
   Layers,
   Network,
   Plus,
+  RefreshCw,
   Rocket,
   ShieldCheck,
   Trash2,
 } from "lucide-react";
 import { workspaceCloudRequest } from "../session";
+import {
+  MemberServicesAndIngress,
+  MemberSnapshotsPanel,
+  StorageQuotaBar,
+  VolumeAttachControl,
+} from "./cloudServices";
 import "./cloudWork.css";
 
 function useWorkspaceList<T>(
@@ -91,30 +98,61 @@ type TemplateRow = {
   max_renewals: number;
 };
 
-/* =========================== LAUNCH CELL WIZARD (RC70) =========================== */
+/* =========================== LAUNCH CELL WIZARD (RC70 / RC91) =========================== */
 
 const SIZE_PRESETS = [
-  { id: "nano", label: "nano", vcpu: 1, memoryMib: 512, diskGib: 1 },
-  { id: "micro", label: "micro", vcpu: 1, memoryMib: 1024, diskGib: 4 },
-  { id: "small", label: "small", vcpu: 2, memoryMib: 2048, diskGib: 16 },
-  { id: "medium", label: "medium", vcpu: 4, memoryMib: 4096, diskGib: 32 },
+  {
+    id: "small",
+    label: "Small",
+    controllerClass: "nano",
+    vcpu: 1,
+    memoryMib: 512,
+    diskGib: 1,
+    summary: "1 vCPU · 512 MiB",
+  },
+  {
+    id: "standard",
+    label: "Standard",
+    controllerClass: "standard",
+    vcpu: 2,
+    memoryMib: 2048,
+    diskGib: 8,
+    summary: "2 vCPU · 2 GiB",
+  },
+  {
+    id: "large",
+    label: "Large",
+    controllerClass: "large",
+    vcpu: 4,
+    memoryMib: 8192,
+    diskGib: 32,
+    summary: "4 vCPU · 8 GiB",
+  },
 ] as const;
 
 export function LaunchCellWizard({ csrf }: { csrf: string }) {
+  const qc = useQueryClient();
   const [open, setOpen] = useState(false);
+  const [cellName, setCellName] = useState("");
   const [isolation, setIsolation] = useState<"microvm" | "container">(
     "microvm",
   );
   const [arch, setArch] = useState<"amd64" | "arm64">("amd64");
   const [templateId, setTemplateId] = useState("");
   const [imageId, setImageId] = useState("");
-  const [sizePreset, setSizePreset] = useState<string>("nano");
+  const [sizePreset, setSizePreset] = useState<string>("small");
   const [vcpu, setVcpu] = useState(1);
   const [memoryMib, setMemoryMib] = useState(512);
   const [diskGib, setDiskGib] = useState(1);
   const [network, setNetwork] = useState("none");
   const [leaseSeconds, setLeaseSeconds] = useState(1800);
   const [previewResult, setPreviewResult] = useState<string | null>(null);
+  const [confirmingLaunch, setConfirmingLaunch] = useState(false);
+  const [launching, setLaunching] = useState(false);
+  const [launchFeedback, setLaunchFeedback] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
   const [copied, setCopied] = useState(false);
 
   const policy = useQuery({
@@ -145,6 +183,12 @@ export function LaunchCellWizard({ csrf }: { csrf: string }) {
     open,
   );
 
+  const clearFeedback = () => {
+    setPreviewResult(null);
+    setConfirmingLaunch(false);
+    setLaunchFeedback(null);
+  };
+
   const applyPreset = (presetId: string) => {
     const preset = SIZE_PRESETS.find((s) => s.id === presetId);
     if (!preset) return;
@@ -152,12 +196,12 @@ export function LaunchCellWizard({ csrf }: { csrf: string }) {
     setVcpu(preset.vcpu);
     setMemoryMib(preset.memoryMib);
     setDiskGib(preset.diskGib);
-    setPreviewResult(null);
+    clearFeedback();
   };
 
   const applyTemplate = (id: string) => {
     setTemplateId(id);
-    setPreviewResult(null);
+    clearFeedback();
     const tpl = (templates.data?.items ?? []).find((t) => t.id === id);
     if (!tpl) return;
     setIsolation(tpl.runtime === "container" ? "container" : "microvm");
@@ -177,8 +221,17 @@ export function LaunchCellWizard({ csrf }: { csrf: string }) {
   const maxDisk = p?.max_disk_gib_per_cell ?? 256;
   const maxLease = p?.max_lease_seconds ?? 86400;
 
-  const validateAndPreview = async () => {
+  const validateSpec = (): string[] => {
     const errs: string[] = [];
+    const trimmedName = cellName.trim();
+    if (
+      trimmedName &&
+      !/^[a-z](?:[a-z0-9-]{0,30}[a-z0-9])?$/.test(trimmedName)
+    ) {
+      errs.push(
+        "Cell name must be lowercase letters, digits, or hyphens (<=32)",
+      );
+    }
     if (!Number.isInteger(vcpu) || vcpu < 1 || vcpu > maxVcpu) {
       errs.push(`vCPU must be between 1 and ${maxVcpu}`);
     }
@@ -201,8 +254,18 @@ export function LaunchCellWizard({ csrf }: { csrf: string }) {
     if (p && !p.allowed_networks.includes(network)) {
       errs.push(`Network "${network}" is not permitted by policy ${p.id}`);
     }
-    if (errs.length > 0) {
-      setPreviewResult(`Invalid specification: ${errs.join("; ")}.`);
+    return errs;
+  };
+
+  const validationErrors = validateSpec();
+  const canDirectLaunch =
+    Boolean(p?.allow_human_direct_launch) && validationErrors.length === 0;
+
+  const validateAndPreview = async () => {
+    if (validationErrors.length > 0) {
+      setPreviewResult(
+        `Invalid specification: ${validationErrors.join("; ")}.`,
+      );
       return;
     }
 
@@ -213,7 +276,11 @@ export function LaunchCellWizard({ csrf }: { csrf: string }) {
         );
       } else {
         setPreviewResult(
-          `Spec validated against policy ${p.name} (${isolation}/${arch}, ${vcpu} vCPU, ${memoryMib} MiB, ${diskGib} GiB, net=${network}, lease=${leaseSeconds}s). Copy the cells-ctl command below or launch via your linked MCP agent.`,
+          `Spec validated against policy ${p.name} (${isolation}/${arch}, ${vcpu} vCPU, ${memoryMib} MiB, ${diskGib} GiB, net=${network}, lease=${leaseSeconds}s). ${
+            p.allow_human_direct_launch
+              ? "Ready for direct browser launch or CLI preview."
+              : "Direct human launch is disabled by policy; use your linked MCP agent or cells-ctl CLI."
+          }`,
         );
       }
       return;
@@ -234,19 +301,78 @@ export function LaunchCellWizard({ csrf }: { csrf: string }) {
     );
     setPreviewResult(
       res.ok
-        ? `Template ${templateId} verified against control-plane policy. Use the cells-ctl CLI or your linked MCP agent to launch.`
+        ? `Template ${templateId} verified against control-plane policy.${
+            p?.allow_human_direct_launch
+              ? " Ready to launch directly."
+              : " Use the cells-ctl CLI or your linked MCP agent to launch."
+          }`
         : res.error,
     );
   };
 
   const selectedImage = imageId || "ubuntu:24.04";
-  const cliClass =
-    sizePreset !== "custom"
-      ? sizePreset
-      : vcpu <= 1 && memoryMib <= 512
-        ? "nano"
-        : "micro";
-  const cliCommand = `cells-ctl preview --image ${selectedImage} --class ${cliClass} --arch ${arch} --network ${network} --ttl ${leaseSeconds}`;
+  const matchedPreset = SIZE_PRESETS.find((s) => s.id === sizePreset);
+  const controllerClass = matchedPreset
+    ? matchedPreset.controllerClass
+    : vcpu <= 1 && memoryMib <= 512
+      ? "nano"
+      : vcpu <= 1 && memoryMib <= 1024
+        ? "micro"
+        : vcpu <= 1 && memoryMib <= 2048
+          ? "small"
+          : vcpu <= 2 && memoryMib <= 2048
+            ? "standard"
+            : memoryMib <= 4096
+              ? "medium"
+              : "large";
+  const cliCommand = `cells-ctl preview --image ${selectedImage} --class ${controllerClass} --arch ${arch} --network ${network} --ttl ${leaseSeconds}`;
+
+  const launchCell = async () => {
+    if (!canDirectLaunch) {
+      setLaunchFeedback({
+        ok: false,
+        message:
+          validationErrors.length > 0
+            ? validationErrors.join("; ")
+            : "Direct human launch requires an assigned policy with direct launch enabled.",
+      });
+      return;
+    }
+    setLaunching(true);
+    setLaunchFeedback(null);
+    const body: Record<string, unknown> = {
+      image: selectedImage,
+      arch,
+      class: controllerClass,
+      isolation,
+      network,
+      lease_seconds: Number(leaseSeconds),
+    };
+    if (cellName.trim()) body.name = cellName.trim();
+    if (templateId) body.template_id = templateId;
+    const res = await workspaceCloudRequest<{
+      id?: string;
+      name?: string;
+      state?: string;
+    }>(csrf, "cells", {
+      method: "POST",
+      body,
+    });
+    setLaunching(false);
+    setConfirmingLaunch(false);
+    if (res.ok) {
+      const createdId = res.data?.id ? ` (${res.data.id})` : "";
+      const createdName = res.data?.name || cellName.trim() || "Cell";
+      setLaunchFeedback({
+        ok: true,
+        message: `Launched ${createdName}${createdId}. Refresh Cells to inspect its status, terminal, and files.`,
+      });
+      setCellName("");
+      void qc.invalidateQueries({ queryKey: ["workspace"] });
+    } else {
+      setLaunchFeedback({ ok: false, message: res.error });
+    }
+  };
 
   const copyCmd = async () => {
     try {
@@ -262,8 +388,8 @@ export function LaunchCellWizard({ csrf }: { csrf: string }) {
     return (
       <div className="wk-bar">
         <span className="wk-meta">
-          Preview a Cell specification against your policy, or delegate launches
-          to your linked AI agents.
+          Plan, preview, or directly launch a Cell within your platform policy,
+          or delegate launches to your linked AI agents.
         </span>
         <button className="wk-btn primary" onClick={() => setOpen(true)}>
           <Rocket size={16} />
@@ -290,32 +416,61 @@ export function LaunchCellWizard({ csrf }: { csrf: string }) {
           <ShieldCheck size={14} /> Policy <strong>{p.name}</strong>: up to{" "}
           {p.max_cells_per_owner} Cells · {p.max_vcpu_per_cell} vCPU ·{" "}
           {p.max_memory_mib_per_cell} MiB · networks:{" "}
-          {p.allowed_networks.join(", ")}
+          {p.allowed_networks.join(", ")} · direct launch:{" "}
+          <strong>
+            {p.allow_human_direct_launch ? "enabled" : "disabled"}
+          </strong>
         </div>
       ) : (
         !policy.isPending && (
           <div className="wk-notice">
-            No platform policy is assigned to your account yet. Limits shown are
-            client defaults; ask an administrator to assign a policy in Admin →
-            Identity & Policies → Users.
+            No platform policy is assigned to your account yet. Direct launch is
+            blocked until an administrator assigns a policy in Admin → Identity
+            & Policies → Users.
           </div>
         )
       )}
       <div className="wk-presets" role="group" aria-label="Size presets">
-        {SIZE_PRESETS.map((preset) => (
-          <button
-            key={preset.id}
-            type="button"
-            className="wk-preset"
-            aria-pressed={sizePreset === preset.id}
-            onClick={() => applyPreset(preset.id)}
-          >
-            {preset.label} ({preset.vcpu} vCPU · {preset.memoryMib} MiB ·{" "}
-            {preset.diskGib} GiB)
-          </button>
-        ))}
+        {SIZE_PRESETS.map((preset) => {
+          const exceedsPolicy = Boolean(
+            p &&
+            (preset.vcpu > p.max_vcpu_per_cell ||
+              preset.memoryMib > p.max_memory_mib_per_cell ||
+              preset.diskGib > p.max_disk_gib_per_cell),
+          );
+          return (
+            <button
+              key={preset.id}
+              type="button"
+              className="wk-preset"
+              aria-pressed={sizePreset === preset.id}
+              disabled={exceedsPolicy}
+              title={
+                exceedsPolicy
+                  ? `Exceeds policy ceiling (${p?.max_vcpu_per_cell} vCPU / ${p?.max_memory_mib_per_cell} MiB)`
+                  : `${preset.label}: ${preset.summary}`
+              }
+              onClick={() => applyPreset(preset.id)}
+            >
+              {preset.label} ({preset.summary})
+            </button>
+          );
+        })}
       </div>
       <div className="wk-form">
+        <div className="wk-field">
+          <label htmlFor="wk-name">Cell Name (optional)</label>
+          <input
+            id="wk-name"
+            value={cellName}
+            placeholder="e.g. dev-sandbox"
+            maxLength={32}
+            onChange={(e) => {
+              setCellName(e.target.value);
+              clearFeedback();
+            }}
+          />
+        </div>
         <div className="wk-field">
           <label htmlFor="wk-tpl">Template (optional)</label>
           <select
@@ -338,13 +493,13 @@ export function LaunchCellWizard({ csrf }: { csrf: string }) {
             value={imageId}
             onChange={(e) => {
               setImageId(e.target.value);
-              setPreviewResult(null);
+              clearFeedback();
             }}
           >
             <option value="">
               {availableImages.length === 0
                 ? "Default worker image (ubuntu:24.04)"
-                : "Select catalog image…"}
+                : "Default worker image (ubuntu:24.04)"}
             </option>
             {availableImages.map((img) => (
               <option key={img.id} value={img.id}>
@@ -360,7 +515,7 @@ export function LaunchCellWizard({ csrf }: { csrf: string }) {
             value={isolation}
             onChange={(e) => {
               setIsolation(e.target.value as "microvm" | "container");
-              setPreviewResult(null);
+              clearFeedback();
             }}
           >
             <option value="microvm">MicroVM (Firecracker)</option>
@@ -374,7 +529,7 @@ export function LaunchCellWizard({ csrf }: { csrf: string }) {
             value={arch}
             onChange={(e) => {
               setArch(e.target.value as "amd64" | "arm64");
-              setPreviewResult(null);
+              clearFeedback();
             }}
           >
             <option value="amd64">amd64</option>
@@ -392,7 +547,7 @@ export function LaunchCellWizard({ csrf }: { csrf: string }) {
             onChange={(e) => {
               setSizePreset("custom");
               setVcpu(Number(e.target.value));
-              setPreviewResult(null);
+              clearFeedback();
             }}
           />
         </div>
@@ -408,7 +563,7 @@ export function LaunchCellWizard({ csrf }: { csrf: string }) {
             onChange={(e) => {
               setSizePreset("custom");
               setMemoryMib(Number(e.target.value));
-              setPreviewResult(null);
+              clearFeedback();
             }}
           />
         </div>
@@ -423,7 +578,7 @@ export function LaunchCellWizard({ csrf }: { csrf: string }) {
             onChange={(e) => {
               setSizePreset("custom");
               setDiskGib(Number(e.target.value));
-              setPreviewResult(null);
+              clearFeedback();
             }}
           />
         </div>
@@ -434,7 +589,7 @@ export function LaunchCellWizard({ csrf }: { csrf: string }) {
             value={network}
             onChange={(e) => {
               setNetwork(e.target.value);
-              setPreviewResult(null);
+              clearFeedback();
             }}
           >
             <option value="none">Isolated (none)</option>
@@ -452,31 +607,97 @@ export function LaunchCellWizard({ csrf }: { csrf: string }) {
             value={leaseSeconds}
             onChange={(e) => {
               setLeaseSeconds(Number(e.target.value));
-              setPreviewResult(null);
+              clearFeedback();
             }}
           />
         </div>
       </div>
       <pre className="wk-code">{cliCommand}</pre>
-      {previewResult && <div className="wk-notice">{previewResult}</div>}
+      {previewResult && (
+        <div className="wk-notice" role="status">
+          {previewResult}
+        </div>
+      )}
+      {launchFeedback && (
+        <div
+          className="wk-notice"
+          role={launchFeedback.ok ? "status" : "alert"}
+        >
+          {launchFeedback.message}{" "}
+          {launchFeedback.ok && <a href="#cells">View Cells</a>}
+        </div>
+      )}
+      {confirmingLaunch && (
+        <div
+          className="wk-notice"
+          role="region"
+          aria-label="Confirm Cell launch"
+        >
+          <p>
+            Launch <strong>{cellName.trim() || "auto-named Cell"}</strong> using{" "}
+            <code>{selectedImage}</code> ({isolation}/{arch}, class{" "}
+            <code>{controllerClass}</code>, network <code>{network}</code>,{" "}
+            {leaseSeconds}s lease)?
+          </p>
+          <div className="wk-bar">
+            <button
+              type="button"
+              className="wk-btn"
+              disabled={launching}
+              onClick={() => setConfirmingLaunch(false)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="wk-btn primary"
+              disabled={launching}
+              onClick={() => void launchCell()}
+            >
+              <Rocket size={15} />
+              {launching ? "Launching…" : "Confirm Launch"}
+            </button>
+          </div>
+        </div>
+      )}
       <div className="wk-bar">
-        <button className="wk-btn" onClick={() => void copyCmd()}>
+        <button className="wk-btn" type="button" onClick={() => void copyCmd()}>
           {copied ? <Check size={15} /> : <Copy size={15} />}
           {copied ? "Copied CLI command" : "Copy cells-ctl preview"}
         </button>
-        <button
-          className="wk-btn primary"
-          onClick={() => void validateAndPreview()}
-        >
-          <Rocket size={15} />
-          {templateId ? "Resolve Template" : "Validate Spec"}
-        </button>
+        <div className="wk-presets">
+          <button
+            className="wk-btn"
+            type="button"
+            onClick={() => void validateAndPreview()}
+          >
+            {templateId ? "Resolve Template" : "Validate Spec"}
+          </button>
+          <button
+            className="wk-btn primary"
+            type="button"
+            disabled={!canDirectLaunch || launching}
+            title={
+              !p
+                ? "Assign a platform policy before direct launch"
+                : !p.allow_human_direct_launch
+                  ? "Direct human launch is disabled by your platform policy"
+                  : validationErrors.length > 0
+                    ? validationErrors[0]
+                    : "Launch Cell directly under your policy"
+            }
+            onClick={() => setConfirmingLaunch(true)}
+          >
+            <Rocket size={15} />
+            Launch Cell
+          </button>
+        </div>
       </div>
     </section>
   );
 }
 
-/* =========================== PROJECTS TOPOLOGY (RC72) =========================== */
+/* =========================== PROJECTS TOPOLOGY (RC72 / RC92) =========================== */
 
 type MeshRow = {
   project_id: string;
@@ -493,45 +714,38 @@ type MeshRow = {
   }>;
 };
 
-type LongServiceRow = {
+export type LiveComputeProject = {
   id: string;
   name: string;
-  project_id: string;
-  runtime: string;
-  restart_policy: string;
-  health: string;
-  restart_count: number;
+  agent: string;
+  cells: Array<{ id: string; name: string; state?: string }>;
 };
 
-type IngressRow = {
-  id: string;
-  hostname: string;
-  path_prefix: string;
-  target_service_id: string;
-  target_port: number;
-  auth_mode: string;
-  tls_mode: string;
-  enabled: boolean;
-};
-
-export function ProjectsWorkspace({ csrf }: { csrf: string }) {
+export function ProjectsWorkspace({
+  csrf,
+  owner,
+  liveProjects = [],
+}: {
+  csrf: string;
+  owner: string;
+  liveProjects?: LiveComputeProject[];
+}) {
+  const qc = useQueryClient();
   const meshes = useWorkspaceList<MeshRow>(
     csrf,
     "meshes",
     "network/meshes",
     "meshes",
   );
-  const services = useWorkspaceList<LongServiceRow>(
-    csrf,
-    "services",
-    "services",
-    "services",
-  );
-  const routes = useWorkspaceList<IngressRow>(
-    csrf,
-    "ingress",
-    "ingress",
-    "routes",
+
+  const meshItems = meshes.data?.items ?? [];
+  const meshIds = new Set(meshItems.map((m) => m.project_id));
+  const unmatchedLive = liveProjects.filter((lp) => !meshIds.has(lp.id));
+  const knownProjects = Array.from(
+    new Set([
+      ...meshItems.map((m) => m.project_id),
+      ...liveProjects.map((lp) => lp.id),
+    ]),
   );
 
   return (
@@ -540,216 +754,219 @@ export function ProjectsWorkspace({ csrf }: { csrf: string }) {
         <div>
           <h2>Projects & Private Topology</h2>
           <p className="wk-meta">
-            Compose multi-Cell applications with private DNS and directed TCP
-            rules across microVMs and containers.
+            Unified view of live MCP compute projects and control-plane project
+            meshes with private DNS, directed TCP rules, long-running services,
+            and gateway ingress.
           </p>
         </div>
+        <button
+          type="button"
+          className="wk-btn"
+          aria-label="Refresh projects"
+          onClick={() => {
+            void qc.invalidateQueries({ queryKey: ["work-cloud", "meshes"] });
+            void qc.invalidateQueries({ queryKey: ["work-cloud", "services"] });
+            void qc.invalidateQueries({ queryKey: ["work-cloud", "ingress"] });
+          }}
+        >
+          <RefreshCw size={15} /> Refresh
+        </button>
       </div>
       {meshes.data?.unavailable && (
         <div className="wk-notice">{meshes.data.unavailable}</div>
       )}
-      {(meshes.data?.items ?? []).length === 0 ? (
+      {meshItems.length === 0 && unmatchedLive.length === 0 ? (
         <section className="wk-card">
           <div className="wk-card-head">
             <h3>No active projects yet</h3>
             <Network size={18} />
           </div>
           <p className="wk-meta">
-            Launch Cells into a named project via the Cell wizard, CLI, or MCP
-            `connect_project` to see private DNS routes, directed TCP rules, and
-            live stream topologies here.
+            Launch Cells into a named project via the Cell wizard, CLI, or MCP{" "}
+            <code>connect_project</code> to see private DNS routes, directed TCP
+            rules, and live stream topologies here.
           </p>
         </section>
       ) : (
         <div className="wk-stack">
-          {(meshes.data?.items ?? []).map((m) => (
-            <section className="wk-card" key={m.project_id}>
+          {unmatchedLive.map((lp) => (
+            <section
+              className="wk-card"
+              key={`live-${lp.id}`}
+              aria-label={`Live compute project ${lp.name}`}
+            >
               <div className="wk-card-head">
                 <h3>
-                  {m.name} <span className="wk-meta">{m.project_id}</span>
+                  {lp.name} <span className="wk-meta">agent: {lp.agent}</span>
                 </h3>
-                <span className="wk-pill blue">
-                  {m.member_cells.length} Cells · {m.total_streams} active
-                  streams
-                </span>
+                <div className="wk-presets">
+                  <span className="wk-pill ok">Live Compute Project</span>
+                  <span className="wk-pill blue">
+                    {lp.cells.length} {lp.cells.length === 1 ? "Cell" : "Cells"}
+                  </span>
+                </div>
               </div>
-              {m.member_cells.length === 0 ? (
+              {lp.cells.length === 0 ? (
                 <div className="wk-notice">
-                  No Cells joined to this project mesh yet. Join Cells via MCP{" "}
-                  <code>set_project</code> / <code>connect_project</code> to see
-                  the live topology graph here.
+                  No Cells currently assigned to compute project{" "}
+                  <strong>{lp.name}</strong>.
                 </div>
               ) : (
                 <svg
                   className="wk-topo"
-                  viewBox="0 0 640 150"
+                  viewBox={`0 0 ${Math.max(640, lp.cells.length * 195 + 40)} 150`}
                   role="img"
-                  aria-label={`Topology for ${m.name}`}
+                  aria-label={`Live topology for ${lp.name}`}
                 >
-                  {m.member_cells.map((cellId, idx) => {
-                    const x = 40 + idx * 190;
+                  {lp.cells.map((c, idx) => {
+                    const x = 32 + idx * 190;
                     return (
-                      <g key={cellId} transform={`translate(${x}, 48)`}>
+                      <g key={c.id} transform={`translate(${x}, 46)`}>
                         <rect
-                          width="145"
-                          height="52"
+                          width="156"
+                          height="56"
                           rx="8"
                           fill="none"
                           stroke="currentColor"
-                          strokeOpacity="0.35"
+                          strokeOpacity="0.4"
                         />
                         <text x="12" y="24" fontSize="12" fill="currentColor">
-                          {cellId.slice(0, 14)}
+                          {c.name.slice(0, 18)}
                         </text>
                         <text
                           x="12"
-                          y="42"
+                          y="43"
                           fontSize="10"
                           fill="currentColor"
-                          opacity="0.65"
+                          opacity="0.7"
                         >
-                          member #{idx + 1}
+                          {c.state ?? "assigned"} · {c.id.slice(0, 12)}
                         </text>
                       </g>
                     );
                   })}
                 </svg>
               )}
-              <div className="wk-table-wrap">
-                <table className="wk-table" aria-label={`Rules for ${m.name}`}>
-                  <thead>
-                    <tr>
-                      <th>Source Cell</th>
-                      <th>Destination Cell</th>
-                      <th>Port</th>
-                      <th>Transport</th>
-                      <th>Streams</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {m.rules.length === 0 ? (
-                      <tr>
-                        <td colSpan={5} className="wk-meta">
-                          No directed TCP rules configured in this mesh yet.
-                        </td>
-                      </tr>
-                    ) : (
-                      m.rules.map((r, i) => (
-                        <tr key={`${r.from_cell}-${r.to_cell}-${r.port}-${i}`}>
-                          <td>{r.from_cell}</td>
-                          <td>{r.to_cell}</td>
-                          <td>:{r.port}</td>
-                          <td>
-                            <span className="wk-pill">{r.transport}</span>
-                          </td>
-                          <td>{r.active_streams}</td>
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
             </section>
           ))}
+          {meshItems.map((m) => {
+            const matchingLive = liveProjects.find(
+              (lp) => lp.id === m.project_id || lp.name === m.name,
+            );
+            const mergedCells = Array.from(
+              new Set([
+                ...m.member_cells,
+                ...(matchingLive?.cells.map((c) => c.id) ?? []),
+              ]),
+            );
+            return (
+              <section className="wk-card" key={m.project_id}>
+                <div className="wk-card-head">
+                  <h3>
+                    {m.name} <span className="wk-meta">{m.project_id}</span>
+                  </h3>
+                  <div className="wk-presets">
+                    <span className="wk-pill blue">Control-Plane Mesh</span>
+                    {matchingLive && (
+                      <span className="wk-pill ok">Live Compute Linked</span>
+                    )}
+                    <span className="wk-pill">
+                      {mergedCells.length} Cells · {m.total_streams} active
+                      streams
+                    </span>
+                  </div>
+                </div>
+                {mergedCells.length === 0 ? (
+                  <div className="wk-notice">
+                    No Cells joined to this project mesh yet. Join Cells via MCP{" "}
+                    <code>set_project</code> / <code>connect_project</code> to
+                    see the live topology graph here.
+                  </div>
+                ) : (
+                  <svg
+                    className="wk-topo"
+                    viewBox={`0 0 ${Math.max(640, mergedCells.length * 195 + 40)} 150`}
+                    role="img"
+                    aria-label={`Topology for ${m.name}`}
+                  >
+                    {mergedCells.map((cellId, idx) => {
+                      const x = 40 + idx * 190;
+                      return (
+                        <g key={cellId} transform={`translate(${x}, 48)`}>
+                          <rect
+                            width="145"
+                            height="52"
+                            rx="8"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeOpacity="0.35"
+                          />
+                          <text x="12" y="24" fontSize="12" fill="currentColor">
+                            {cellId.slice(0, 14)}
+                          </text>
+                          <text
+                            x="12"
+                            y="42"
+                            fontSize="10"
+                            fill="currentColor"
+                            opacity="0.65"
+                          >
+                            member #{idx + 1}
+                          </text>
+                        </g>
+                      );
+                    })}
+                  </svg>
+                )}
+                <div className="wk-table-wrap">
+                  <table
+                    className="wk-table"
+                    aria-label={`Rules for ${m.name}`}
+                  >
+                    <thead>
+                      <tr>
+                        <th>Source Cell</th>
+                        <th>Destination Cell</th>
+                        <th>Port</th>
+                        <th>Transport</th>
+                        <th>Streams</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {m.rules.length === 0 ? (
+                        <tr>
+                          <td colSpan={5} className="wk-meta">
+                            No directed TCP rules configured in this mesh yet.
+                          </td>
+                        </tr>
+                      ) : (
+                        m.rules.map((r, i) => (
+                          <tr
+                            key={`${r.from_cell}-${r.to_cell}-${r.port}-${i}`}
+                          >
+                            <td>{r.from_cell}</td>
+                            <td>{r.to_cell}</td>
+                            <td>:{r.port}</td>
+                            <td>
+                              <span className="wk-pill">{r.transport}</span>
+                            </td>
+                            <td>{r.active_streams}</td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            );
+          })}
         </div>
       )}
-      <section className="wk-card" aria-label="Long-running services">
-        <div className="wk-card-head">
-          <h3>Long-Running Services ({services.data?.items.length ?? 0})</h3>
-          <span className="wk-pill blue">Indefinite · Auto-restart</span>
-        </div>
-        {(services.data?.items ?? []).length === 0 ? (
-          <p className="wk-meta">
-            No persistent services deployed yet (e.g. databases, web apps, or
-            background workers).
-          </p>
-        ) : (
-          <div className="wk-table-wrap">
-            <table className="wk-table">
-              <thead>
-                <tr>
-                  <th>Service</th>
-                  <th>Project</th>
-                  <th>Runtime</th>
-                  <th>Restart Policy</th>
-                  <th>Health</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(services.data?.items ?? []).map((s) => (
-                  <tr key={s.id}>
-                    <td>
-                      <strong>{s.name}</strong>
-                    </td>
-                    <td>{s.project_id}</td>
-                    <td>
-                      <span className="wk-pill blue">{s.runtime}</span>
-                    </td>
-                    <td>
-                      {s.restart_policy} ({s.restart_count})
-                    </td>
-                    <td>
-                      <span
-                        className={`wk-pill ${s.health === "healthy" ? "ok" : "warn"}`}
-                      >
-                        {s.health}
-                      </span>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
-
-      <section className="wk-card" aria-label="Gateway ingress routes">
-        <div className="wk-card-head">
-          <h3>Gateway Ingress Routes ({routes.data?.items.length ?? 0})</h3>
-          <span className="wk-pill">Reverse Proxy · TLS</span>
-        </div>
-        {(routes.data?.items ?? []).length === 0 ? (
-          <p className="wk-meta">
-            No reverse-proxy HTTPS routes configured yet. Expose service web UIs
-            over WireGuard with Portal OIDC or public TLS.
-          </p>
-        ) : (
-          <div className="wk-table-wrap">
-            <table className="wk-table">
-              <thead>
-                <tr>
-                  <th>Hostname</th>
-                  <th>Target</th>
-                  <th>Auth / TLS</th>
-                  <th>Status</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(routes.data?.items ?? []).map((r) => (
-                  <tr key={r.id}>
-                    <td>
-                      https://{r.hostname}
-                      {r.path_prefix}
-                    </td>
-                    <td>
-                      {r.target_service_id}:{r.target_port}
-                    </td>
-                    <td>
-                      <span className="wk-pill">{r.auth_mode}</span>{" "}
-                      <span className="wk-pill blue">{r.tls_mode}</span>
-                    </td>
-                    <td>
-                      <span className={`wk-pill ${r.enabled ? "ok" : ""}`}>
-                        {r.enabled ? "Active" : "Disabled"}
-                      </span>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
+      <MemberServicesAndIngress
+        csrf={csrf}
+        owner={owner}
+        knownProjects={knownProjects}
+      />
     </div>
   );
 }
@@ -790,14 +1007,35 @@ type StoragePoolOption = {
   reserved_gib: number;
 };
 
-export function StorageWorkspace({ csrf }: { csrf: string; owner: string }) {
+export function StorageWorkspace({
+  csrf,
+  owner,
+  liveCells = [],
+}: {
+  csrf: string;
+  owner: string;
+  liveCells?: Array<{ id: string; name: string }>;
+}) {
   const qc = useQueryClient();
   const [tab, setTab] = useState<"volumes" | "snapshots" | "caches">("volumes");
   const [volName, setVolName] = useState("");
   const [volPool, setVolPool] = useState("");
   const [volSize, setVolSize] = useState(10);
+  const [volMode, setVolMode] = useState<"rwo" | "rwx">("rwo");
   const [feedback, setFeedback] = useState<string | null>(null);
 
+  const policy = useQuery({
+    queryKey: ["work-cloud", "policy"],
+    retry: false,
+    queryFn: async ({ signal }) => {
+      const res = await workspaceCloudRequest<{ policy: PolicyInfo | null }>(
+        csrf,
+        "policy",
+        { signal },
+      );
+      return res.ok ? res.data.policy : null;
+    },
+  });
   const pools = useWorkspaceList<StoragePoolOption>(
     csrf,
     "storage-pools",
@@ -825,6 +1063,19 @@ export function StorageWorkspace({ csrf }: { csrf: string; owner: string }) {
 
   const activePools = pools.data?.items ?? [];
   const effectivePool = volPool || activePools[0]?.id || "";
+  const volItems = volumes.data?.items ?? [];
+  const snapItems = snapshots.data?.items ?? [];
+  const usedGib =
+    volItems.reduce((sum, v) => sum + (v.size_gib || 0), 0) +
+    snapItems.reduce((sum, s) => sum + (s.size_gib || 0), 0);
+  const policyCapGib = policy.data
+    ? policy.data.max_cells_per_owner * policy.data.max_disk_gib_per_cell
+    : 0;
+  const poolCapGib = activePools.reduce(
+    (sum, pool) => sum + Math.max(0, pool.total_gib),
+    0,
+  );
+  const maxGib = Math.max(usedGib, policyCapGib || poolCapGib || 128);
 
   const createVolume = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -846,6 +1097,7 @@ export function StorageWorkspace({ csrf }: { csrf: string; owner: string }) {
         name: volName.trim(),
         pool_id: effectivePool,
         size_gib: Number(volSize),
+        access_mode: volMode,
       },
     });
     setFeedback(res.ok ? `Created volume ${volName.trim()}` : res.error);
@@ -866,13 +1118,34 @@ export function StorageWorkspace({ csrf }: { csrf: string; owner: string }) {
 
   return (
     <div className="wk-stack">
-      <div>
-        <h2>Personal Storage</h2>
-        <p className="wk-meta">
-          Manage persistent volumes, reusable snapshots, and isolated dependency
-          caches.
-        </p>
+      <div className="wk-bar">
+        <div>
+          <h2>Personal Storage</h2>
+          <p className="wk-meta">
+            Manage persistent RWO/RWX volumes, reusable snapshots, and isolated
+            dependency caches.
+          </p>
+        </div>
+        <button
+          type="button"
+          className="wk-btn"
+          aria-label="Refresh storage"
+          onClick={() => {
+            void qc.invalidateQueries({
+              queryKey: ["work-cloud", "storage-pools"],
+            });
+            void qc.invalidateQueries({ queryKey: ["work-cloud", "volumes"] });
+            void qc.invalidateQueries({
+              queryKey: ["work-cloud", "snapshots"],
+            });
+            void qc.invalidateQueries({ queryKey: ["work-cloud", "caches"] });
+          }}
+        >
+          <RefreshCw size={15} /> Refresh
+        </button>
       </div>
+
+      <StorageQuotaBar usedGib={usedGib} maxGib={maxGib} />
 
       <div
         className="wk-tabs"
@@ -975,6 +1248,17 @@ export function StorageWorkspace({ csrf }: { csrf: string; owner: string }) {
                 }}
               />
             </div>
+            <div className="wk-field">
+              <label htmlFor="wk-vol-mode">Access Mode</label>
+              <select
+                id="wk-vol-mode"
+                value={volMode}
+                onChange={(e) => setVolMode(e.target.value as "rwo" | "rwx")}
+              >
+                <option value="rwo">RWO (Single Cell)</option>
+                <option value="rwx">RWX (Shared Multi-Cell)</option>
+              </select>
+            </div>
             <button
               className="wk-btn primary"
               type="submit"
@@ -992,18 +1276,18 @@ export function StorageWorkspace({ csrf }: { csrf: string; owner: string }) {
                   <th>Size</th>
                   <th>State</th>
                   <th>Attached To</th>
-                  <th>Action</th>
+                  <th>Actions</th>
                 </tr>
               </thead>
               <tbody>
-                {(volumes.data?.items ?? []).length === 0 ? (
+                {volItems.length === 0 ? (
                   <tr>
                     <td colSpan={6} className="wk-meta">
                       No persistent volumes yet.
                     </td>
                   </tr>
                 ) : (
-                  (volumes.data?.items ?? []).map((v) => (
+                  volItems.map((v) => (
                     <tr key={v.id}>
                       <td>
                         <strong>{v.name}</strong>{" "}
@@ -1020,16 +1304,25 @@ export function StorageWorkspace({ csrf }: { csrf: string; owner: string }) {
                       </td>
                       <td>{v.attached_cell_id ?? "—"}</td>
                       <td>
-                        {v.state !== "attached" ? (
-                          <button
-                            className="wk-btn danger"
-                            onClick={() => void deleteStorage("volumes", v.id)}
-                          >
-                            <Trash2 size={14} /> Delete
-                          </button>
-                        ) : (
-                          "—"
-                        )}
+                        <div className="wk-presets">
+                          <VolumeAttachControl
+                            csrf={csrf}
+                            volume={v}
+                            liveCells={liveCells}
+                            onDone={(msg) => setFeedback(msg)}
+                          />
+                          {v.state !== "attached" && (
+                            <button
+                              type="button"
+                              className="wk-btn danger"
+                              onClick={() =>
+                                void deleteStorage("volumes", v.id)
+                              }
+                            >
+                              <Trash2 size={14} /> Delete
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))
@@ -1041,50 +1334,13 @@ export function StorageWorkspace({ csrf }: { csrf: string; owner: string }) {
       )}
 
       {tab === "snapshots" && (
-        <div className="wk-table-wrap">
-          <table className="wk-table" aria-label="Personal snapshots">
-            <thead>
-              <tr>
-                <th>Snapshot</th>
-                <th>Pool</th>
-                <th>Size</th>
-                <th>State</th>
-                <th>Action</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(snapshots.data?.items ?? []).length === 0 ? (
-                <tr>
-                  <td colSpan={5} className="wk-meta">
-                    No snapshots saved yet.
-                  </td>
-                </tr>
-              ) : (
-                (snapshots.data?.items ?? []).map((s) => (
-                  <tr key={s.id}>
-                    <td>
-                      <strong>{s.name}</strong>{" "}
-                      <span className="wk-meta">{s.id}</span>
-                    </td>
-                    <td>{s.pool_id}</td>
-                    <td>{s.size_gib} GiB</td>
-                    <td>
-                      <span className="wk-pill ok">{s.state}</span>
-                    </td>
-                    <td>
-                      <button
-                        className="wk-btn danger"
-                        onClick={() => void deleteStorage("snapshots", s.id)}
-                      >
-                        <Trash2 size={14} /> Delete
-                      </button>
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
+        <MemberSnapshotsPanel
+          csrf={csrf}
+          owner={owner}
+          volumes={volItems}
+          snapshots={snapItems}
+          onFeedback={(msg) => setFeedback(msg)}
+        />
       )}
 
       {tab === "caches" && (
@@ -1216,12 +1472,27 @@ export function TemplatesWorkspace({
 
   return (
     <div className="wk-stack">
-      <div>
-        <h2>Launch Templates</h2>
-        <p className="wk-meta">
-          Reuse global, team, or personal Cell templates across both human
-          launches and AI agents.
-        </p>
+      <div className="wk-bar">
+        <div>
+          <h2>Launch Templates</h2>
+          <p className="wk-meta">
+            Reuse global, team, or personal Cell templates across both human
+            launches and AI agents.
+          </p>
+        </div>
+        <button
+          type="button"
+          className="wk-btn"
+          aria-label="Refresh templates"
+          onClick={() => {
+            void qc.invalidateQueries({
+              queryKey: ["work-cloud", "templates"],
+            });
+            void qc.invalidateQueries({ queryKey: ["work-cloud", "images"] });
+          }}
+        >
+          <RefreshCw size={15} /> Refresh
+        </button>
       </div>
       {feedback && <div className="wk-notice">{feedback}</div>}
       {templates.data?.unavailable && (

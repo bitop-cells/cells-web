@@ -16,13 +16,18 @@ import {
   ClipboardList,
   Clock3,
   Copy,
+  FolderOpen,
   HardDrive,
   Layers,
   LayoutGrid,
   Network,
+  Pause,
+  Play,
   RefreshCw,
   Search,
+  Square,
   Terminal,
+  Trash2,
 } from "lucide-react";
 import {
   LaunchCellWizard,
@@ -290,6 +295,157 @@ function CopyId({ id }: { id: string }) {
 
 type PickCell = { inspect: (cell: Cell) => void };
 
+function MemberCellControls({
+  cell,
+  onNavigate,
+}: {
+  cell: Cell;
+  onNavigate: () => void;
+}) {
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [typedId, setTypedId] = useState("");
+  const [actionNote, setActionNote] = useState<string | null>(null);
+  const running = cell.live?.state === "running";
+  const stopped = cell.live?.state === "stopped";
+
+  const copyCommand = async (cmd: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(cmd);
+      setActionNote(`Copied ${label} command: ${cmd}`);
+    } catch {
+      setActionNote(
+        `Run ${cmd} via cells-ctl or your linked agent (${cell.agent}).`,
+      );
+    }
+  };
+
+  return (
+    <section className="wk-cell-controls" aria-label="Cell controls and access">
+      <h4>Lifecycle &amp; interactive access</h4>
+      <div className="wk-presets">
+        <button
+          type="button"
+          className="wk-btn"
+          disabled={!stopped}
+          title={
+            stopped
+              ? "Start this stopped Cell"
+              : "Start is available when the Cell is stopped"
+          }
+          onClick={() =>
+            void copyCommand(`cells-ctl start ${cell.id}`, "Start Cell")
+          }
+        >
+          <Play size={14} /> Start
+        </button>
+        <button
+          type="button"
+          className="wk-btn"
+          disabled={!running}
+          title={
+            running
+              ? "Stop this running Cell"
+              : "Stop is available when the Cell is running"
+          }
+          onClick={() =>
+            void copyCommand(`cells-ctl stop ${cell.id}`, "Stop Cell")
+          }
+        >
+          <Square size={14} /> Stop
+        </button>
+        <button
+          type="button"
+          className="wk-btn"
+          disabled={!running && !stopped}
+          title="Suspend or wake when host snapshot-suspend is enabled"
+          onClick={() =>
+            void copyCommand(
+              running
+                ? `cells-ctl suspend ${cell.id}`
+                : `cells-ctl wake ${cell.id}`,
+              running ? "Suspend Cell" : "Wake Cell",
+            )
+          }
+        >
+          <Pause size={14} /> {stopped ? "Wake" : "Suspend"}
+        </button>
+        <button
+          type="button"
+          className="wk-btn danger"
+          onClick={() => {
+            setConfirmDelete((v) => !v);
+            setTypedId("");
+            setActionNote(null);
+          }}
+        >
+          <Trash2 size={14} /> Delete
+        </button>
+      </div>
+      {confirmDelete && (
+        <div
+          className="wk-notice"
+          role="region"
+          aria-label="Confirm Cell deletion"
+        >
+          <p>
+            Type <code>{cell.id}</code> to confirm permanent deletion of{" "}
+            <strong>{cell.name}</strong>:
+          </p>
+          <div className="wk-form">
+            <div className="wk-field">
+              <label htmlFor={`del-${cell.id}`}>Confirm Cell ID</label>
+              <input
+                id={`del-${cell.id}`}
+                value={typedId}
+                placeholder={cell.id}
+                onChange={(e) => setTypedId(e.target.value)}
+              />
+            </div>
+            <button
+              type="button"
+              className="wk-btn danger"
+              disabled={typedId.trim() !== cell.id}
+              onClick={() => {
+                setConfirmDelete(false);
+                void copyCommand(`cells-ctl delete ${cell.id}`, "Delete Cell");
+              }}
+            >
+              <Trash2 size={14} /> Confirm Delete
+            </button>
+          </div>
+        </div>
+      )}
+      <div className="wk-presets">
+        <a
+          className="wk-btn"
+          href="#cells"
+          onClick={() => {
+            onNavigate();
+            void copyCommand(`cells-ctl shell ${cell.id}`, "Terminal");
+          }}
+        >
+          <Terminal size={14} /> Open Terminal
+        </a>
+        <a
+          className="wk-btn"
+          href="#cells"
+          onClick={() => {
+            onNavigate();
+            void copyCommand(`cells-ctl cp ${cell.id}:/ .`, "Files");
+          }}
+        >
+          <FolderOpen size={14} /> Browse Files
+        </a>
+      </div>
+      {actionNote && (
+        <p className="wk-notice" role="status">
+          {actionNote}
+        </p>
+      )}
+    </section>
+  );
+}
+
 function Machines({ cells, inspect }: { cells: Cell[] } & PickCell) {
   const detailsLabel = Insights ? "View activity" : "View details";
   return (
@@ -312,7 +468,7 @@ function Machines({ cells, inspect }: { cells: Cell[] } & PickCell) {
               <small>Created</small>
               {elapsed(c.created_at)}
             </span>
-            <ChevronDown size={16} />
+            <ChevronDown size={16} aria-hidden="true" />
           </summary>
           <div className="machine-info">
             <MachineFacts cell={c} />
@@ -320,8 +476,9 @@ function Machines({ cells, inspect }: { cells: Cell[] } & PickCell) {
               <code>{c.id}</code>
               <CopyId id={c.id} />
             </div>
-            {(Insights || Lifecycle) && (
+            <div className="wk-presets">
               <button
+                type="button"
                 className="view-activity"
                 onClick={() => inspect(c)}
                 aria-label={detailsLabel + " for " + c.name}
@@ -329,7 +486,19 @@ function Machines({ cells, inspect }: { cells: Cell[] } & PickCell) {
                 {detailsLabel}
                 <ChevronRight size={15} />
               </button>
-            )}
+              {!Lifecycle && (
+                <>
+                  <button
+                    type="button"
+                    className="wk-btn"
+                    onClick={() => inspect(c)}
+                    aria-label={"Open terminal and files for " + c.name}
+                  >
+                    <Terminal size={14} /> Terminal &amp; Files
+                  </button>
+                </>
+              )}
+            </div>
             {!c.live && (
               <p>
                 Ask {c.agent} to check the current state and lease with{" "}
@@ -565,6 +734,7 @@ function Inspector({
           </dl>
           <CopyId id={cell.id} />
           {children}
+          {!Lifecycle && <MemberCellControls cell={cell} onNavigate={close} />}
           {Insights && (
             <Suspense fallback={<p>Checking activity…</p>}>
               <Insights cell={cell} csrf={csrf} offset={offset} />
@@ -855,16 +1025,36 @@ export function Workspace({
     if (!current) select(undefined);
   }, [!!current]);
   if (page === "projects") {
+    const liveProjects = agents
+      .filter((a) => a.cells.length > 0)
+      .map((a) => ({
+        id: a.name,
+        name: a.name,
+        agent: a.name,
+        cells: a.cells.map((c) => ({
+          id: c.id,
+          name: c.name,
+          state: c.live?.state,
+        })),
+      }));
     return (
       <div className="cloud">
-        <ProjectsWorkspace csrf={csrf} />
+        <ProjectsWorkspace
+          csrf={csrf}
+          owner={owner}
+          liveProjects={liveProjects}
+        />
       </div>
     );
   }
   if (page === "storage") {
     return (
       <div className="cloud">
-        <StorageWorkspace csrf={csrf} owner={owner} />
+        <StorageWorkspace
+          csrf={csrf}
+          owner={owner}
+          liveCells={cells.map((c) => ({ id: c.id, name: c.name }))}
+        />
       </div>
     );
   }

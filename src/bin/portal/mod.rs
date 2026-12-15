@@ -222,7 +222,8 @@ fn allowed(req: &Request, origin: &str) -> bool {
         {
             return false;
         }
-        if (h.contains_key("origin") || matches!(*req.method(), Method::POST | Method::DELETE))
+        if (h.contains_key("origin")
+            || matches!(*req.method(), Method::POST | Method::PATCH | Method::DELETE))
             && single(h, "origin") != Some(origin)
         {
             return false;
@@ -374,6 +375,21 @@ async fn session_info(State(app): State<Shared>, h: HeaderMap) -> Reply {
         "fleet_role":role,"expires_in":s.remaining()}),
     ))
 }
+async fn renew_session(State(app): State<Shared>, h: HeaderMap) -> Result<Response, StatusCode> {
+    let (cookie, s) = app.sessions.lock().unwrap().renew(&h)?;
+    let role = s.fleet.as_ref().map(|f| f.role);
+    Ok((
+        [(SET_COOKIE, cookie)],
+        Json(json!({
+            "name": s.member.principal,
+            "csrf": s.csrf,
+            "admin": role == Some(fleet::Role::Admin),
+            "fleet_role": role,
+            "expires_in": s.remaining(),
+        })),
+    )
+        .into_response())
+}
 async fn logout(State(app): State<Shared>, h: HeaderMap) -> Result<Response, StatusCode> {
     #[cfg(any(feature = "member", feature = "lifecycle"))]
     let prior;
@@ -456,6 +472,7 @@ fn router(app: Shared, dist: PathBuf) -> Router {
         .route("/auth/callback", get(callback))
         .route("/auth/logout", post(logout))
         .route("/api/session", get(session_info))
+        .route("/api/session/renew", post(renew_session))
         .route("/api/tasks", get(list))
         .route("/api/tasks/{id}", get(detail))
         .route("/api/tasks/before/{id}", get(older))
@@ -464,6 +481,7 @@ fn router(app: Shared, dist: PathBuf) -> Router {
             "/api/workspace/cloud/{*rest}",
             get(cloud::workspace_proxy)
                 .post(cloud::workspace_proxy)
+                .patch(cloud::workspace_proxy)
                 .delete(cloud::workspace_proxy),
         )
         .fallback(not_found)

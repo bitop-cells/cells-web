@@ -63,7 +63,18 @@ pub(super) fn admin_controller_path(method: &Method, rest: &str) -> Option<Strin
         {
             Some(format!("/v1/admin/storage/{kind}/{id}"))
         }
+        (&Method::POST, ["storage", "volumes", id, action @ ("attach" | "detach")])
+            if valid_id(id) =>
+        {
+            Some(format!("/v1/admin/storage/volumes/{id}/{action}"))
+        }
+        (&Method::POST, ["storage", "snapshots", id, "restore"]) if valid_id(id) => {
+            Some(format!("/v1/admin/storage/snapshots/{id}/restore"))
+        }
         (&Method::GET, ["storage", "orphans"]) => Some("/v1/admin/storage/orphans".into()),
+        (&Method::POST, ["storage", "orphans", "scan"]) => {
+            Some("/v1/admin/storage/orphans/scan".into())
+        }
         (&Method::POST, ["storage", "orphans", id, "reclaim"]) if valid_id(id) => {
             Some(format!("/v1/admin/storage/orphans/{id}/reclaim"))
         }
@@ -122,9 +133,27 @@ pub(super) fn admin_controller_path(method: &Method, rest: &str) -> Option<Strin
         (&Method::GET | &Method::POST, [kind @ ("services" | "ingress")]) => {
             Some(format!("/v1/admin/{kind}"))
         }
+        (&Method::GET, ["services", "reconciler-status"]) => {
+            Some("/v1/admin/services/reconciler-status".into())
+        }
+        (&Method::GET, ["ingress", "gateway-config"]) => {
+            Some("/v1/admin/ingress/gateway-config".into())
+        }
+        (&Method::PATCH, ["services", id]) if valid_id(id) => {
+            Some(format!("/v1/admin/services/{id}"))
+        }
         (&Method::DELETE, [kind @ ("services" | "ingress"), id]) if valid_id(id) => {
             Some(format!("/v1/admin/{kind}/{id}"))
         }
+
+        // Cloud Policy Engine: IAM/Cedar policies & simulator (RC105)
+        (&Method::GET | &Method::POST, ["iam", "policies"]) => {
+            Some("/v1/admin/iam/policies".into())
+        }
+        (&Method::GET | &Method::DELETE, ["iam", "policies", id]) if valid_id(id) => {
+            Some(format!("/v1/admin/iam/policies/{id}"))
+        }
+        (&Method::POST, ["iam", "simulate"]) => Some("/v1/admin/iam/simulate".into()),
 
         _ => None,
     }
@@ -137,8 +166,9 @@ pub(super) fn workspace_controller_path(method: &Method, rest: &str) -> Option<S
         return None;
     }
     match (method, segs.as_slice()) {
-        // Effective policy & self-service agents (RC62 / RC73 / RC86)
+        // Effective policy, direct member Cell launch & self-service agents (RC62 / RC73 / RC86 / RC91)
         (&Method::GET, ["policy"]) => Some("/v1/workspace/policy".into()),
+        (&Method::POST, ["cells"]) => Some("/v1/workspace/cells".into()),
         (&Method::GET | &Method::POST, ["agents"]) => Some("/v1/workspace/agents".into()),
         (&Method::DELETE, ["agents", id]) if valid_id(id) => {
             Some(format!("/v1/workspace/agents/{id}"))
@@ -159,6 +189,14 @@ pub(super) fn workspace_controller_path(method: &Method, rest: &str) -> Option<S
         {
             Some(format!("/v1/workspace/storage/{kind}/{id}"))
         }
+        (&Method::POST, ["storage", "volumes", id, action @ ("attach" | "detach")])
+            if valid_id(id) =>
+        {
+            Some(format!("/v1/workspace/storage/volumes/{id}/{action}"))
+        }
+        (&Method::POST, ["storage", "snapshots", id, "restore"]) if valid_id(id) => {
+            Some(format!("/v1/workspace/storage/snapshots/{id}/restore"))
+        }
 
         // Images & personal/shared templates (RC64 / RC70 / RC72)
         (&Method::GET, ["images"]) => Some("/v1/workspace/images".into()),
@@ -178,9 +216,15 @@ pub(super) fn workspace_controller_path(method: &Method, rest: &str) -> Option<S
         (&Method::GET | &Method::POST, [kind @ ("services" | "ingress")]) => {
             Some(format!("/v1/workspace/{kind}"))
         }
+        (&Method::PATCH, ["services", id]) if valid_id(id) => {
+            Some(format!("/v1/workspace/services/{id}"))
+        }
         (&Method::DELETE, [kind @ ("services" | "ingress"), id]) if valid_id(id) => {
             Some(format!("/v1/workspace/{kind}/{id}"))
         }
+
+        // Member read-only effective IAM/Cedar policies (RC105)
+        (&Method::GET, ["iam", "effective"]) => Some("/v1/workspace/iam/effective".into()),
 
         _ => None,
     }
@@ -374,5 +418,93 @@ mod tests {
         );
         assert!(workspace_controller_path(&Method::POST, "images").is_none());
         assert!(workspace_controller_path(&Method::GET, "audit").is_none());
+
+        // IAM/Cedar Policy Engine & Simulator routes (RC105)
+        assert_eq!(
+            admin_controller_path(&Method::GET, "iam/policies").as_deref(),
+            Some("/v1/admin/iam/policies")
+        );
+        assert_eq!(
+            admin_controller_path(&Method::POST, "iam/policies").as_deref(),
+            Some("/v1/admin/iam/policies")
+        );
+        assert_eq!(
+            admin_controller_path(&Method::GET, "iam/policies/org-scp-1").as_deref(),
+            Some("/v1/admin/iam/policies/org-scp-1")
+        );
+        assert_eq!(
+            admin_controller_path(&Method::DELETE, "iam/policies/org-scp-1").as_deref(),
+            Some("/v1/admin/iam/policies/org-scp-1")
+        );
+        assert_eq!(
+            admin_controller_path(&Method::POST, "iam/simulate").as_deref(),
+            Some("/v1/admin/iam/simulate")
+        );
+        assert!(admin_controller_path(&Method::GET, "iam/simulate").is_none());
+        assert!(admin_controller_path(&Method::DELETE, "iam/policies/BAD/ID").is_none());
+        assert!(admin_controller_path(&Method::GET, "iam/../secrets").is_none());
+
+        assert_eq!(
+            workspace_controller_path(&Method::GET, "iam/effective").as_deref(),
+            Some("/v1/workspace/iam/effective")
+        );
+        assert!(workspace_controller_path(&Method::POST, "iam/effective").is_none());
+        assert!(workspace_controller_path(&Method::GET, "iam/policies").is_none());
+        assert!(workspace_controller_path(&Method::POST, "iam/simulate").is_none());
+
+        // RC91 / RC92 allowlisted member launch, storage restore/attach/scan & service/ingress status routes.
+        assert_eq!(
+            workspace_controller_path(&Method::POST, "cells").as_deref(),
+            Some("/v1/workspace/cells")
+        );
+        assert!(workspace_controller_path(&Method::GET, "cells").is_none());
+        assert!(workspace_controller_path(&Method::DELETE, "cells/c-1").is_none());
+
+        assert_eq!(
+            workspace_controller_path(&Method::POST, "storage/snapshots/snap-1/restore").as_deref(),
+            Some("/v1/workspace/storage/snapshots/snap-1/restore")
+        );
+        assert!(
+            workspace_controller_path(&Method::GET, "storage/snapshots/snap-1/restore").is_none()
+        );
+        assert!(
+            workspace_controller_path(&Method::POST, "storage/snapshots/BAD/restore").is_none()
+        );
+        assert_eq!(
+            workspace_controller_path(&Method::POST, "storage/volumes/vol-1/attach").as_deref(),
+            Some("/v1/workspace/storage/volumes/vol-1/attach")
+        );
+        assert_eq!(
+            workspace_controller_path(&Method::POST, "storage/volumes/vol-1/detach").as_deref(),
+            Some("/v1/workspace/storage/volumes/vol-1/detach")
+        );
+        assert_eq!(
+            workspace_controller_path(&Method::PATCH, "services/svc-1").as_deref(),
+            Some("/v1/workspace/services/svc-1")
+        );
+
+        assert_eq!(
+            admin_controller_path(&Method::POST, "storage/orphans/scan").as_deref(),
+            Some("/v1/admin/storage/orphans/scan")
+        );
+        assert!(admin_controller_path(&Method::GET, "storage/orphans/scan").is_none());
+        assert_eq!(
+            admin_controller_path(&Method::POST, "storage/snapshots/snap-1/restore").as_deref(),
+            Some("/v1/admin/storage/snapshots/snap-1/restore")
+        );
+        assert_eq!(
+            admin_controller_path(&Method::GET, "services/reconciler-status").as_deref(),
+            Some("/v1/admin/services/reconciler-status")
+        );
+        assert!(admin_controller_path(&Method::POST, "services/reconciler-status").is_none());
+        assert_eq!(
+            admin_controller_path(&Method::GET, "ingress/gateway-config").as_deref(),
+            Some("/v1/admin/ingress/gateway-config")
+        );
+        assert!(admin_controller_path(&Method::POST, "ingress/gateway-config").is_none());
+        assert_eq!(
+            admin_controller_path(&Method::PATCH, "services/svc-1").as_deref(),
+            Some("/v1/admin/services/svc-1")
+        );
     }
 }

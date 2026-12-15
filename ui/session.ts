@@ -22,11 +22,17 @@ export const remoteFleet =
 let csrf = "";
 let token = "";
 let notifications: BroadcastChannel | undefined;
+let fleetTimer: number | undefined;
 const fleetSession = z.object({
   csrf: z.string().regex(/^[a-f0-9]{64}$/),
   fleet_role: z.enum(["operator", "admin"]),
   expires_in: z.number().int().min(1).max(1800),
 });
+function scheduleFleetExpiry(seconds: number) {
+  if (fleetTimer !== undefined) window.clearTimeout(fleetTimer);
+  expires = Date.now() + seconds * 1000;
+  fleetTimer = window.setTimeout(() => lock("expired"), seconds * 1000);
+}
 export async function beginFleet(signal: AbortSignal) {
   const r = await portalRequest("session", signal);
   if (!r.ok && ![401, 403].includes(r.status))
@@ -37,13 +43,35 @@ export async function beginFleet(signal: AbortSignal) {
     throw new Error("Sign in required");
   }
   csrf = s.data.csrf;
-  expires = Date.now() + s.data.expires_in * 1000;
-  window.setTimeout(() => lock("expired"), s.data.expires_in * 1000);
+  scheduleFleetExpiry(s.data.expires_in);
   notifications = new BroadcastChannel("cells-session");
   notifications.onmessage = () => lock();
   window.addEventListener("pageshow", (event) => {
     if (event.persisted) lock();
   });
+}
+export async function renewFleetSession(): Promise<{
+  ok: boolean;
+  expiresIn?: number;
+  error?: string;
+}> {
+  if (!remoteFleet || !csrf)
+    return { ok: false, error: "Active portal session required." };
+  try {
+    const r = await portalRequest({ renew: csrf });
+    if (r.status === 401 || r.status === 403) {
+      lock("expired");
+      return { ok: false, error: "Session expired. Please sign in again." };
+    }
+    if (!r.ok) return { ok: false, error: `Renewal failed (${r.status}).` };
+    const parsed = fleetSession.safeParse(await r.json());
+    if (!parsed.success) return { ok: false, error: "Invalid renewal reply." };
+    csrf = parsed.data.csrf;
+    scheduleFleetExpiry(parsed.data.expires_in);
+    return { ok: true, expiresIn: parsed.data.expires_in };
+  } catch {
+    return { ok: false, error: "Network unavailable while renewing session." };
+  }
 }
 let expires = 0;
 export const minutesLeft = () =>
@@ -161,6 +189,7 @@ export function portalRequest(
     | { csrf: string; insights: string }
     | z.infer<typeof lifecycleRequest>
     | { csrf: string; task?: string; before?: string }
+    | { renew: string }
     | { logout: string },
   signal?: AbortSignal,
 ) {
@@ -172,6 +201,13 @@ export function portalRequest(
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   };
   if (request === "session") return fetch("/api/session", options);
+  if ("renew" in request) {
+    return fetch("/api/session/renew", {
+      ...options,
+      method: "POST",
+      headers: { "X-Cells-CSRF": request.renew },
+    });
+  }
   if ("lifecycle" in request) {
     if (import.meta.env.VITE_CELLS_LIFECYCLE !== "1")
       throw new Error("Cell actions disabled");
@@ -281,7 +317,7 @@ function idempotencyKey(): string {
 export async function adminCloudRequest<T = Record<string, unknown>>(
   path: string,
   options: {
-    method?: "GET" | "POST" | "DELETE";
+    method?: "GET" | "POST" | "PATCH" | "DELETE";
     body?: unknown;
     signal?: AbortSignal;
   } = {},
@@ -346,7 +382,7 @@ export async function workspaceCloudRequest<T = Record<string, unknown>>(
   csrfToken: string,
   path: string,
   options: {
-    method?: "GET" | "POST" | "DELETE";
+    method?: "GET" | "POST" | "PATCH" | "DELETE";
     body?: unknown;
     signal?: AbortSignal;
   } = {},

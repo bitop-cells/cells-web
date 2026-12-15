@@ -11,6 +11,8 @@ use subtle::ConstantTimeEq;
 pub const LOGIN: &str = "__Host-cells-login";
 pub const SESSION: &str = "__Host-cells-session";
 pub const WINDOW: Duration = Duration::from_secs(300);
+pub const MAX_SESSION_TTL: Duration = Duration::from_secs(1800);
+const MAX_RENEWAL_SPAN: Duration = Duration::from_secs(8 * 3600);
 const CAPACITY: usize = 512;
 
 // Anchor both limits when the signed identity is verified, before the
@@ -20,6 +22,8 @@ const CAPACITY: usize = 512;
 pub(super) struct Lifetime {
     deadline: Instant,
     expires: SystemTime,
+    max_deadline: Instant,
+    max_expires: SystemTime,
 }
 
 impl Lifetime {
@@ -28,13 +32,12 @@ impl Lifetime {
         Self::bounded(Instant::now(), SystemTime::now(), expires)
     }
     pub(super) fn bounded(start: Instant, wall: SystemTime, expires: SystemTime) -> Option<Self> {
-        let ttl = expires
-            .duration_since(wall)
-            .ok()?
-            .min(Duration::from_secs(1800));
+        let ttl = expires.duration_since(wall).ok()?.min(MAX_SESSION_TTL);
         Some(Self {
             deadline: start.checked_add(ttl)?,
             expires: wall.checked_add(ttl)?,
+            max_deadline: start.checked_add(MAX_RENEWAL_SPAN)?,
+            max_expires: wall.checked_add(MAX_RENEWAL_SPAN)?,
         })
     }
     fn left(self, now: Instant, wall: SystemTime) -> Duration {
@@ -44,6 +47,22 @@ impl Lifetime {
     }
     fn remaining(self) -> Duration {
         self.left(Instant::now(), SystemTime::now())
+    }
+    fn renew(&mut self, now: Instant, wall: SystemTime) -> Option<Duration> {
+        if self.left(now, wall).is_zero() {
+            return None;
+        }
+        let max_left = self
+            .max_deadline
+            .saturating_duration_since(now)
+            .min(self.max_expires.duration_since(wall).unwrap_or_default());
+        let ttl = MAX_SESSION_TTL.min(max_left);
+        if ttl.as_secs() == 0 {
+            return None;
+        }
+        self.deadline = now.checked_add(ttl)?;
+        self.expires = wall.checked_add(ttl)?;
+        Some(ttl)
     }
 }
 
@@ -146,12 +165,16 @@ impl Sessions {
         ttl: Duration,
         fleet: Option<Arc<super::fleet::Fleet>>,
     ) -> Result<HeaderValue, StatusCode> {
+        let now = Instant::now();
+        let wall = SystemTime::now();
         self.insert(
             h,
             member,
             Lifetime {
-                deadline: Instant::now() + ttl,
-                expires: SystemTime::now() + ttl,
+                deadline: now + ttl,
+                expires: wall + ttl,
+                max_deadline: now + MAX_RENEWAL_SPAN,
+                max_expires: wall + MAX_RENEWAL_SPAN,
             },
             fleet,
         )
@@ -231,6 +254,30 @@ impl Sessions {
         }
         Ok(session)
     }
+    pub fn renew(&mut self, h: &HeaderMap) -> Result<(HeaderValue, Session), StatusCode> {
+        self.bound(h)?;
+        let id = cookie(h, SESSION)
+            .ok_or(StatusCode::UNAUTHORIZED)?
+            .to_owned();
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        let session = self.active.get_mut(&id).ok_or(StatusCode::UNAUTHORIZED)?;
+        let ttl = session
+            .lifetime
+            .renew(now, wall)
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        #[cfg(any(feature = "member", feature = "lifecycle", feature = "policy"))]
+        {
+            session.end = session
+                .lifetime
+                .expires
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+                .as_secs();
+        }
+        let header = set(SESSION, &id, ttl);
+        Ok((header, session.clone()))
+    }
     pub fn logout(&mut self, h: &HeaderMap) -> Result<(), StatusCode> {
         self.bound(h)?;
         self.active.remove(cookie(h, SESSION).unwrap());
@@ -264,4 +311,49 @@ fn account_verification_time_is_charged_to_the_signed_lifetime() {
         Duration::from_secs(1788)
     );
     assert!(Lifetime::bounded(start, exp, wall).is_none());
+}
+
+#[test]
+fn lifetime_renew_extends_active_session_and_rejects_expired_or_capped() {
+    let start = Instant::now();
+    let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let mut active = Lifetime::bounded(start, wall, wall + Duration::from_secs(120)).unwrap();
+
+    // Active session can be extended up to MAX_SESSION_TTL.
+    let ttl = active
+        .renew(
+            start + Duration::from_secs(60),
+            wall + Duration::from_secs(60),
+        )
+        .unwrap();
+    assert_eq!(ttl, MAX_SESSION_TTL);
+    assert_eq!(
+        active.left(
+            start + Duration::from_secs(60),
+            wall + Duration::from_secs(60)
+        ),
+        MAX_SESSION_TTL
+    );
+
+    // Renewal past the absolute span cap is clamped or rejected.
+    let near_cap = MAX_RENEWAL_SPAN - Duration::from_secs(100);
+    let mut capped = Lifetime {
+        deadline: start + near_cap + Duration::from_secs(60),
+        expires: wall + near_cap + Duration::from_secs(60),
+        max_deadline: start + MAX_RENEWAL_SPAN,
+        max_expires: wall + MAX_RENEWAL_SPAN,
+    };
+    let clamped = capped.renew(start + near_cap, wall + near_cap).unwrap();
+    assert_eq!(clamped, Duration::from_secs(100));
+
+    // Expired session cannot be renewed.
+    let mut expired = Lifetime::bounded(start, wall, wall + Duration::from_secs(60)).unwrap();
+    assert!(
+        expired
+            .renew(
+                start + Duration::from_secs(61),
+                wall + Duration::from_secs(61)
+            )
+            .is_none()
+    );
 }
