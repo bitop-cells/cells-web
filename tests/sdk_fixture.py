@@ -24,11 +24,15 @@ def python_call(sdk, config, op, args):
         try:
             if op == "list":
                 return [asdict(row) for row in client.list_cells(args.get("key"))]
+            if op == "subscribe":
+                pages = client.subscribe_events(args["after"], limit=args["limit"], max_pages=2)
+                return json.loads(json.dumps([asdict(p) for p in pages]))
             methods = {
+                "events": lambda: client.read_events(args["after"], limit=args["limit"]),
                 "recover": lambda: client.recover(args["key"]),
                 "status": lambda: client.status(args["id"]),
                 "preview": client.preview,
-                "create": lambda: client.create(args["key"], arch="arm64"),
+                "create": lambda: client.create(args["key"], arch=args.get("arch", "arm64")),
                 "exec": lambda: client.exec(cell(), args["command"], command_id=sdk.command_id()),
                 "upload": lambda: client.upload(cell(), args["name"], args["data"], command_id=sdk.command_id()),
                 "download": lambda: client.download(cell(), args["name"]),

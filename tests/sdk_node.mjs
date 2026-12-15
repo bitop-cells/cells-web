@@ -11,7 +11,13 @@ async function exercise() {
     case 'recover': return client.recover(args.key)
     case 'status': return client.status(args.id)
     case 'preview': return client.preview()
-    case 'create': return client.create(args.key, { arch: 'arm64' })
+    case 'events': return client.readEvents(args)
+    case 'subscribe': {
+      const pages = []
+      for await (const page of client.subscribeEvents({ ...args, maxPages: 2 })) pages.push(page)
+      return pages
+    }
+    case 'create': return client.create(args.key, { arch: args.arch ?? 'arm64' })
     case 'exec': return client.exec(args.cell, args.command, { commandId: commandId() })
     case 'upload': return client.upload(args.cell, args.name, args.data, { commandId: commandId() })
     case 'download': return client.download(args.cell, args.name)

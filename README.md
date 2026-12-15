@@ -596,6 +596,21 @@ database and test credentials. The controller's
 [budget feature](https://github.com/bitop-cells/cells-controller#shared-team-budgets-in-a-disposable-installation)
 is disabled by default.
 
+### Verify private runner event delivery
+
+Use the [SDK prerequisites](#verify-python-and-typescript-clients) and a
+fresh isolated lifecycle fixture built from the matching core sources.
+Run `CELLS_TEST_FIRECRACKER=/absolute/path/to/lab ./check events`.
+
+The signed clients first compare interleaved operations from three
+simulated runners to the PostgreSQL activity log. The check drops a page
+in each SDK, reads the same history with the worker offline, and checks
+that neither an owner nor another runner can use a foreign feed. It then
+follows one real ARM64 guest across controller restarts, two boots and
+verified removal. Withdrawal closes access from an existing launcher.
+The replacement feed starts empty. The ordinary `./check stack` also
+checks that standard builds leave the endpoint and tool disabled.
+
 ### Verify Python and TypeScript clients
 
 With a matching `cells-mcp` checkout, Python 3.9 or later, Node 22 and

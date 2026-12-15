@@ -475,6 +475,7 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
     with_snapshots = os.environ.get("CELLS_TEST_SNAPSHOTS") == "1"
     with_volumes = os.environ.get("CELLS_TEST_VOLUMES") == "1"
     with_budgets = os.environ.get("CELLS_TEST_BUDGETS") == "1"
+    with_events = os.environ.get("CELLS_TEST_EVENTS") == "1"
     with_sdk = os.environ.get("CELLS_TEST_SDK") == "1"
     with_handoff = os.environ.get("CELLS_TEST_HANDOFF") == "1"
     with_reader = os.environ.get("CELLS_TEST_PROJECT_READER") == "1"
@@ -483,9 +484,9 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
     assert not budget_snapshots or with_snapshots
     assert sum((with_member, with_previews, with_insights, with_lifecycle, with_policy,
                 with_development, with_templates, with_cache, with_volumes, with_snapshots,
-                with_budgets, with_secrets, with_reader, with_handoff, with_sdk)) <= 1
+                with_budgets, with_secrets, with_reader, with_handoff, with_sdk, with_events)) <= 1
     with_guest_compute = any((with_development, with_templates, with_cache, with_volumes,
-                              with_snapshots, with_budgets, with_secrets, with_reader, with_handoff, with_sdk))
+                              with_snapshots, with_budgets, with_secrets, with_reader, with_handoff, with_sdk, with_events))
     if with_guest_compute:
         assert with_mcp and firecracker and not (with_compute or with_forward or durable or with_sandbox)
     with_guest_portal = with_previews or with_member or with_insights or with_lifecycle or with_policy
@@ -509,12 +510,12 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         compute_task_worker = prepare_compute(
             tmp, env, accounts, provision, durable=durable
         )
-        if with_sdk or with_handoff or with_templates or with_cache or with_volumes or (with_snapshots and not budget_snapshots):
+        if with_events or with_sdk or with_handoff or with_templates or with_cache or with_volumes or (with_snapshots and not budget_snapshots):
             accounts["compute-one"]["quota"] = 1
         if durable or with_guest_portal:
             for person in ("one", "two"):
                 accounts["compute-" + person]["compute_owner"] = "member-" + person
-        if terminal_guest or with_volumes or with_snapshots or with_secrets or with_reader or with_handoff or with_sdk:
+        if terminal_guest or with_volumes or with_snapshots or with_secrets or with_reader or with_handoff or with_sdk or with_events:
             for person in ("one", "two"):
                 accounts["compute-" + person]["compute_owner"] = "compute-owner"
         if with_budgets:
@@ -610,6 +611,14 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         readers = Readers(tmp, api, os.environ["CELLS_TEST_HYBRID_CURL"], sql)
         readers.provision(command, deploy)
     controller = launch_controller()
+    if with_events:
+        from event_fixture import Events
+        stop(controller)
+        events = Events(tmp, root, api, os.environ["CELLS_TEST_HYBRID_CURL"], sql,
+                        stack_binary(root, "cells-mcp", "cells-mcp"))
+        events.verify_startup(stack_binary(root, "cells-controller", "cells-controller"),
+                              controller_options())
+        controller = launch_controller()
     if with_budgets or budget_snapshots:
         from budget_fixture import install, verify_startup
         stop(controller)
@@ -978,6 +987,13 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         project_worker = ComputeWorker()
         project_worker.budget_inspections = 0
         verify_budgets(tmp, sql, project_worker, api, os.environ["CELLS_TEST_HYBRID_CURL"])
+    if with_events:
+        from compute_fixture import ComputeWorker
+        project_worker = ComputeWorker()
+        events.verify(open_mcp, project_worker, restart_controller)
+        stop(child)
+        events.offline(project_worker)
+        child = launch_link()
     if with_sdk:
         from sdk_fixture import verify_preview
         verify_preview(tmp, root, api, stack_binary(root, "cells-mcp", "cells-mcp"), sql)
@@ -1000,6 +1016,12 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             from secret_fixture import install
             install(tmp)
         restart_controller(lambda roster: None)
+    if with_events:
+        from firecracker.managed import ManagedWorker
+        from event_guest import verify_guest
+        project_worker = ManagedWorker(cleanup, firecracker, transfers=True)
+        verify_guest(events, project_worker)
+        events.retire()
     if with_sdk:
         from firecracker.managed import ManagedWorker
         from sdk_fixture import verify_sdks
@@ -1139,6 +1161,8 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             verify_ordinary_preview(tmp, api, sql, curl)
             from handoff_fixture import standard_disabled
             standard_disabled(tmp, api, sql, curl, open_mcp)
+            from event_fixture import standard_events_disabled
+            standard_events_disabled(tmp, api, sql, curl, open_mcp)
         verify_compute_network(tmp, open_mcp, sql, project_worker)
         project_worker = ComputeWorker()
         verify_compute_projects(tmp, open_mcp, sql, project_worker, accounts, api, curl)

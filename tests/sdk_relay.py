@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Consume exactly one successful launch reply before passing EOF to the SDK."""
+"""Consume one successful launch or event page before passing EOF to the SDK."""
 import json
 from pathlib import Path
 import subprocess
@@ -19,6 +19,13 @@ with subprocess.Popen([here / "launcher"], stdin=subprocess.PIPE, stdout=subproc
             message = json.loads(reply)
             assert message["id"] == req["id"] and message["jsonrpc"] == "2.0"
             if req["method"] == "tools/call":
+                if req["params"]["name"] == "read_runner_events":
+                    result = message["result"]
+                    page = result["structuredContent"]
+                    assert not result.get("isError") and page["events"]
+                    with (here / "lost").open("x") as log:
+                        json.dump(page, log)
+                    break
                 assert req["params"]["name"] == "create_cell"
                 result = message["result"]
                 cell = result["structuredContent"]
