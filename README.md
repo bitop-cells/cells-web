@@ -438,6 +438,37 @@ the original settings through a new review. The guest runs Firecracker
 with a simulated service manager. No pilot worker participates.
 See [Runner policy](PORTAL.md#runner-policy-in-the-disposable-stack).
 
+### Verify an offline development image
+
+First follow the [Firecracker prerequisites](#verify-agent-terminals-in-firecracker)
+and [build the pinned development disk](https://github.com/bitop-cells/cells-runtime/tree/main/managed/development).
+Set `image` to the directory containing the two verified outputs. Use a
+new private `lab` path and leave `CELLS_TEST_TERMINAL_GUEST` unset.
+Run these commands from `cells-web` with the other paths set as above.
+
+```bash
+(
+  set -euo pipefail
+  python3 -B tests/firecracker/prepare.py --with-lifecycle --development "${image:?}" \
+    --stage "${worker:?}" --receipt "${receipt:?}" --public "${public:?}" \
+    --boot "${boot:?}" --registry "${registry:?}" --output "${lab:?}"
+  CELLS_TEST_FIRECRACKER="$lab" ./check development
+)
+```
+
+The fixture verifies the signed worker inputs and compares the padded
+Ubuntu drive with the base recorded by the recipe. Only a fresh scratch
+disk changes. The development fixture rejects networking and other
+optional feature combinations. Prepare a separate standard lab for them.
+
+Allow several minutes. The launcher uses the standard 24 tools to
+start an isolated Ubuntu `nano` Cell, format and test Go code offline,
+then run the compiled binary again on the same disk after restart.
+The next Cell must start with the tools and an empty project and build
+cache. Both deletions must leave no supervisor entry, assignment or
+unreleased reservation. The test substitutes placement and the unit
+manager, and requires no enrollment or live account.
+
 ### Verify the combined compute stack
 
 For one repeatable run, set `CELLS_TEST_PG_IMAGE` as above and

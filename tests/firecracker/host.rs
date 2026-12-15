@@ -373,7 +373,7 @@ fn run(id: &str, name: &str, network: &str, expiry: &str, private: bool) -> io::
     fs::write(dir.join("id"), id)?;
     let disk = dir.join("scratch.ext4");
     let status = Command::new("/bin/gzip")
-        .args(["-dc", "/assets/empty.gz"])
+        .args(["-dc", "/assets/scratch.gz"])
         .stdout(fs::File::create_new(&disk)?)
         .status()?;
     require(

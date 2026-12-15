@@ -36,11 +36,13 @@ def exchange(proc, args, timeout=6):
 
 
 @contextmanager
-def machine(lab, *, forward=False, lifecycle=False):
+def machine(lab, *, forward=False, lifecycle=False, development=False):
+    if development and not lifecycle:
+        raise ValueError("development requires the isolated managed host")
     if forward and lifecycle:
         raise ValueError("the lifecycle fixture cannot attach a network")
     lab = Path(lab).resolve(strict=True)
-    verify(lab)
+    verify(lab, development=development)
     command = [lab / "runner", lab / "boot/vmlinux", lab / "lab.cpio"]
     if forward:
         command.append("--forward")

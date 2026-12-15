@@ -10,6 +10,7 @@ use nix::{
 use sha2::{Digest, Sha256};
 use std::{
     io::{BufRead, BufReader},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     os::unix::net::UnixListener,
     process::Child,
     sync::atomic::{AtomicBool, Ordering},
@@ -73,21 +74,34 @@ fn hashes() -> io::Result<()> {
         "wrong test assets",
     )
 }
-fn make_disk(path: &str) -> io::Result<()> {
+fn disk_file(path: &str) -> io::Result<fs::File> {
+    use nix::fcntl::OFlag;
     staging(path, "scratch.ext4")?;
-    let meta = fs::symlink_metadata(path)?;
-    require(meta.is_file() && meta.len() == 1 << 30, "unexpected disk")?;
+    let disk = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
+        .open(path)?;
+    let meta = disk.metadata()?;
+    require(
+        meta.is_file()
+            && meta.nlink() == 1
+            && meta.uid() == 65534
+            && meta.gid() == 65534
+            && meta.len() == 1 << 30,
+        "unexpected disk",
+    )?;
+    Ok(disk)
+}
+
+fn make_disk(path: &str) -> io::Result<()> {
+    let disk = disk_file(path)?;
+    disk.set_len(0)?;
     let success = Command::new("/bin/gzip")
-        .args(["-dc", "/assets/empty.gz"])
-        .stdout(
-            fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(path)?,
-        )
+        .args(["-dc", "/assets/scratch.gz"])
+        .stdout(disk.try_clone()?)
         .status()?;
     require(
-        success.success() && fs::metadata(path)?.len() == 1 << 30,
+        success.success() && disk.metadata()?.len() == 1 << 30,
         "guest disk creation failed",
     )
 }
@@ -325,8 +339,7 @@ pub(super) fn main(argv: &[&str]) -> io::Result<()> {
         ["/usr/bin/sha256sum", "--check", "--status", "SHA256SUMS"] => hashes(),
         ["/usr/sbin/mkfs.ext4", "-q", "-F", "-m", "0", path] => make_disk(path),
         ["/usr/bin/fallocate", "--length", "1073741824", path] => {
-            staging(path, "scratch.ext4")?;
-            let disk = fs::OpenOptions::new().write(true).open(path)?;
+            let disk = disk_file(path)?;
             fallocate(&disk, FallocateFlags::empty(), 0, 1 << 30)?;
             Ok(())
         }

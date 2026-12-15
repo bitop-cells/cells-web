@@ -467,7 +467,10 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
     with_insights = os.environ.get("CELLS_TEST_INSIGHTS") == "1"
     with_lifecycle = os.environ.get("CELLS_TEST_LIFECYCLE") == "1"
     with_policy = os.environ.get("CELLS_TEST_POLICY") == "1"
-    assert sum((with_member, with_previews, with_insights, with_lifecycle, with_policy)) <= 1
+    with_development = os.environ.get("CELLS_TEST_DEVELOPMENT") == "1"
+    assert sum((with_member, with_previews, with_insights, with_lifecycle, with_policy, with_development)) <= 1
+    if with_development:
+        assert with_mcp and firecracker and not (with_compute or with_forward or durable or with_sandbox)
     with_guest_portal = with_previews or with_member or with_insights or with_lifecycle or with_policy
     if with_guest_portal:
         assert with_mcp and (firecracker or with_insights or with_policy) and not (with_compute or with_forward or durable)
@@ -479,11 +482,11 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             (tmp / ("fleet-" + who + "-journal")).mkdir(mode=0o700)
     terminal_guest = os.environ.get("CELLS_TEST_TERMINAL_GUEST")
     assert not (terminal_guest and (with_forward or firecracker))
-    if firecracker and not (with_forward or with_guest_portal):
+    if firecracker and not (with_forward or with_guest_portal or with_development):
         terminal_guest = firecracker
     if terminal_guest:
         assert with_mcp and not with_compute and not durable
-    if with_compute or terminal_guest or with_guest_portal:
+    if with_compute or terminal_guest or with_guest_portal or with_development:
         from compute_fixture import prepare_compute
 
         compute_task_worker = prepare_compute(
@@ -700,6 +703,9 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             if number is None:
                 return None
             timeout = 100 if os.environ.get("CELLS_TEST_LARGE_PROJECT") == "1" else 20
+            # Wait for the managed host's bounded launch result on the larger drive.
+            if with_development and method == "tools/call" and params["name"] == "create_cell":
+                timeout = 45
             assert select.select([proc.stdout], [], [], timeout)[0], method
             reply = json.loads(proc.stdout.readline())
             assert reply["id"] == number
@@ -877,7 +883,7 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         project_worker = SandboxWorker(docker, image, cleanup)
         verify_sandbox(tmp, open_mcp, sql, project_worker)
 
-    if with_compute or terminal_guest or with_guest_portal:
+    if with_compute or terminal_guest or with_guest_portal or with_development:
         def restart_controller(change):
             global controller
             stop(controller)
@@ -903,15 +909,21 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
                       os.environ["CELLS_TEST_HYBRID_CURL"], restart_controller)
         if not firecracker:
             print("Simulated worker only. Set CELLS_TEST_FIRECRACKER for the ARM64 reservation check.")
-    if with_lifecycle or (with_policy and firecracker):
+    if with_lifecycle or with_development or (with_policy and firecracker):
         # The nested supervisor only accepts explicit ARM64 placement.
         sites = json.loads((tmp / "sites").read_text())
         sites["worker"]["arch"] = "arm64"
         (tmp / "sites").write_text(json.dumps(sites))
         restart_controller(lambda roster: None)
+    if with_development:
+        from development.stack import verify_development
+        from firecracker.managed import ManagedWorker
+        project_worker = ManagedWorker(cleanup, firecracker, development=True)
+        verify_development(tmp, open_mcp, sql, project_worker)
     if with_policy and firecracker:
-        from policy.guest import PolicyWorker, verify_guest
-        project_worker = PolicyWorker(cleanup, firecracker)
+        from firecracker.managed import ManagedWorker
+        from policy.guest import verify_guest
+        project_worker = ManagedWorker(cleanup, firecracker)
         verify_guest(tmp, portal, open_mcp, sql, project_worker, api,
                      os.environ["CELLS_TEST_HYBRID_CURL"], restart_controller)
     if with_lifecycle:

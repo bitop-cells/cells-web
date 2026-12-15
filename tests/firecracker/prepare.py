@@ -24,7 +24,15 @@ CURL = "docker.io/library/buildpack-deps@sha256:4c90bdf326e8230cfe469129d1ff3bfa
 ASSETS = "opt/bitop-cells/arm64"
 
 
-def sources():
+def development_recipe():
+    path = ROOT / "cells-runtime/managed/development/build.py"
+    spec = importlib.util.spec_from_file_location("development_build", path)
+    recipe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(recipe)
+    return recipe
+
+
+def sources(development=False):
     """Identify the fixture and the exact sibling sources it builds."""
     paths = [HERE / name for name in ("init", "host.rs", "lifecycle.rs", "runner.m", "prepare.py")]
     paths.append(ROOT / "cells-runtime/managed/init")
@@ -32,7 +40,14 @@ def sources():
         repo = ROOT / name
         paths.extend([repo / "Cargo.toml", repo / "Cargo.lock"])
         paths.extend(p for p in (repo / "src").rglob("*") if p.is_file())
-    return {str(p.relative_to(ROOT)): digest(p) for p in paths}
+    hashes = {str(p.relative_to(ROOT)): digest(p) for p in paths}
+    if development:
+        recipe = development_recipe()
+        for name, value in recipe.RECIPE.items():
+            path = Path(recipe.__file__).with_name(name)
+            hashes[str(path.relative_to(ROOT))] = value
+        hashes["development/scratch.ext4.gz"] = recipe.SCRATCH[1]
+    return hashes
 
 
 def digest(path):
@@ -41,22 +56,22 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def fingerprint(out, expected=None):
+def fingerprint(out, expected=None, *, development=False):
     """Detect stale local builds. The local fixture directory itself must be trusted."""
-    current = sources()
+    current = sources(development)
     if expected is not None and current != expected:
         raise ValueError("sources changed during the Firecracker build")
     return {**current, **{name: digest(out / name)
                           for name in ("runner", "boot/vmlinux", "lab.cpio")}}
 
 
-def verify(out):
+def verify(out, *, development=False):
     info = out.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise ValueError("the disposable lab must be private to this user")
     receipt = out / "checksums.json"
     if (not stat.S_ISREG(receipt.lstat().st_mode)
-            or json.loads(receipt.read_bytes()) != fingerprint(out)):
+            or json.loads(receipt.read_bytes()) != fingerprint(out, development=development)):
         raise ValueError("rebuild the Firecracker lab for these sources")
 
 
@@ -79,12 +94,16 @@ def signed_assets(stage, receipt, public, boot):
     data = {}
     for line in hashes.decode("ascii").splitlines():
         digest, name = line.split()
+        if name not in {"firecracker", "vmlinux", "initrd.gz", "ubuntu.gz"} or name in data:
+            raise ValueError("unexpected or duplicate boot asset")
         path = boot / name
         if not stat.S_ISREG(path.lstat().st_mode):
             raise ValueError("expected a regular boot asset")
         data[name] = path.read_bytes()
         if hashlib.sha256(data[name]).hexdigest() != digest:
             raise ValueError("boot hash mismatch for " + name)
+    if len(data) != 4:
+        raise ValueError("incomplete boot manifest")
     return data
 
 
@@ -205,11 +224,28 @@ def build(tmp, registry, ubuntu, forward, previews=False, member=False, insights
     return output, http
 
 
+def development_mode(args):
+    if args.development is None:
+        return False
+    if (not args.with_lifecycle or args.with_forward or args.with_previews
+            or args.with_insights or args.with_member):
+        raise ValueError("use --development with --with-lifecycle only")
+    return True
+
+
 def prepare(args):
     if platform.system() != "Darwin" or platform.machine() != "arm64" or not os.getuid():
         raise ValueError("use a non-root account on Apple silicon")
-    start = sources()
+    development = development_mode(args)
+    start = sources(development)
     inputs = signed_assets(args.stage, args.receipt, args.public, args.boot)
+    # The signed Ubuntu drive stays unchanged. The development fixture
+    # initializes a fresh private work disk from its own verified bytes.
+    if development:
+        scratch = development_recipe().verified(args.development, inputs["ubuntu.gz"])
+        if hashlib.sha256(scratch).hexdigest() != start["development/scratch.ext4.gz"]:
+            raise ValueError("development recipe changed")
+        print("Isolated scratch image SHA-256", start["development/scratch.ext4.gz"])
     out = args.output.resolve()
     out.mkdir(mode=0o700)
     (out / "boot").mkdir()
@@ -233,7 +269,7 @@ def prepare(args):
             "bin/busybox": guest["bin/busybox"],
             "init": (True, (HERE / "init").read_bytes()),
             "assets/host": (True, (binary / "host").read_bytes()),
-            "assets/empty.gz": (False, (binary / "empty.gz").read_bytes()),
+            "assets/scratch.gz": (False, scratch if development else (binary / "empty.gz").read_bytes()),
             ASSETS + "/initrd.gz": (False, initrd),
         }
         for asset in ("firecracker", "vmlinux", "ubuntu.gz"):
@@ -249,7 +285,7 @@ def prepare(args):
         run("clang", "-fobjc-arc", "-fblocks", "-Wall", "-Werror", "-framework", "Foundation",
             "-framework", "Virtualization", HERE / "runner.m", "-o", out / "runner")
         run("codesign", "--force", "--sign", "-", "--entitlements", entitlements, out / "runner")
-        built = fingerprint(out, expected=start)
+        built = fingerprint(out, expected=start, development=development)
         (out / "checksums.json").write_text(json.dumps(built, sort_keys=True))
         print("Verified both signatures and four base hashes. Test guest SHA-256",
               hashlib.sha256(guest["bin/cells-guest"][1]).hexdigest())
@@ -259,6 +295,7 @@ def prepare(args):
 if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--development", type=Path, help="verified offline development image directory")
     parser.add_argument("--with-previews", action="store_true", help="enable one-use loopback reads in the guest and supervisor")
     parser.add_argument("--with-member", action="store_true", help="enable time-limited member PTY and file access")
     parser.add_argument("--with-insights", action="store_true", help="enable bounded VM resource measurements")
