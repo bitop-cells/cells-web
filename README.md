@@ -413,6 +413,31 @@ The host verifies process exit and scratch removal. This setup does not
 test a physical worker's service manager or storage hardware. The
 [portal guide](PORTAL.md#one-approved-cell-action) describes the boundary.
 
+### Verify administrator quotas
+
+Use the PostgreSQL image and hybrid curl from the
+[combined stack](#verify-the-combined-compute-stack) and run `./check policy`.
+The test creates its own identities, policy key, portal and database.
+It checks membership, administrator and operator roles, a stale review,
+conflicting launch admission and recovery after a lost response. This
+first phase uses a simulated worker. No existing roster is needed.
+
+To test existing allocations on a real guest, prepare the same offline
+ARM64 lab as for [approved Cell actions](#verify-approved-cell-actions).
+Use the resulting directory for the second phase.
+
+```sh
+CELLS_TEST_FIRECRACKER="$lab" ./check policy
+```
+
+The ordinary runner writes a marker in an isolated Ubuntu Cell. An
+administrator pauses new allocations, then the controller restarts.
+The test checks that the runner can still use, stop, restart and delete
+the Cell. It checks admission again with the slot free, then restores
+the original settings through a new review. The guest runs Firecracker
+with a simulated service manager. No pilot worker participates.
+See [Runner policy](PORTAL.md#runner-policy-in-the-disposable-stack).
+
 ### Verify the combined compute stack
 
 For one repeatable run, set `CELLS_TEST_PG_IMAGE` as above and

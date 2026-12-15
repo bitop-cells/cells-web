@@ -200,6 +200,8 @@ impl App {
             })
             .collect();
         let state = Arc::new(Portal {
+            #[cfg(feature = "policy")]
+            policy_proof: Some(cells_core::member::PortalKey::new(&[41; 32])),
             #[cfg(feature = "member")]
             access_proof: Some(cells_core::member::PortalKey::new(&[27; 32])),
             #[cfg(feature = "lifecycle")]
@@ -460,6 +462,15 @@ fn expired_sessions_fail_closed() {
         tasks: Box::new(Controller("alice")),
     });
     let mut headers = HeaderMap::new();
+    // The private account check can complete after token validation.
+    // A login with less than one whole second left cannot issue a cookie.
+    let wall = std::time::SystemTime::now();
+    let limit = session::Lifetime::bounded(Instant::now(), wall, wall + Duration::from_millis(900))
+        .unwrap();
+    assert_eq!(
+        sessions.open_verified(&headers, member.clone(), limit, None),
+        Err(StatusCode::UNAUTHORIZED)
+    );
     let cookie = sessions
         .open(&headers, member, Duration::ZERO, None)
         .unwrap();
@@ -1859,3 +1870,6 @@ mod member_tests;
 #[cfg(feature = "lifecycle")]
 #[path = "tests/lifecycle.rs"]
 mod lifecycle_tests;
+
+#[cfg(feature = "policy")]
+mod policy;

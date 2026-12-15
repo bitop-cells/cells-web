@@ -1,0 +1,179 @@
+/* The overview interleaves the two columns on small screens. */
+.board .runnerPolicy {
+  order: 4;
+}
+.runnerPolicy {
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+.runnerPolicy .panel-head {
+  padding: 0;
+  gap: 0;
+}
+.runnerPolicy[data-state="closed"] .panel-head {
+  border: 0;
+}
+.runnerPolicy h2 {
+  flex: 1;
+  min-width: 0;
+}
+.runnerPolicy h2 button {
+  width: 100%;
+  min-height: 44px;
+  justify-content: start;
+  gap: 8px;
+  border: 0;
+  border-radius: 7px;
+  padding: 6px 14px;
+  font: inherit;
+  letter-spacing: inherit;
+  text-align: left;
+}
+.runnerPolicy .panel-head h2 svg:last-child {
+  margin-left: auto;
+  color: var(--dim);
+}
+.runnerPolicy [aria-expanded="true"] svg:last-child {
+  transform: rotate(90deg);
+}
+.runnerPolicy .policyRefresh {
+  margin-right: 7px;
+  color: var(--accent);
+  font-size: 12px;
+  padding-inline: 7px;
+  border: 0;
+}
+.runnerPolicy .policyRefresh svg {
+  width: 14px;
+}
+.runnerPolicy .policyRefresh[aria-disabled="true"] {
+  cursor: default;
+  color: var(--dim);
+}
+.runnerPolicy button {
+  height: auto;
+  min-height: 32px;
+  max-width: 100%;
+}
+#runner-policy-body:not([hidden]),
+.runnerPolicy .policyReview {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding: 12px 14px;
+}
+.runnerPolicy [role="alert"] {
+  padding: 10px;
+  margin: 0;
+}
+.runnerPolicy label,
+.runnerPolicy .policySummary,
+.runnerPolicy .policyFields {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.runnerPolicy .policySummary,
+.runnerPolicy .policyFields,
+.runnerPolicy .policyReview .inline {
+  flex-wrap: wrap;
+}
+.runnerPolicy .policySummary {
+  padding: 8px 10px;
+  border-radius: 5px;
+  background: var(--raised);
+}
+.runnerPolicy .policyPicker select {
+  flex: 1;
+  min-width: 0;
+  padding-inline: 9px 26px;
+  text-overflow: ellipsis;
+  font-size: 13px;
+}
+.runnerPolicy .policyFields {
+  gap: 6px 16px;
+}
+.runnerPolicy input[type="number"] {
+  width: 62px;
+  padding: 0 7px;
+}
+.runnerPolicy input[aria-invalid="true"] {
+  border-color: var(--warning);
+}
+.runnerPolicy .policyPause {
+  cursor: pointer;
+  min-height: 32px;
+}
+.runnerPolicy input[type="checkbox"] {
+  margin: 0;
+  width: 16px;
+  height: 16px;
+  accent-color: var(--blue);
+  cursor: pointer;
+}
+.runnerPolicy .policyReview {
+  gap: 5px;
+  padding: 12px;
+  border-radius: 6px;
+  background: var(--tint);
+}
+.runnerPolicy .policyReview h3 {
+  font-size: 13px;
+  font-weight: 560;
+  margin-bottom: 3px;
+}
+.runnerPolicy .policyReview .inline {
+  justify-content: end;
+  margin-top: 7px;
+}
+.runnerPolicy details {
+  border-top: 1px solid var(--rule);
+  margin: 0 -14px -12px;
+}
+.runnerPolicy summary {
+  padding: 10px 14px;
+  font-size: 12px;
+  cursor: pointer;
+  color: var(--dim);
+}
+.runnerPolicy summary:hover {
+  color: var(--accent);
+}
+.runnerPolicy summary:focus-visible,
+.runnerPolicy .policyHistory:focus-visible {
+  outline-offset: -3px;
+}
+.runnerPolicy details > small {
+  display: block;
+  padding: 0 14px 12px;
+}
+.runnerPolicy .policyHistory {
+  max-height: min(40dvh, 300px);
+  overflow: auto;
+  scrollbar-width: thin;
+  font-size: 12px;
+}
+.runnerPolicy .policyHistory li {
+  padding-block: 10px;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.runnerPolicy .policyHistory .grow {
+  flex: 1 1 184px;
+}
+.runnerPolicy .policyHistory button {
+  font-size: 12px;
+  padding-inline: 9px;
+}
+@container (max-width: 255px) {
+  .runnerPolicy .policyRefresh {
+    font-size: 0;
+    gap: 0;
+    width: 32px;
+  }
+  .runnerPolicy .policyReview .inline > button {
+    flex: 1 1 auto;
+    padding-inline: 7px;
+  }
+}

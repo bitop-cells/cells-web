@@ -68,7 +68,7 @@ impl Grant {
     }
 }
 impl Fleet {
-    async fn verify(&self) -> Result<Value, StatusCode> {
+    pub(super) async fn verify(&self) -> Result<Value, StatusCode> {
         let me = self.client.get("me").await?;
         if !manager_identity(&me, &self.management.principal) {
             return Err(StatusCode::FORBIDDEN);
@@ -171,9 +171,15 @@ async fn shell(State(app): State<Shared>, req: Request, next: Next) -> Response 
     }
 }
 pub(super) fn routes(app: Shared, file: ServeFile) -> Router<Shared> {
-    Router::new()
+    let router = Router::new()
         .route_service("/admin", file)
-        .route_layer(middleware::from_fn_with_state(app, shell))
+        .route_layer(middleware::from_fn_with_state(app, shell));
+    #[cfg(feature = "policy")]
+    let router = router.route(
+        "/api/admin/runner-policy",
+        get(policy::serve).post(policy::serve),
+    );
+    router
         .route(
             "/api/admin/me",
             get(async |State(app): State<Shared>, h: HeaderMap| read(app, h, "me").await),

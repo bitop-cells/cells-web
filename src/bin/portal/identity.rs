@@ -139,7 +139,7 @@ pub(super) struct Flow {
 pub(super) struct Identity {
     pub subject: String,
     pub groups: Vec<String>,
-    pub lifetime: Duration,
+    pub lifetime: super::session::Lifetime,
 }
 #[derive(Debug)]
 pub(super) enum Failure {
@@ -275,14 +275,12 @@ impl Provider {
         {
             return Err(Failure::Denied);
         }
-        let seconds = (claims.expiration().timestamp() - now).min(1800);
-        if seconds < 1 {
-            return Err(Failure::Invalid);
-        }
+        let lifetime = super::session::Lifetime::from_token(claims.expiration().timestamp())
+            .ok_or(Failure::Invalid)?;
         Ok(Identity {
             groups: claims.additional_claims().groups.clone(),
             subject: claims.subject().as_str().to_owned(),
-            lifetime: Duration::from_secs(seconds as u64),
+            lifetime,
         })
     }
 }

@@ -522,9 +522,11 @@ function Recent({ data }: { data: Fleet }) {
 
 export function Overview({
   data,
+  policy,
   children,
 }: {
   data: Fleet;
+  policy?: React.ReactNode;
   children: React.ReactNode;
 }) {
   const now = Date.now();
@@ -541,6 +543,7 @@ export function Overview({
           <Attention data={data} now={now} />
           <ActiveCells data={data} now={now} />
           <Recent data={data} />
+          {policy}
         </div>
       </div>
     </div>

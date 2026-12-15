@@ -820,6 +820,8 @@ mod tests {
             })
             .collect();
             let state = Arc::new(Portal {
+                #[cfg(feature = "policy")]
+                policy_proof: None,
                 #[cfg(feature = "member")]
                 access_proof: None,
                 #[cfg(feature = "lifecycle")]

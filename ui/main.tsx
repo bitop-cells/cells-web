@@ -1,5 +1,5 @@
 import { Spaces } from "./space";
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   QueryClient,
@@ -42,6 +42,12 @@ import {
 import { useManagement } from "./requests";
 import { Planner, Finder, Modal, type Panel } from "./dialogs";
 import { Services, useServices, mayViewServices, route } from "./services";
+const RunnerPolicy =
+  import.meta.env.VITE_CELLS_POLICY === "1"
+    ? lazy(async () => ({
+        default: (await import("./runnerPolicy")).RunnerPolicy,
+      }))
+    : null;
 function Session() {
   const identity = useQuery({
     queryKey: ["me"],
@@ -389,7 +395,19 @@ function App({ me }: { me: Account }) {
               (id ? (
                 <Details page={page} id={id} data={detail ?? data} />
               ) : page === "overview" ? (
-                <Overview data={data}>
+                <Overview
+                  data={data}
+                  policy={
+                    RunnerPolicy &&
+                    remoteFleet &&
+                    manager &&
+                    me.fleet_role === "admin" ? (
+                      <Suspense fallback={null}>
+                        <RunnerPolicy principal={me.principal} />
+                      </Suspense>
+                    ) : null
+                  }
+                >
                   <Charts
                     hosts={data.hosts}
                     history={history}

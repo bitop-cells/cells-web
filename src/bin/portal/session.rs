@@ -4,7 +4,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use std::{
     collections::HashMap,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
 
@@ -12,6 +12,40 @@ pub const LOGIN: &str = "__Host-cells-login";
 pub const SESSION: &str = "__Host-cells-session";
 pub const WINDOW: Duration = Duration::from_secs(300);
 const CAPACITY: usize = 512;
+
+// Anchor both limits when the signed identity is verified, before the
+// private account lookup. A slow lookup or a clock correction must never
+// grant additional time to a browser or its short-lived portal proofs.
+#[derive(Clone, Copy)]
+pub(super) struct Lifetime {
+    deadline: Instant,
+    expires: SystemTime,
+}
+
+impl Lifetime {
+    pub(super) fn from_token(exp: i64) -> Option<Self> {
+        let expires = UNIX_EPOCH.checked_add(Duration::from_secs(exp.try_into().ok()?))?;
+        Self::bounded(Instant::now(), SystemTime::now(), expires)
+    }
+    pub(super) fn bounded(start: Instant, wall: SystemTime, expires: SystemTime) -> Option<Self> {
+        let ttl = expires
+            .duration_since(wall)
+            .ok()?
+            .min(Duration::from_secs(1800));
+        Some(Self {
+            deadline: start.checked_add(ttl)?,
+            expires: wall.checked_add(ttl)?,
+        })
+    }
+    fn left(self, now: Instant, wall: SystemTime) -> Duration {
+        self.deadline
+            .saturating_duration_since(now)
+            .min(self.expires.duration_since(wall).unwrap_or_default())
+    }
+    fn remaining(self) -> Duration {
+        self.left(Instant::now(), SystemTime::now())
+    }
+}
 
 #[derive(Default)]
 pub struct Sessions {
@@ -24,18 +58,18 @@ pub struct Session {
     pub fleet: Option<Arc<super::fleet::Fleet>>,
     pub csrf: String,
     // Private, independent of both the browser cookie and the CSRF token.
-    #[cfg(any(feature = "member", feature = "lifecycle"))]
+    #[cfg(any(feature = "member", feature = "lifecycle", feature = "policy"))]
     pub login: String,
-    #[cfg(any(feature = "member", feature = "lifecycle"))]
+    #[cfg(any(feature = "member", feature = "lifecycle", feature = "policy"))]
     pub end: u64,
-    deadline: Instant,
+    #[cfg(feature = "policy")]
+    pub review: Arc<tokio::sync::Mutex<super::policy::Review>>,
+    lifetime: Lifetime,
 }
 
 impl Session {
     pub fn remaining(&self) -> u64 {
-        self.deadline
-            .saturating_duration_since(Instant::now())
-            .as_secs()
+        self.lifetime.remaining().as_secs()
     }
 }
 
@@ -104,6 +138,7 @@ impl Sessions {
         }
         self.pending.remove(key).map(|(_, flow)| flow)
     }
+    #[cfg(test)]
     pub fn open(
         &mut self,
         h: &HeaderMap,
@@ -111,8 +146,39 @@ impl Sessions {
         ttl: Duration,
         fleet: Option<Arc<super::fleet::Fleet>>,
     ) -> Result<HeaderValue, StatusCode> {
+        self.insert(
+            h,
+            member,
+            Lifetime {
+                deadline: Instant::now() + ttl,
+                expires: SystemTime::now() + ttl,
+            },
+            fleet,
+        )
+    }
+    pub(super) fn open_verified(
+        &mut self,
+        h: &HeaderMap,
+        member: Arc<Member>,
+        lifetime: Lifetime,
+        fleet: Option<Arc<super::fleet::Fleet>>,
+    ) -> Result<HeaderValue, StatusCode> {
+        if lifetime.remaining().as_secs() == 0 {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        self.insert(h, member, lifetime, fleet)
+    }
+    fn insert(
+        &mut self,
+        h: &HeaderMap,
+        member: Arc<Member>,
+        lifetime: Lifetime,
+        fleet: Option<Arc<super::fleet::Fleet>>,
+    ) -> Result<HeaderValue, StatusCode> {
         let now = Instant::now();
-        self.active.retain(|_, s| s.deadline > now);
+        let wall = SystemTime::now();
+        self.active
+            .retain(|_, s| !s.lifetime.left(now, wall).is_zero());
         if let Some(prior) = cookie(h, SESSION) {
             self.active.remove(prior);
         }
@@ -120,20 +186,24 @@ impl Sessions {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
         let id = token()?;
-        let header = set(SESSION, &id, ttl);
+        let header = set(SESSION, &id, lifetime.remaining());
         self.active.insert(
             id,
             Session {
                 member,
                 fleet,
                 csrf: token()?,
-                #[cfg(any(feature = "member", feature = "lifecycle"))]
+                #[cfg(feature = "policy")]
+                review: Default::default(),
+                #[cfg(any(feature = "member", feature = "lifecycle", feature = "policy"))]
                 login: token()?,
-                #[cfg(any(feature = "member", feature = "lifecycle"))]
-                end: super::access::clock()?
-                    .checked_add(ttl.as_secs())
-                    .ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
-                deadline: now + ttl,
+                #[cfg(any(feature = "member", feature = "lifecycle", feature = "policy"))]
+                end: lifetime
+                    .expires
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+                    .as_secs(),
+                lifetime,
             },
         );
         Ok(header)
@@ -141,7 +211,7 @@ impl Sessions {
     pub fn current(&self, h: &HeaderMap) -> Option<&Session> {
         self.active
             .get(cookie(h, SESSION)?)
-            .filter(|s| s.deadline > Instant::now())
+            .filter(|s| !s.lifetime.remaining().is_zero())
     }
     // A background tab can retain the prior session's UI when another tab
     // signs into a different account. Reject its stale binding on task reads.
@@ -169,4 +239,29 @@ impl Sessions {
         }
         Ok(())
     }
+}
+
+#[test]
+fn account_verification_time_is_charged_to_the_signed_lifetime() {
+    let start = Instant::now();
+    let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let after = Duration::from_secs(12);
+    let exp = wall + Duration::from_secs(15);
+    let login = Lifetime::bounded(start, wall, exp).unwrap();
+    assert_eq!(
+        login.left(start + after, wall + after),
+        Duration::from_secs(3)
+    );
+    assert_eq!(
+        login.left(start + after, wall - after),
+        Duration::from_secs(3)
+    );
+    assert!(login.left(start + after, exp).is_zero());
+    assert!(login.left(start + Duration::from_secs(15), wall).is_zero());
+    let longer = Lifetime::bounded(start, wall, wall + Duration::from_secs(7200)).unwrap();
+    assert_eq!(
+        longer.left(start + after, wall + after),
+        Duration::from_secs(1788)
+    );
+    assert!(Lifetime::bounded(start, exp, wall).is_none());
 }

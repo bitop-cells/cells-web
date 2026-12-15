@@ -67,6 +67,39 @@ An unsuccessful session check closes the history view. A local timer
 also clears My work at the original session deadline, including offline.
 Task detail still requires a separate authorized request.
 
+## Runner policy in the disposable stack
+
+In the [administration lab](README.md#verify-administrator-quotas), sign in
+as a platform administrator and open **Overview → Runner policy**.
+Select the runner and check its owner, network approval, reservations
+and configured maximum. An operator or personal account cannot see the
+panel. The standard portal omits the panel and its route.
+
+1. Choose a quota between one and the configured maximum. It must cover
+   every current reservation, including stopped Cells and uncertain launches.
+2. Select **Pause new allocations** to prevent new launches without
+   stopping existing Cells. Clear it to resume admission.
+3. Select **Review change** and check the runner and the previous and
+   proposed settings. **Cancel** sends nothing. **Confirm change** sends
+   one request. An expired view or a change to usage or revision requires
+   a fresh review.
+4. If the reply is missing, refresh and read **Change history**. Compare
+   the actor, revision, time and values with the current settings. A new
+   page checks for earlier attempts on that login. The portal keeps the
+   count in memory. It stores no policy data or request in the browser.
+5. To undo an edit, choose **Restore** on the relevant event and review
+   the proposed settings again. A restore creates a new revision. It
+   cannot reduce the quota below today's reservations.
+
+This experiment requires the controller and portal `policy` features and
+`VITE_CELLS_POLICY=1` in the UI. The fixture uses a separate 32-byte
+`policy-portal.key` beside the portal configuration and in the controller
+state directory. The controller also requires the manager principal in
+`policy-admins.json`. Leave those files out of standard installations.
+The portal checks the signed groups, explicit admin grant, manager
+identity, same origin, current login and CSRF token. It consumes the
+review before dispatch. Signing out cannot undo an update already sent.
+
 ## One approved Cell action
 
 Only the [disposable stack](README.md#verify-approved-cell-actions) enables
@@ -378,7 +411,8 @@ target/release/cells-portal
 - Use one process and one replica. Login flows are browser-bound, single
   use and expire after five minutes. Opaque, host-only, Secure, HttpOnly,
   SameSite=Lax cookies identify in-memory sessions. Sessions expire by ID
-  token expiration or 30 minutes, whichever comes first. Pending logins
+  token expiration or 30 minutes, whichever comes first. Account lookup
+  time counts toward both deadlines. Pending logins
   and active sessions each have a 512-entry cap. New login attempts can
   displace the oldest pending attempt. Active sessions stay intact. Apply ingress request
   limits, especially to login. A restart invalidates all sessions.

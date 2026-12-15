@@ -4,8 +4,12 @@ mod fleet;
 mod identity;
 #[cfg(feature = "insights")]
 mod insights;
+#[cfg(feature = "policy")]
+mod policy;
 #[cfg(feature = "previews")]
 mod previews;
+#[cfg(any(feature = "member", feature = "lifecycle", feature = "policy"))]
+mod proof;
 mod session;
 mod streams;
 mod workspace;
@@ -93,12 +97,12 @@ fn open_preview_request(preview_id: &str) -> Result<hyper::Request<Full<Bytes>>,
 impl Tasks for Remote {
     #[cfg(feature = "lifecycle")]
     async fn lifecycle(&self, proof: Vec<u8>) -> Result<Value, StatusCode> {
-        self.send(access::request("/v1/workspace/lifecycle", proof)?, 18)
+        self.send(proof::request("/v1/workspace/lifecycle", proof)?, 18)
             .await
     }
     #[cfg(feature = "member")]
     async fn access(&self, proof: Vec<u8>) -> Result<Value, StatusCode> {
-        self.send(access::request("/v1/workspace/access", proof)?, 15)
+        self.send(proof::request("/v1/workspace/access", proof)?, 15)
             .await
     }
     async fn get(&self, path: &str) -> Result<Value, StatusCode> {
@@ -149,6 +153,8 @@ impl Member {
     }
 }
 struct Portal {
+    #[cfg(feature = "policy")]
+    policy_proof: Option<cells_core::member::PortalKey>,
     #[cfg(feature = "lifecycle")]
     lifecycle_proof: Option<cells_core::member::PortalKey>,
     #[cfg(feature = "member")]
@@ -288,13 +294,21 @@ async fn exchange(
         {
             prior = sessions.current(h).cloned();
         }
-        result = sessions.open(h, member.clone(), identity.lifetime, fleet);
+        result = sessions.open_verified(h, member.clone(), identity.lifetime, fleet);
     }
     #[cfg(any(feature = "member", feature = "lifecycle"))]
-    if let Some(s) = prior {
+    if let Some(s) = prior
+        && result.is_ok()
+    {
         access::cancel(app, &s).await
     }
-    result.map_err(|_| Failure::Unavailable)
+    result.map_err(|status| {
+        if status == StatusCode::UNAUTHORIZED {
+            Failure::Invalid
+        } else {
+            Failure::Unavailable
+        }
+    })
 }
 async fn callback(
     State(app): State<Shared>,
@@ -506,10 +520,12 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     };
     let provider = discover().await?;
     let portal = Arc::new(Portal {
+        #[cfg(feature = "policy")]
+        policy_proof: proof::load(&path, &dist, "policy-portal.key")?,
         #[cfg(feature = "member")]
-        access_proof: access::load(&path, &dist, "member-portal.key")?,
+        access_proof: proof::load(&path, &dist, "member-portal.key")?,
         #[cfg(feature = "lifecycle")]
-        lifecycle_proof: access::load(&path, &dist, "lifecycle-portal.key")?,
+        lifecycle_proof: proof::load(&path, &dist, "lifecycle-portal.key")?,
 
         origin: config.origin,
         provider: RwLock::new((Arc::new(provider), Instant::now())),

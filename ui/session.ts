@@ -7,6 +7,7 @@ z.config({ jitless: true });
 declare global {
   interface ImportMetaEnv {
     readonly VITE_CELLS_INSIGHTS?: string;
+    readonly VITE_CELLS_POLICY?: string;
     readonly VITE_CELLS_LIFECYCLE?: string;
     readonly VITE_CELLS_PREVIEWS?: string;
     readonly VITE_CELLS_MEMBER?: string;

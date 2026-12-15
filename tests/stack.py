@@ -466,10 +466,11 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
     with_member = os.environ.get("CELLS_TEST_MEMBER") == "1"
     with_insights = os.environ.get("CELLS_TEST_INSIGHTS") == "1"
     with_lifecycle = os.environ.get("CELLS_TEST_LIFECYCLE") == "1"
-    assert sum((with_member, with_previews, with_insights, with_lifecycle)) <= 1
-    with_guest_portal = with_previews or with_member or with_insights or with_lifecycle
+    with_policy = os.environ.get("CELLS_TEST_POLICY") == "1"
+    assert sum((with_member, with_previews, with_insights, with_lifecycle, with_policy)) <= 1
+    with_guest_portal = with_previews or with_member or with_insights or with_lifecycle or with_policy
     if with_guest_portal:
-        assert with_mcp and (firecracker or with_insights) and not (with_compute or with_forward or durable)
+        assert with_mcp and (firecracker or with_insights or with_policy) and not (with_compute or with_forward or durable)
         for who in ("one", "two"):
             provision("member-" + who)
             accounts["member-" + who] = dict(kind="user", role="member", quota=0)
@@ -516,15 +517,18 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         )
     )
     (tmp / "state").mkdir()
-    if with_member or with_lifecycle:
+    if with_member or with_lifecycle or with_policy:
         # Dedicated disposable proof, distinct from every personal TLS key.
         proof = secrets.token_bytes(32)
+        feature = "lifecycle" if with_lifecycle else "policy" if with_policy else "member"
         for directory in (tmp, tmp / "state"):
-            path = directory / ("lifecycle-portal.key" if with_lifecycle else "member-portal.key")
+            path = directory / (feature + "-portal.key")
             with path.open("xb") as handle:
                 handle.write(proof)
             path.chmod(0o600)
         del proof
+    if with_policy:
+        (tmp / "state" / "policy-admins.json").write_text(json.dumps(["fleet-one"]))
     (tmp / "journal").mkdir()
     link = tmp / ".config/bitop-cells/link"
     link.parent.mkdir(parents=True)
@@ -891,13 +895,27 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             stop(child)
             child = launch_link(legacy=legacy)
 
-    if with_lifecycle:
-        from lifecycle.stack import LifecycleWorker, verify_lifecycle
-        # Only this phase runs the ARM64 supervisor on an actual ARM64 guest.
+    if with_policy:
+        from compute_fixture import ComputeWorker
+        from policy.stack import verify_policy
+        project_worker = ComputeWorker()
+        verify_policy(tmp, portal, open_mcp, sql, project_worker, api,
+                      os.environ["CELLS_TEST_HYBRID_CURL"], restart_controller)
+        if not firecracker:
+            print("Simulated worker only. Set CELLS_TEST_FIRECRACKER for the ARM64 reservation check.")
+    if with_lifecycle or (with_policy and firecracker):
+        # The nested supervisor only accepts explicit ARM64 placement.
         sites = json.loads((tmp / "sites").read_text())
         sites["worker"]["arch"] = "arm64"
         (tmp / "sites").write_text(json.dumps(sites))
         restart_controller(lambda roster: None)
+    if with_policy and firecracker:
+        from policy.guest import PolicyWorker, verify_guest
+        project_worker = PolicyWorker(cleanup, firecracker)
+        verify_guest(tmp, portal, open_mcp, sql, project_worker, api,
+                     os.environ["CELLS_TEST_HYBRID_CURL"], restart_controller)
+    if with_lifecycle:
+        from lifecycle.stack import LifecycleWorker, verify_lifecycle
         project_worker = LifecycleWorker(cleanup, firecracker)
         verify_lifecycle(tmp, portal, open_mcp, sql, project_worker, api,
                          os.environ["CELLS_TEST_HYBRID_CURL"], restart_controller, replace_link)

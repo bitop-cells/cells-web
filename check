@@ -4,9 +4,10 @@ cd "$(dirname "$0")"
 unset CELLS_TEST_PREVIEWS VITE_CELLS_PREVIEWS CELLS_TEST_MEMBER VITE_CELLS_MEMBER
 unset CELLS_TEST_INSIGHTS VITE_CELLS_INSIGHTS
 unset CELLS_TEST_LIFECYCLE VITE_CELLS_LIFECYCLE
+unset CELLS_TEST_POLICY VITE_CELLS_POLICY
 case "${1:-full}" in
   fast|full) ;;
-  stack|forward|relay|terminal|previews|member|insights|lifecycle)
+  stack|forward|relay|terminal|previews|member|insights|lifecycle|policy)
     # Require the direct API probes. A missing dependency must never turn
     # a release run into the smaller simulator-only suite.
     : "${CELLS_TEST_PG_IMAGE:?Set a trusted local PostgreSQL 18 image ID}"
@@ -35,6 +36,10 @@ case "${1:-full}" in
       mcp_features=terminal,probe
     else
       unset CELLS_TEST_TERMINAL_GUEST
+    fi
+    if [[ $1 == policy ]]; then
+      export CELLS_TEST_POLICY=1 VITE_CELLS_POLICY=1
+      controller_features=policy
     fi
     if [[ $1 == lifecycle ]]; then
       : "${CELLS_TEST_FIRECRACKER:?Prepare an isolated Firecracker fixture with --with-lifecycle}"
@@ -76,7 +81,7 @@ case "${1:-full}" in
     else
       (cd ../cells-mcp && cargo build --locked --features "$mcp_features" --bin cells-mcp)
     fi
-    if [[ $1 == previews || $1 == member || $1 == insights || $1 == lifecycle ]]; then
+    if [[ $1 == previews || $1 == member || $1 == insights || $1 == lifecycle || $1 == policy ]]; then
       cargo build --locked --bins --features "$1"
     else
       cargo build --locked --bins
@@ -87,7 +92,7 @@ case "${1:-full}" in
       CELLS_TEST_MCP=0 CELLS_TEST_FORWARD=1 CELLS_TEST_DIST="$dist" python3 -Bu tests/stack.py
       exit 0
     fi
-    if [[ $1 == terminal || $1 == previews || $1 == member || $1 == insights || $1 == lifecycle ]]; then
+    if [[ $1 == terminal || $1 == previews || $1 == member || $1 == insights || $1 == lifecycle || $1 == policy ]]; then
       unset CELLS_TEST_TASKS CELLS_TEST_PORTAL CELLS_TEST_SANDBOX CELLS_TEST_COMPUTE
       CELLS_TEST_MCP=1 CELLS_TEST_DIST="$dist" python3 -Bu tests/stack.py
       exit 0
@@ -101,7 +106,7 @@ case "${1:-full}" in
     export CELLS_TEST_TASKS=1 CELLS_TEST_PORTAL=1 CELLS_TEST_DIST="$dist"
     python3 -Bu tests/stack.py
     exit 0 ;;
-  *) echo 'usage: ./check [fast|full|stack|forward|relay|terminal|previews|member|insights|lifecycle]' >&2; exit 2 ;;
+  *) echo 'usage: ./check [fast|full|stack|forward|relay|terminal|previews|member|insights|lifecycle|policy]' >&2; exit 2 ;;
 esac
 for dep in cells-core; do
   [[ -f "../$dep/Cargo.toml" ]] || { echo "Missing sibling ../$dep" >&2; exit 1; }
@@ -111,6 +116,7 @@ cargo test --locked --quiet
 cargo test --locked --quiet --features previews --bin cells-portal
 cargo test --locked --quiet --features member --bin cells-portal
 cargo test --locked --quiet --features insights --bin cells-portal
+cargo test --locked --quiet --features policy --bin cells-portal
 cargo test --locked --quiet --features lifecycle --bin cells-portal
 cargo test --locked --quiet --all-features --bin cells-portal
 npm test
@@ -148,6 +154,10 @@ if grep -R -F -q 'Check for actions' "$dist/assets"; then
   echo "Experimental member actions leaked into the default bundle" >&2
   exit 1
 fi
+if grep -R -F -q 'runner-policy' "$dist/assets"; then
+  echo "Experimental administrator policy leaked into the default bundle" >&2
+  exit 1
+fi
 VITE_CELLS_PREVIEWS=1 npm run build -- --outDir "$dist/lab"
 CELLS_TEST_DIST="$dist/lab" python3 -B tests/preview/browser.py
 VITE_CELLS_MEMBER=1 npm run build -- --outDir "$dist/member"
@@ -156,3 +166,5 @@ VITE_CELLS_INSIGHTS=1 npm run build -- --outDir "$dist/insights"
 CELLS_TEST_DIST="$dist/insights" python3 -B tests/insights/browser.py
 VITE_CELLS_LIFECYCLE=1 npm run build -- --outDir "$dist/lifecycle"
 CELLS_TEST_DIST="$dist/lifecycle" python3 -B tests/lifecycle/browser.py
+VITE_CELLS_POLICY=1 npm run build -- --outDir "$dist/policy"
+CELLS_TEST_DIST="$dist/policy" python3 -B tests/policy/browser.py
