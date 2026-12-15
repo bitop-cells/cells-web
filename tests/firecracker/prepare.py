@@ -167,7 +167,7 @@ def curl_assets(docker, env):
     return files
 
 
-def build(tmp, registry, ubuntu, forward, previews=False):
+def build(tmp, registry, ubuntu, forward, previews=False, member=False):
     source, output = tmp / "source", tmp / "output"
     for repo in ("cells-core", "cells-runtime"):
         shutil.copytree(ROOT / repo / "src", source / repo / "src")
@@ -189,14 +189,15 @@ def build(tmp, registry, ubuntu, forward, previews=False):
     if not endpoint.startswith(b"unix:///"):
         raise ValueError("local Docker Desktop socket required")
     http = curl_assets(docker, env) if forward else {}
+    features = ",".join(name for name, enabled in (("previews", previews), ("member", member)) if enabled)
     run(*docker, "run", "--rm", "--platform=linux/arm64", "--pull=never",
         "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
         "--pids-limit=128", "--tmpfs=/tmp:rw,nosuid,nodev,exec,mode=1777,size=1536m",
         "--user", f"{os.getuid()}:{os.getgid()}", "-v", f"{source}:/build:ro",
         "-v", f"{tmp}/ubuntu.gz:/ubuntu.gz:ro", "-v", f"{output}:/output",
         "-w", "/build/cells-runtime", RUST, "sh", "-ec",
-        BUILD.replace("--bin cells-guest", "--features previews --bin cells-guest")
-        if previews else BUILD, env=env, timeout=600)
+        BUILD.replace("--bin cells-guest", f"--features {features} --bin cells-guest")
+        if features else BUILD, env=env, timeout=600)
     return output, http
 
 
@@ -211,7 +212,8 @@ def prepare(args):
     (out / "boot/vmlinux").write_bytes(inputs["vmlinux"])
     with tempfile.TemporaryDirectory(dir=out) as temp:
         tmp = Path(temp)
-        binary, http = build(tmp, args.registry, inputs["ubuntu.gz"], args.with_forward, args.with_previews)
+        binary, http = build(tmp, args.registry, inputs["ubuntu.gz"], args.with_forward,
+                             args.with_previews, args.with_member)
         guest = {}
         for name in ("bin/busybox", "bin/vsock.ko", "bin/vmw_vsock_virtio_transport_common.ko",
                      "bin/vmw_vsock_virtio_transport.ko", "etc/ssl/certs/ca-certificates.crt"):
@@ -249,6 +251,7 @@ if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--with-previews", action="store_true", help="enable one-use loopback reads in the guest and supervisor")
+    parser.add_argument("--with-member", action="store_true", help="enable time-limited member PTY and file access")
     parser.add_argument("--with-forward", action="store_true", help="include pinned ARM64 curl in the test host")
     for option in ("stage", "receipt", "public", "boot", "registry", "output"):
         parser.add_argument("--" + option, type=Path, required=True)

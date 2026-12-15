@@ -32,6 +32,11 @@ import {
 } from "./tasks";
 import "./workspace.css";
 
+const MemberAccess =
+  import.meta.env.VITE_CELLS_MEMBER === "1"
+    ? lazy(() => import("./access"))
+    : null;
+
 const Previews =
   import.meta.env.VITE_CELLS_PREVIEWS === "1"
     ? lazy(() => import("./previews"))
@@ -167,7 +172,7 @@ function assignedAgents(data: z.infer<typeof workspace>, ageMs: number) {
   }));
 }
 type Agent = ReturnType<typeof assignedAgents>[number];
-type Cell = Agent["cells"][number];
+export type Cell = Agent["cells"][number];
 
 function leaseLeft(seconds: number) {
   const hours = Math.floor(seconds / 3600);
@@ -857,6 +862,16 @@ export function Workspace({
                 <p>No matching agents.</p>
               )}
             </section>
+          )}
+          {MemberAccess && page === "cells" && (
+            <Suspense fallback={null}>
+              <MemberAccess
+                csrf={csrf}
+                offset={view.offset}
+                cells={filtered}
+                filter={search}
+              />
+            </Suspense>
           )}
           {Previews && page === "cells" && (
             <Suspense fallback={null}>

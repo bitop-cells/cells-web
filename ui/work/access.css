@@ -1,0 +1,232 @@
+.agent-access {
+  container-type: inline-size;
+}
+.agent-access > .panel-heading,
+.agent-access > ul > li,
+.access-session > header,
+.access-session > [role="group"],
+.agent-access [role="timer"],
+.shell-keys,
+.shell-title {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.agent-access > ul > li,
+.access-session {
+  padding: var(--pad);
+}
+.agent-access > ul {
+  list-style: none;
+  padding: 0;
+}
+.agent-access > ul > li + li {
+  border-top: 1px solid var(--line);
+}
+.agent-access > ul > li > svg {
+  color: var(--blue);
+}
+.agent-access > ul > li > div,
+.access-session > header > div {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.agent-access strong {
+  display: block;
+  font-size: 15px;
+}
+.access-session > header > div span,
+.agent-access [role="timer"] {
+  font-size: 13px;
+  color: var(--soft);
+}
+.agent-access [role="timer"] {
+  font-variant-numeric: tabular-nums;
+  gap: 5px;
+}
+.agent-access > ul > li > button,
+.access-session > header button,
+.access-session > [role="group"] button,
+.shell-keys button {
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.agent-access > ul > li > button {
+  background: var(--ink);
+  color: var(--surface);
+}
+.access-session {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.access-session > header button {
+  color: var(--ink);
+}
+.access-session > [role="group"] {
+  gap: 4px;
+}
+.access-session > [role="group"] button {
+  border-color: transparent;
+  color: var(--soft);
+}
+.access-session > [role="group"] button[aria-pressed="true"] {
+  color: var(--blue);
+  background: color-mix(in srgb, var(--blue) 9%, transparent);
+}
+.agent-access button:enabled:hover {
+  border-color: var(--blue);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.shell-screen {
+  --term: 13px/1.45 var(--mono);
+  color: #dce9fc;
+  background: #10192c;
+  border-radius: 10px;
+  min-width: 0;
+}
+.shell-screen:focus-within {
+  box-shadow: 0 0 0 2px var(--blue);
+}
+.shell-screen .shell-title,
+.shell-screen .shell-keys {
+  color: #b4c4dd;
+  background: #18243a;
+  padding: 9px 14px;
+  font: 12px/1.5 var(--mono);
+}
+.shell-screen .shell-title {
+  border-radius: 10px 10px 0 0;
+  justify-content: space-between;
+}
+.shell-screen .shell-keys {
+  border-radius: 0 0 10px 10px;
+  gap: 8px;
+}
+.shell-viewport {
+  padding: 12px;
+  position: relative;
+}
+.shell-viewport > span {
+  position: absolute;
+  visibility: hidden;
+}
+.shell-viewport pre,
+.shell-viewport > span {
+  font: var(--term);
+  font-variant-ligatures: none;
+  letter-spacing: 0;
+}
+.shell-viewport pre {
+  min-height: 8em;
+  height: min(24lh, 58svh);
+  overflow: auto;
+  overscroll-behavior: contain;
+  cursor: text;
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+.shell-viewport pre > div {
+  height: 1lh;
+}
+.shell-viewport .bold {
+  font-weight: 700;
+}
+.shell-viewport .c0 {
+  color: #a3b3ce;
+}
+.shell-viewport .c1 {
+  color: #ff9592;
+}
+.shell-viewport .c2 {
+  color: #83e2b2;
+}
+.shell-viewport .c3 {
+  color: #f7d782;
+}
+.shell-viewport .c4 {
+  color: #8dbdff;
+}
+.shell-viewport .c5 {
+  color: #d9adfc;
+}
+.shell-viewport .c6 {
+  color: #78deef;
+}
+.shell-viewport .c7 {
+  color: #f6faff;
+}
+.shell-viewport .inverse,
+.shell-viewport .caret {
+  color: #111a30;
+  background-color: #b9c9ea;
+}
+.shell-screen:focus-within .caret {
+  background: #7ce4b3;
+}
+.shell-keys button {
+  font-size: 12px;
+  color: #dce9fc;
+  border-color: #445370;
+  padding: 5px 8px;
+}
+.shell-keys textarea {
+  display: block;
+  flex: 1;
+  min-width: 0;
+  min-height: 30px;
+  line-height: 24px;
+  font: inherit;
+  resize: none;
+  overflow: hidden;
+  border: 0;
+  background: none;
+  color: #fff;
+  padding: 6px 2px;
+  outline: none;
+}
+.shell-keys textarea::placeholder {
+  color: #bfd0ec;
+}
+.shell-screen p[role="alert"] {
+  color: #ffcd95;
+  padding: 8px 12px;
+}
+@container (max-width:540px) {
+  .agent-access > ul > li > div,
+  .access-session > header > div {
+    flex: 1 0 calc(100% - 40px);
+  }
+  .access-session > header,
+  .agent-access > ul > li {
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .access-session > header button,
+  .agent-access > ul > li > button {
+    font-size: 13px;
+  }
+  .shell-screen {
+    --term: 12px/1.45 var(--mono);
+  }
+  .shell-viewport {
+    padding: 8px;
+  }
+  .shell-viewport pre {
+    height: min(16lh, 48svh);
+  }
+  .shell-keys > svg {
+    display: none;
+  }
+  .shell-screen .shell-keys {
+    padding: 7px;
+  }
+  .shell-keys textarea {
+    flex-basis: 100%;
+    font-size: 16px;
+  }
+}

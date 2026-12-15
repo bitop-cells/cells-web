@@ -232,16 +232,19 @@ def _withdraw(tmp, open_mcp, sql, worker, api, curl, restart):
           "denied direct and launcher calls, stop without guest exec and deletion.")
 
 
-def _ubuntu_interrupt(tty, client):
+def foreground_sleep():
     # The init shell starts the helper as a background job. Prove that a
     # plain foreground process did not inherit ignored SIGINT. Observe the
     # foreground group in /proc instead of racing sleep with a fixed delay.
-    wait_for_sleep = (
+    return (
         b"PROMPT_COMMAND='printf \"\\nexit-status:%s!\\n\" \"$?\"'; "
         b"(for i in {1..200}; do read -r _ _ _ _ _ _ _ p _ </proc/self/stat; "
         b"if [[ $(<\"/proc/$p/stat\") == \"$p (sleep) S \"* ]]; then "
         b"printf 'running:%s!\\n' sleep; break; fi; sleep .01; done) & sleep 60\n"
     )
+
+def _ubuntu_interrupt(tty, client):
+    wait_for_sleep = foreground_sleep()
     tty.mutate(client, "input", data=_b64(wait_for_sleep))
     tty.until(client, b"running:sleep!")
     tty.mutate(client, "input", data=_b64(b"\x03"))

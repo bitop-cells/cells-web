@@ -1,8 +1,13 @@
 import { z } from "zod";
 
+// Both portals prohibit dynamic code. Skip Zod's new Function capability
+// probe before constructing schemas so validation never trips the CSP.
+z.config({ jitless: true });
+
 declare global {
   interface ImportMetaEnv {
     readonly VITE_CELLS_PREVIEWS?: string;
+    readonly VITE_CELLS_MEMBER?: string;
   }
   interface ImportMeta {
     readonly env: ImportMetaEnv;
@@ -114,6 +119,14 @@ export async function signOut() {
   }
 }
 
+export type AccessCommand =
+  | { action: "connect_files" | "resume" | "close" }
+  | { action: "connect_terminal"; rows: number; cols: number }
+  | { action: "read"; cursor: number }
+  | { action: "input"; sequence: number; data: string }
+  | { action: "resize"; sequence: number; rows: number; cols: number }
+  | { action: "entries" | "file"; path: string };
+
 // The personal portal uses its own same-origin, HttpOnly session. Never
 // forward the local console's pairing token or accept a caller-provided URL.
 export function portalRequest(
@@ -123,6 +136,8 @@ export function portalRequest(
         csrf: string;
         workspace: true;
         previews?: true | { preview_id: string };
+        access?:
+          true | (AccessCommand & { access_id: string; attachment: string });
       }
     | { csrf: string; streams: true }
     | { csrf: string; task?: string; before?: string }
@@ -164,6 +179,29 @@ export function portalRequest(
         options.method = "POST";
         options.headers["Content-Type"] = "application/json";
         options.body = JSON.stringify({ preview_id });
+      }
+    }
+    if (
+      import.meta.env.VITE_CELLS_MEMBER === "1" &&
+      "workspace" in request &&
+      request.access
+    ) {
+      if (request.previews) throw new Error("Ambiguous workspace request");
+      options.headers["X-Cells-View"] = "access";
+      if (request.access !== true) {
+        const { attachment, access_id } = request.access;
+        if (
+          ![access_id, attachment].every(
+            (k) => typeof k === "string" && /^[a-f0-9]{32}$/.test(k),
+          ) ||
+          attachment === access_id
+        )
+          throw new Error("Invalid access identifiers");
+        options.method = "POST";
+        options.headers["Content-Type"] = "application/json";
+        options.body = JSON.stringify(request.access);
+        if (new TextEncoder().encode(options.body).length > 8192)
+          throw new Error("Request too large");
       }
     }
     return fetch("/api/workspace", options);

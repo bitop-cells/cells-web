@@ -200,6 +200,8 @@ impl App {
             })
             .collect();
         let state = Arc::new(Portal {
+            #[cfg(feature = "member")]
+            access_proof: Some(cells_core::member::PortalKey::new(&[27; 32])),
             origin: ORIGIN.into(),
             provider: RwLock::new((Arc::new(provider), Instant::now())),
             ready: Default::default(),
@@ -1847,3 +1849,7 @@ mod preview_tests {
         );
     }
 }
+
+#[cfg(feature = "member")]
+#[path = "tests/access.rs"]
+mod member_tests;

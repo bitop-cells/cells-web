@@ -163,6 +163,10 @@ pub(super) async fn read(State(app): State<Shared>, method: Method, h: HeaderMap
             member_read(app, h, "/v1/workspace/streams", streams::checked).await
         }
         Some("streams") => Err(StatusCode::METHOD_NOT_ALLOWED),
+        #[cfg(feature = "member")]
+        Some("access") if method == Method::GET => access::run(app, h, None).await,
+        #[cfg(feature = "member")]
+        Some("access") => Err(StatusCode::METHOD_NOT_ALLOWED),
         #[cfg(feature = "previews")]
         Some("previews") if method == Method::GET => {
             member_read(app, h, "/v1/workspace/previews", previews::checked_list).await
@@ -216,6 +220,80 @@ async fn member_read(
         return Err(StatusCode::UNAUTHORIZED);
     }
     Ok(Json(workspace))
+}
+
+#[cfg(any(feature = "previews", feature = "member"))]
+fn is_json_content_type(h: &HeaderMap) -> bool {
+    let Some(raw) = single(h, "content-type") else {
+        return false;
+    };
+    let mut parts = raw.split(';');
+    let Some(media) = parts.next() else {
+        return false;
+    };
+    if !media.trim().eq_ignore_ascii_case("application/json") {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(param) => {
+            parts.next().is_none()
+                && param.trim().split_once('=').is_some_and(|(k, v)| {
+                    k.eq_ignore_ascii_case("charset") && v.eq_ignore_ascii_case("utf-8")
+                })
+        }
+    }
+}
+
+#[cfg(any(feature = "previews", feature = "member"))]
+pub(super) async fn json_body(
+    h: &HeaderMap,
+    body: axum::body::Body,
+    limit: usize,
+) -> Result<Bytes, StatusCode> {
+    use http_body_util::{BodyExt, LengthLimitError, Limited};
+    if !is_json_content_type(h) {
+        return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+    if h.contains_key("content-length") {
+        let Some(len) = single(h, "content-length").and_then(|v| v.parse::<usize>().ok()) else {
+            return Err(StatusCode::BAD_REQUEST);
+        };
+        if len > limit {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+    }
+    let bytes = tokio::time::timeout(Duration::from_secs(2), Limited::new(body, limit).collect())
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .map_err(|err| {
+            if err.downcast_ref::<LengthLimitError>().is_some() {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_REQUEST
+            }
+        })?
+        .to_bytes();
+    Ok(bytes)
+}
+
+#[cfg(any(feature = "previews", feature = "member"))]
+pub(super) async fn action(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    body: axum::body::Body,
+) -> Response {
+    const VIEW: &str = "x-cells-view";
+    let result = match single(&h, VIEW) {
+        #[cfg(feature = "member")]
+        Some("access") => access::run(app, h, Some(body)).await,
+        #[cfg(feature = "previews")]
+        Some("previews") => previews::open(app, h, body).await,
+        Some("streams") => Err(StatusCode::METHOD_NOT_ALLOWED),
+        None if !h.contains_key(VIEW) => Err(StatusCode::METHOD_NOT_ALLOWED),
+        _ => Err(StatusCode::BAD_REQUEST),
+    };
+    ([("vary", VIEW)], result).into_response()
 }
 
 #[cfg(test)]

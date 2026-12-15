@@ -1,3 +1,5 @@
+#[cfg(feature = "member")]
+mod access;
 mod fleet;
 mod identity;
 #[cfg(feature = "previews")]
@@ -59,6 +61,10 @@ struct Mapping {
 #[async_trait::async_trait]
 trait Tasks: Send + Sync {
     async fn get(&self, path: &str) -> Result<Value, StatusCode>;
+    #[cfg(feature = "member")]
+    async fn access(&self, _proof: Vec<u8>) -> Result<Value, StatusCode> {
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    }
     #[cfg(feature = "previews")]
     async fn open_preview(&self, _preview_id: &str) -> Result<Value, StatusCode> {
         Err(StatusCode::SERVICE_UNAVAILABLE)
@@ -79,6 +85,10 @@ fn open_preview_request(preview_id: &str) -> Result<hyper::Request<Full<Bytes>>,
 }
 #[async_trait::async_trait]
 impl Tasks for Remote {
+    #[cfg(feature = "member")]
+    async fn access(&self, proof: Vec<u8>) -> Result<Value, StatusCode> {
+        self.send(access::request(proof)?, 15).await
+    }
     async fn get(&self, path: &str) -> Result<Value, StatusCode> {
         let request = hyper::Request::get(path)
             .header("host", NAME)
@@ -127,6 +137,8 @@ impl Member {
     }
 }
 struct Portal {
+    #[cfg(feature = "member")]
+    access_proof: Option<cells_core::member::PortalKey>,
     origin: String,
     provider: RwLock<(Arc<Provider>, Instant)>,
     ready: tokio::sync::Mutex<Option<(Instant, StatusCode)>>,
@@ -253,11 +265,22 @@ async fn exchange(
         .as_ref()
         .filter(|f| f.permits(&identity.groups))
         .cloned();
-    app.sessions
-        .lock()
-        .unwrap()
-        .open(h, member.clone(), identity.lifetime, fleet)
-        .map_err(|_| Failure::Unavailable)
+    let result;
+    #[cfg(feature = "member")]
+    let prior;
+    {
+        let mut sessions = app.sessions.lock().unwrap();
+        #[cfg(feature = "member")]
+        {
+            prior = sessions.current(h).cloned();
+        }
+        result = sessions.open(h, member.clone(), identity.lifetime, fleet);
+    }
+    #[cfg(feature = "member")]
+    if let Some(s) = prior {
+        access::cancel(app, &s).await
+    }
+    result.map_err(|_| Failure::Unavailable)
 }
 async fn callback(
     State(app): State<Shared>,
@@ -292,7 +315,18 @@ async fn session_info(State(app): State<Shared>, h: HeaderMap) -> Reply {
     ))
 }
 async fn logout(State(app): State<Shared>, h: HeaderMap) -> Result<Response, StatusCode> {
-    app.sessions.lock().unwrap().logout(&h)?;
+    #[cfg(feature = "member")]
+    let prior;
+    {
+        let mut sessions = app.sessions.lock().unwrap();
+        #[cfg(feature = "member")]
+        {
+            prior = sessions.bound(&h)?.clone();
+        }
+        sessions.logout(&h)?;
+    }
+    #[cfg(feature = "member")]
+    access::cancel(&app, &prior).await;
     Ok((
         [(SET_COOKIE, session::set(SESSION, "", Duration::ZERO))],
         StatusCode::NO_CONTENT,
@@ -346,10 +380,9 @@ fn router(app: Shared, dist: PathBuf) -> Router {
     if app.members.values().any(|m| m.fleet.is_some()) {
         routes = routes.merge(fleet::routes(app.clone(), shell.clone()));
     }
-    #[cfg(not(feature = "previews"))]
     let workspace_route = get(workspace::read);
-    #[cfg(feature = "previews")]
-    let workspace_route = get(workspace::read).post(previews::open);
+    #[cfg(any(feature = "previews", feature = "member"))]
+    let workspace_route = workspace_route.post(workspace::action);
     routes
         .route_service("/", shell.clone())
         .route_service("/work", shell)
@@ -459,6 +492,9 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     };
     let provider = discover().await?;
     let portal = Arc::new(Portal {
+        #[cfg(feature = "member")]
+        access_proof: access::load(&path, &dist)?,
+
         origin: config.origin,
         provider: RwLock::new((Arc::new(provider), Instant::now())),
         ready: Default::default(),

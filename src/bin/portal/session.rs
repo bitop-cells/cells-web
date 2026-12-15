@@ -23,6 +23,11 @@ pub struct Session {
     pub member: Arc<Member>,
     pub fleet: Option<Arc<super::fleet::Fleet>>,
     pub csrf: String,
+    // Private, independent of both the browser cookie and the CSRF token.
+    #[cfg(feature = "member")]
+    pub login: String,
+    #[cfg(feature = "member")]
+    pub end: u64,
     deadline: Instant,
 }
 
@@ -122,6 +127,12 @@ impl Sessions {
                 member,
                 fleet,
                 csrf: token()?,
+                #[cfg(feature = "member")]
+                login: token()?,
+                #[cfg(feature = "member")]
+                end: super::access::clock()?
+                    .checked_add(ttl.as_secs())
+                    .ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
                 deadline: now + ttl,
             },
         );

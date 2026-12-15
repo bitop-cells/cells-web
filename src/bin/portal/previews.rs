@@ -4,11 +4,9 @@
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cells_web::{cell_id, hex_id};
-use http_body_util::{BodyExt, LengthLimitError, Limited};
 use serde::Serialize;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const VIEW: &str = "x-cells-view";
 const MAX_PREVIEWS: usize = 256;
 const MAX_AGE: u64 = 5;
 const MAX_SKEW: u64 = 5;
@@ -331,61 +329,9 @@ fn checked_open(
     .map_err(|_| StatusCode::BAD_GATEWAY)
 }
 
-fn is_json_content_type(h: &HeaderMap) -> bool {
-    let Some(raw) = single(h, "content-type") else {
-        return false;
-    };
-    let mut parts = raw.split(';');
-    let Some(media) = parts.next() else {
-        return false;
-    };
-    if !media.trim().eq_ignore_ascii_case("application/json") {
-        return false;
-    }
-    match parts.next() {
-        None => true,
-        Some(param) => {
-            parts.next().is_none()
-                && param.trim().split_once('=').is_some_and(|(k, v)| {
-                    k.eq_ignore_ascii_case("charset") && v.eq_ignore_ascii_case("utf-8")
-                })
-        }
-    }
-}
-
-async fn open_inner(app: Shared, h: HeaderMap, body: axum::body::Body) -> Reply {
-    match single(&h, VIEW) {
-        Some("previews") => {}
-        None if !h.contains_key(VIEW) => return Err(StatusCode::METHOD_NOT_ALLOWED),
-        Some("streams") => return Err(StatusCode::METHOD_NOT_ALLOWED),
-        _ => return Err(StatusCode::BAD_REQUEST),
-    }
+pub(super) async fn open(app: Shared, h: HeaderMap, body: axum::body::Body) -> Reply {
     let member = app.sessions.lock().unwrap().bound(&h)?.member.clone();
-    if !is_json_content_type(&h) {
-        return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
-    }
-    if h.contains_key("content-length") {
-        let Some(len) = single(&h, "content-length").and_then(|v| v.parse::<usize>().ok()) else {
-            return Err(StatusCode::BAD_REQUEST);
-        };
-        if len > MAX_OPEN_BODY {
-            return Err(StatusCode::PAYLOAD_TOO_LARGE);
-        }
-    }
-    let bytes = tokio::time::timeout(
-        Duration::from_secs(2),
-        Limited::new(body, MAX_OPEN_BODY).collect(),
-    )
-    .await
-    .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
-    .map_err(|err| {
-        if err.downcast_ref::<LengthLimitError>().is_some() {
-            StatusCode::PAYLOAD_TOO_LARGE
-        } else {
-            StatusCode::BAD_REQUEST
-        }
-    })?
-    .to_bytes();
+    let bytes = workspace::json_body(&h, body, MAX_OPEN_BODY).await?;
     let req: OpenRequest = serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
     if !hex_id(&req.preview_id) {
         return Err(StatusCode::BAD_REQUEST);
@@ -425,15 +371,6 @@ async fn open_inner(app: Shared, h: HeaderMap, body: axum::body::Body) -> Reply 
         return Err(StatusCode::UNAUTHORIZED);
     }
     Ok(Json(opened))
-}
-
-pub(super) async fn open(
-    State(app): State<Shared>,
-    h: HeaderMap,
-    body: axum::body::Body,
-) -> Response {
-    let result = open_inner(app, h, body).await;
-    ([("vary", VIEW)], result).into_response()
 }
 
 #[cfg(test)]

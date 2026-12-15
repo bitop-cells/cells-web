@@ -7,7 +7,8 @@ remain loopback applications. Never forward either one to a public host.
 The portal exposes a sign-in shell at `/` and `/work`. Only authenticated
 sessions can read tasks. By default the portal registers no administration
 routes. An explicit fleet mapping enables the separate Administration
-workspace. Neither workspace accepts guest commands or raw file requests. A browser cannot choose an owner or supply
+workspace. In standard builds neither workspace accepts guest commands
+or raw file requests. A browser cannot choose an owner or supply
 an upstream identity. Files in the web distribution must be public assets.
 
 **My work** opens on Overview. The map groups assigned Cells by agent.
@@ -85,6 +86,36 @@ clears it. A member who already saw the image may have saved a copy.
 
 See [Verify member app snapshots](README.md#verify-member-app-snapshots)
 for prerequisites and the remaining renderer limitations.
+
+## Browser access in the disposable stack
+
+The optional `member` feature and `VITE_CELLS_MEMBER=1` enable **Agent
+access** in the **Cells** view. The standard build omits the panel and
+the selector. [Run the test](README.md#verify-browser-access) only with
+disposable data. Keep the pilot workspace read-only.
+
+The portal and controller share an independent 32-byte test key. Store
+the portal copy as `member-portal.key` next to the private configuration
+outside the served tree, mode 0600. The launcher and browser never get
+this key. The browser uses the same origin, CSRF token and workspace
+path with `X-Cells-View: access`. The portal signs each typed operation
+for one personal credential and an independent, per-login nonce.
+Logout or login replacement invalidates the session locally before the
+portal attempts cleanup. A second sign-in as the same member cannot take
+over an attached offer.
+
+Use **Browse files** for read-only access to the guest's `/work`. A
+**Terminal** grant also opens a root shell in the Cell. The browser
+renders terminal characters and limited styles as inert text. After an
+interrupted connection, choose **Resume terminal** in the same login.
+Check the current shell before typing more. The portal cannot reconstruct
+all scrollback or prove that an earlier command had no effect.
+
+Choose **Close session** to end the grant. Leaving the page only closes
+the local view. The guest enforces the original deadline even if the
+controller cannot reach it. Revocation prevents further delivery but
+cannot recall displayed bytes or undo input. Independent detached jobs
+can outlive a shell, so use a fresh VM and verify its teardown.
 
 ## Identity contract
 

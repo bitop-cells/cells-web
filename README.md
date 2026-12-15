@@ -331,6 +331,29 @@ JavaScript and external fetches are disabled. The bridge accepts a fixed
 number of RGB scanlines and builds a new PNG. A production renderer
 needs its own reviewed sandbox, resource controls and release process.
 
+### Verify browser access
+
+Use the [Firecracker prerequisites](#verify-agent-terminals-in-firecracker)
+and the same disposable PostgreSQL image and hybrid curl as the combined
+stack. Set a new private output directory for `lab`.
+
+```sh
+python3 -B tests/firecracker/prepare.py --with-member \
+  --stage "$worker" --receipt "$receipt" --public "$public" \
+  --boot "$boot" --registry "$registry" --output "$lab"
+CELLS_TEST_FIRECRACKER="$lab" ./check member
+```
+
+This builds the optional member portal, controller and launcher and uses
+a private test key, a signed OIDC fixture and an Ubuntu Firecracker guest.
+The guest filesystem, vsock, shell and job control are real. Worker
+placement, inventory and service units are simulated. The test discards
+its credentials and VM. The prepared boot assets stay in `lab`.
+
+Keep these builds separate from the deployed portal. The
+[access guide](PORTAL.md#browser-access-in-the-disposable-stack) explains
+the login and cleanup boundaries.
+
 ### Verify the combined compute stack
 
 For one repeatable run, set `CELLS_TEST_PG_IMAGE` as above and

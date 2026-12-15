@@ -455,7 +455,10 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
     firecracker = os.environ.get("CELLS_TEST_FIRECRACKER")
     with_forward = os.environ.get("CELLS_TEST_FORWARD") == "1"
     with_previews = os.environ.get("CELLS_TEST_PREVIEWS") == "1"
-    if with_previews:
+    with_member = os.environ.get("CELLS_TEST_MEMBER") == "1"
+    assert not (with_member and with_previews)
+    with_guest_portal = with_previews or with_member
+    if with_guest_portal:
         assert with_mcp and firecracker and not (with_compute or with_forward or durable)
         for who in ("one", "two"):
             provision("member-" + who)
@@ -465,17 +468,17 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             (tmp / ("fleet-" + who + "-journal")).mkdir(mode=0o700)
     terminal_guest = os.environ.get("CELLS_TEST_TERMINAL_GUEST")
     assert not (terminal_guest and (with_forward or firecracker))
-    if firecracker and not (with_forward or with_previews):
+    if firecracker and not (with_forward or with_guest_portal):
         terminal_guest = firecracker
     if terminal_guest:
         assert with_mcp and not with_compute and not durable
-    if with_compute or terminal_guest or with_previews:
+    if with_compute or terminal_guest or with_guest_portal:
         from compute_fixture import prepare_compute
 
         compute_task_worker = prepare_compute(
             tmp, env, accounts, provision, durable=durable
         )
-        if durable or with_previews:
+        if durable or with_guest_portal:
             for person in ("one", "two"):
                 accounts["compute-" + person]["compute_owner"] = "member-" + person
         if terminal_guest:
@@ -503,6 +506,15 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         )
     )
     (tmp / "state").mkdir()
+    if with_member:
+        # Dedicated disposable proof, distinct from every personal TLS key.
+        proof = secrets.token_bytes(32)
+        for directory in (tmp, tmp / "state"):
+            path = directory / "member-portal.key"
+            with path.open("xb") as handle:
+                handle.write(proof)
+            path.chmod(0o600)
+        del proof
     (tmp / "journal").mkdir()
     link = tmp / ".config/bitop-cells/link"
     link.parent.mkdir(parents=True)
@@ -849,7 +861,7 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         project_worker = SandboxWorker(docker, image, cleanup)
         verify_sandbox(tmp, open_mcp, sql, project_worker)
 
-    if with_compute or terminal_guest or with_previews:
+    if with_compute or terminal_guest or with_guest_portal:
         def restart_controller(change):
             global controller
             stop(controller)
@@ -858,17 +870,24 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             (ctrl / "accounts.json").write_text(json.dumps(roster))
             controller = launch_controller()
 
-    if with_previews:
+    if with_guest_portal:
         from portal_fixture import launch_portal
-        from preview.renderer import Renderer
-        from preview.workspace import PreviewWorker, verify_previews
         portal = launch_portal(tmp, root, env, api, cleanup, stop, port)
-        renderer = Renderer(tmp, docker, cleanup)
+
         def replace_link():
             global child
             stop(child)
             child = launch_link()
 
+    if with_member:
+        from member.stack import MemberWorker, verify_member
+        project_worker = MemberWorker(cleanup, firecracker)
+        verify_member(tmp, portal, open_mcp, sql, project_worker, api,
+                      os.environ["CELLS_TEST_HYBRID_CURL"], restart_controller, replace_link)
+    if with_previews:
+        from preview.renderer import Renderer
+        from preview.workspace import PreviewWorker, verify_previews
+        renderer = Renderer(tmp, docker, cleanup)
         project_worker = PreviewWorker(cleanup, firecracker)
         verify_previews(tmp, portal, open_mcp, sql, project_worker, renderer,
                         api, os.environ["CELLS_TEST_HYBRID_CURL"], restart_controller, replace_link)
