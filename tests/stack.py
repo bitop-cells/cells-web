@@ -475,14 +475,15 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
     with_snapshots = os.environ.get("CELLS_TEST_SNAPSHOTS") == "1"
     with_volumes = os.environ.get("CELLS_TEST_VOLUMES") == "1"
     with_budgets = os.environ.get("CELLS_TEST_BUDGETS") == "1"
+    with_reader = os.environ.get("CELLS_TEST_PROJECT_READER") == "1"
     with_secrets = os.environ.get("CELLS_TEST_SECRETS") == "1"
     budget_snapshots = os.environ.get("CELLS_TEST_SNAPSHOT_BUDGETS") == "1"
     assert not budget_snapshots or with_snapshots
     assert sum((with_member, with_previews, with_insights, with_lifecycle, with_policy,
                 with_development, with_templates, with_cache, with_volumes, with_snapshots,
-                with_budgets, with_secrets)) <= 1
+                with_budgets, with_secrets, with_reader)) <= 1
     with_guest_compute = any((with_development, with_templates, with_cache, with_volumes,
-                              with_snapshots, with_budgets, with_secrets))
+                              with_snapshots, with_budgets, with_secrets, with_reader))
     if with_guest_compute:
         assert with_mcp and firecracker and not (with_compute or with_forward or durable or with_sandbox)
     with_guest_portal = with_previews or with_member or with_insights or with_lifecycle or with_policy
@@ -511,7 +512,7 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         if durable or with_guest_portal:
             for person in ("one", "two"):
                 accounts["compute-" + person]["compute_owner"] = "member-" + person
-        if terminal_guest or with_volumes or with_snapshots or with_secrets:
+        if terminal_guest or with_volumes or with_snapshots or with_secrets or with_reader:
             for person in ("one", "two"):
                 accounts["compute-" + person]["compute_owner"] = "compute-owner"
         if with_budgets:
@@ -602,6 +603,10 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             raise RuntimeError("disposable controller unavailable")
         return controller
 
+    if with_reader:
+        from reader_fixture import Readers
+        readers = Readers(tmp, api, os.environ["CELLS_TEST_HYBRID_CURL"], sql)
+        readers.provision(command, deploy)
     controller = launch_controller()
     if with_budgets or budget_snapshots:
         from budget_fixture import install, verify_startup
@@ -660,6 +665,7 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         compute=None,
         principal=None,
         extra_env=None,
+        reader=None,
         expect_error=False,
     ):
         binary = stack_binary(root, "cells-mcp", "cells-mcp")
@@ -669,7 +675,16 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             CELLS_RUNNER_DIR=str(runner),
             CELLS_RUNNER_PRINCIPAL="builder",
         )
-        if submitter:
+        launch = [binary]
+        if reader is not None:
+            assert with_reader
+            launch.append("project-reader")
+            settings = dict(PATH=env["PATH"], CELLS_API_ADDRESS=address, **reader)
+            if expect_error:
+                result = sp.run(launch, env=settings, cwd=d, input=b"", capture_output=True, timeout=10)
+                assert result.returncode != 0 and not result.stdout
+                return result.stderr.decode(errors="replace")
+        elif submitter:
             settings.update(
                 CELLS_TASK_MODE="submit",
                 CELLS_RUNNER_PRINCIPAL=submitter,
@@ -727,7 +742,7 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
                 assert (
                     bad.returncode and b"Expected a named service runner" in bad.stderr
                 )
-        proc = sp.Popen([binary], env=settings, cwd=d, stdin=sp.PIPE, stdout=sp.PIPE)
+        proc = sp.Popen(launch, env=settings, cwd=d, stdin=sp.PIPE, stdout=sp.PIPE)
         cleanup.callback(stop, proc)
 
         def send(method, params, number=None):
@@ -950,6 +965,10 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
                       os.environ["CELLS_TEST_HYBRID_CURL"], restart_controller)
         if not firecracker:
             print("Simulated worker only. Set CELLS_TEST_FIRECRACKER for the ARM64 reservation check.")
+    if with_reader:
+        from compute_fixture import ComputeWorker
+        project_worker = ComputeWorker()
+        readers.verify(open_mcp, project_worker, restart_controller)
     if with_budgets:
         from budget_fixture import verify_budgets
         from compute_fixture import ComputeWorker
@@ -971,6 +990,13 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             from secret_fixture import install
             install(tmp)
         restart_controller(lambda roster: None)
+    if with_reader:
+        from firecracker.managed import ManagedWorker
+        from reader_guest import verify_guest
+        project_worker = ManagedWorker(cleanup, firecracker)
+        readers.wait_for_link()
+        verify_guest(tmp, open_mcp, sql, project_worker, restart_controller, readers.proof)
+        print("PASS project-only access through two real ARM64 boots, withdrawal after deletion and cleanup")
     if with_secrets:
         from secret_guest import verify_pipe
         from secret_fixture import SecretWorker, verify_secrets

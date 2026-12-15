@@ -596,6 +596,32 @@ database and test credentials. The controller's
 [budget feature](https://github.com/bitop-cells/cells-controller#shared-team-budgets-in-a-disposable-installation)
 is disabled by default.
 
+### Verify project-specific credentials
+
+Use the [stack prerequisites](#verify-the-combined-compute-stack) and
+[signed ARM64 inputs](#verify-agent-terminals-in-firecracker) on the
+Apple silicon lab machine. Use a fresh private output directory.
+
+```bash
+(
+  set -euo pipefail
+  python3 -B tests/firecracker/prepare.py --with-lifecycle \
+    --stage "${worker:?}" --receipt "${receipt:?}" --public "${public:?}" \
+    --boot "${boot:?}" --registry "${registry:?}" --output "${lab:?}"
+  CELLS_TEST_FIRECRACKER="$lab" ./check project-reader
+)
+```
+
+The first phase issues disposable client identities, uses a simulated
+multi-Cell worker and checks the private API and one-tool launcher.
+The test covers a sibling project, a same-named project on another
+runner, a lost issuance reply, competing withdrawals, expiration and
+retirement. The second phase boots one real offline Firecracker Cell
+twice. The reader keeps access across controller and guest restart.
+Deleting the Cell must deny the reader before the project changes
+revision. Cleanup verifies disk and unit removal, released quota and
+withdrawn grants. The standard stack uses its existing launcher.
+
 ### Verify a one-use synthetic check
 
 Use the [stack prerequisites](#verify-the-combined-compute-stack), the

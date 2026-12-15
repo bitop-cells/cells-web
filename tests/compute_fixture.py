@@ -1568,9 +1568,9 @@ def _hybrid(curl, tmp, api, role, method, path, body=None, key=None, *, idempote
         "--connect-to", f"{host}:{api}", "--max-time", "8",
         "--write-out", "\n%{http_code}", "-X", method,
     ]
+    if idempotency and (body is not None or key is not None):
+        cmd += ["-H", "Idempotency-Key: " + (key or secrets.token_hex(16))]
     if body is not None:
-        if idempotency:
-            cmd += ["-H", "Idempotency-Key: " + (key or secrets.token_hex(16))]
         cmd += ["--json", json.dumps(body)]
     raw, status = sp.check_output(cmd + [f"https://{host}{path}"]).rsplit(b"\n", 1)
     try:
