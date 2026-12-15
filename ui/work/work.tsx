@@ -180,6 +180,8 @@ function Row({
 
 export function Work({ me, signOut }: { me: Session; signOut: () => void }) {
   const [page, setPage] = useState(section);
+  // Survive navigation to Tasks and back, but never carry a clock across logins.
+  const [serverOffset, setServerOffset] = useState(0);
   const [linked, setLinked] = useState(linkedTask);
   useEffect(() => {
     const navigate = () => {
@@ -356,7 +358,12 @@ export function Work({ me, signOut }: { me: Session; signOut: () => void }) {
             <TaskDetails key={linked} id={linked} csrf={me.csrf} />
           </section>
         ) : page !== "tasks" ? (
-          <Workspace csrf={me.csrf} page={page} />
+          <Workspace
+            csrf={me.csrf}
+            page={page}
+            serverOffset={serverOffset}
+            setServerOffset={setServerOffset}
+          />
         ) : (
           <>
             <section className="heading">

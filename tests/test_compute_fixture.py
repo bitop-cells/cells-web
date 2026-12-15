@@ -61,6 +61,50 @@ def _sample_policy(now=100):
 
 
 class ComputeFixtureTests(unittest.TestCase):
+    def test_wait_for_fit_retries_only_the_advisory_busy_read(self):
+        from compute_fixture import _Client
+
+        spec = {"class": "nano", "image": "ubuntu", "ttl": 300}
+        busy = {"result": {"isError": True, "content": [{
+            "type": "text", "text": "The preview service or quota ledger is busy. Try again later.",
+        }]}}
+        fit = {"result": {"structuredContent": {"decision": "fits"}}}
+        deny = {"result": {"isError": True, "content": [{"type": "text", "text": "denied"}]}}
+        send = mock.Mock(side_effect=[busy, fit, deny])
+        client = _Client(send, None)
+        with mock.patch("compute_fixture.time.sleep") as pause:
+            client.wait_for_fit(spec, time.monotonic() + 1)
+            with self.assertRaisesRegex(AssertionError, "preview failed"):
+                client.wait_for_fit(spec, time.monotonic() + 1)
+            with self.assertRaisesRegex(AssertionError, "did not register"):
+                client.wait_for_fit(spec, time.monotonic() - 1)
+            pause.assert_called_once()
+        self.assertEqual(send.call_args_list, [
+            mock.call("tools/call", {"name": "preview_cell", "arguments": spec}, i)
+            for i in (3, 4, 5)
+        ])
+
+    def test_cleanup_requires_exact_id_and_confirmed_absence(self):
+        import project_fixture as fixture
+
+        cid = "a" * 64
+        with mock.patch.object(fixture.sp, "run") as stop, \
+             mock.patch.object(fixture.sp, "check_output") as listing:
+            with self.assertRaises(ValueError):
+                fixture.stop_container(["docker"], cid[:12])
+            stop.assert_not_called()
+            stop.return_value.returncode = 1  # --rm already collected it.
+            listing.return_value = b""
+            fixture.stop_container(["docker"], cid)
+            self.assertEqual(listing.call_args.args[0][-1], "id=" + cid)
+            listing.return_value = cid.encode()
+            with mock.patch.object(fixture.time, "monotonic", side_effect=[0, 4]):
+                with self.assertRaisesRegex(RuntimeError, "still present"):
+                    fixture.stop_container(["docker"], cid)
+            listing.side_effect = OSError("test daemon unavailable")
+            with self.assertRaises(OSError):
+                fixture.stop_container(["docker"], cid)
+
     def test_worker_multi_guest_isolation_lifecycle_and_errors(self):
         worker = ComputeWorker()
         cells = {}

@@ -6,6 +6,7 @@ z.config({ jitless: true });
 
 declare global {
   interface ImportMetaEnv {
+    readonly VITE_CELLS_INSIGHTS?: string;
     readonly VITE_CELLS_PREVIEWS?: string;
     readonly VITE_CELLS_MEMBER?: string;
   }
@@ -140,6 +141,7 @@ export function portalRequest(
           true | (AccessCommand & { access_id: string; attachment: string });
       }
     | { csrf: string; streams: true }
+    | { csrf: string; insights: string }
     | { csrf: string; task?: string; before?: string }
     | { logout: string },
   signal?: AbortSignal,
@@ -161,6 +163,19 @@ export function portalRequest(
   }
   // A new login in another tab must not switch the account under this page.
   options.headers = { "X-Cells-CSRF": request.csrf };
+  if ("insights" in request) {
+    if (
+      import.meta.env.VITE_CELLS_INSIGHTS !== "1" ||
+      "workspace" in request ||
+      "streams" in request ||
+      typeof request.insights !== "string" ||
+      !/^c-[a-f0-9]{32}$/.test(request.insights)
+    )
+      throw new Error("Invalid Cell activity request");
+    options.headers["X-Cells-View"] = "insights";
+    options.headers["X-Cells-Cell"] = request.insights;
+    return fetch("/api/workspace", options);
+  }
   if ("workspace" in request || "streams" in request) {
     if ("streams" in request) options.headers["X-Cells-View"] = "streams";
     if (

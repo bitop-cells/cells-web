@@ -2,6 +2,8 @@
 mod access;
 mod fleet;
 mod identity;
+#[cfg(feature = "insights")]
+mod insights;
 #[cfg(feature = "previews")]
 mod previews;
 mod session;

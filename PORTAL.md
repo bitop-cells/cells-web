@@ -67,6 +67,30 @@ An unsuccessful session check closes the history view. A local timer
 also clears My work at the original session deadline, including offline.
 Task detail still requires a separate authorized request.
 
+## Cell activity in the disposable stack
+
+Build the supervisor, worker link, controller and portal with `insights` and the UI with
+`VITE_CELLS_INSIGHTS=1` only in the [isolated test](README.md#verify-cell-activity).
+Open an assigned Cell in **My work**. **Operation log** lists up to 20
+recent operations by its agent, newest first. Each time records the
+original request, with the most recent state beside it. Confirmation means that
+the worker replied. It says nothing about a command's exit code.
+Commands, file names, output and host details stay private.
+
+**Resource use** shows CPU seconds accumulated since this boot, memory
+in MiB and the number of operating system tasks on the worker for that
+Cell. The panel needs a running inventory observation with the same
+generation and lease. It refreshes about every ten seconds while open.
+The browser hides measurements at lease expiry or after 15 seconds and
+hides the log on a failed refresh or after 25 seconds. A missing reading
+leaves the log available. Zero is a measurement.
+
+The browser uses `GET /api/workspace` with its personal session, CSRF
+header, `X-Cells-View: insights` and one `X-Cells-Cell` ID. The portal
+uses the member credential, checks the selected ID, owner and timestamps,
+then checks the session again. There is no guest session or fleet
+credential involved. The standard build keeps this selector disabled.
+
 ## One-use snapshots in the disposable stack
 
 Only the lab builds the portal with `previews` and its browser bundle

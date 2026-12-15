@@ -97,6 +97,7 @@ workspace_data = [
     ]),
 ]
 workspace_status = 200
+workspace_time = None
 workspace_views = []
 strip_streams_view = False
 streams_status = 200
@@ -155,7 +156,7 @@ def intercept(route):
         if view is None or strip_streams_view:
             return route.fulfill(
                 status=workspace_status,
-                json=dict(observed_at=int(time.time()), agents=workspace_data),
+                json=dict(observed_at=workspace_time or int(time.time()), agents=workspace_data),
             )
         at = int(time.time()) - streams_age
         agents = [
@@ -288,6 +289,18 @@ with sync_playwright() as pw:
     sample.update(observed_at=int(time.time()) - 3, expires_at=int(time.time()) - 1)
     refresh.click()
     expect(page.locator(".machine-list .lease-left")).to_have_text("Lease expired")
+    # A slightly older response arriving after expiry must never restart
+    # the countdown. Keep the same clock across a visit to Tasks.
+    workspace_time = sample["observed_at"]
+    nav.get_by_role("link", name="Tasks").click()
+    expect(page.locator(".machine-list")).to_have_count(0)
+    nav.get_by_role("link", name="Cells").click()
+    expect(page.locator(".machine-list summary")).to_have_count(3)
+    page.get_by_role("searchbox").fill("9e2f48")
+    expect(page.locator(".machine-list summary")).to_have_count(1)
+    assert page.locator(".machine-list .lease-left").inner_text().strip() == "Lease expired"
+    page.locator(".machine-list summary").click()
+    workspace_time = None
     sample["unexpected"] = "refuse this response"
     refresh.click()
     expect(page.get_by_role("alert")).to_contain_text("inventory unavailable")
@@ -370,6 +383,37 @@ with sync_playwright() as pw:
     stream_projects[1]["open"] = 1
     recovered()
     expect(counts.nth(1)).to_have_text("1 established TCP stream")
+
+    # A streams observation can be a few seconds ahead of inventory. Once
+    # the later clock has expired a lease, losing that query must not give
+    # the Cell more time. Exercise both paths without a new inventory read.
+    for change in ("navigate", "streams failure"):
+        probe = browser.new_page()
+        probe.on("pageerror", lambda exc: errors.append(str(exc)))
+        probe.route("**/*", intercept)
+        probe.clock.install()
+        workspace_time = int(time.time())
+        sample.update(observed_at=workspace_time, expires_at=workspace_time + 13)
+        streams_age = -5
+        probe.goto(ORIGIN + "/work#agents")
+        expect(probe.locator(".stream-count")).to_have_count(4)
+        lease = probe.locator(".machine-list summary").filter(
+            has_text="sandbox-9e2f48c191af"
+        ).locator(".lease-left")
+        expect(lease).to_contain_text("left")
+        probe.clock.fast_forward(9100)
+        expect(lease).to_have_text("Lease expired")
+        if change == "navigate":
+            probe.get_by_role("link", name="Cells", exact=True).click()
+            expect(probe.locator(".project-connections")).to_have_count(0)
+        else:
+            streams_status = 503
+            probe.clock.fast_forward(1200)
+            expect(probe.locator(".connections-unknown").first).to_be_visible()
+        assert lease.inner_text().strip() == "Lease expired", change
+        probe.close()
+        streams_status, streams_age, workspace_time = 200, 0, None
+    sample.update(observed_at=int(time.time()), expires_at=int(time.time()) + 300)
     workspace_status = 503
     refresh.click()
     expect(page.get_by_role("alert")).to_contain_text("inventory unavailable")

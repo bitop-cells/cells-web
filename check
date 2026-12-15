@@ -2,13 +2,14 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 unset CELLS_TEST_PREVIEWS VITE_CELLS_PREVIEWS CELLS_TEST_MEMBER VITE_CELLS_MEMBER
+unset CELLS_TEST_INSIGHTS VITE_CELLS_INSIGHTS
 case "${1:-full}" in
   fast|full) ;;
-  stack|forward|relay|terminal|previews|member)
+  stack|forward|relay|terminal|previews|member|insights)
     # Require the direct API probes. A missing dependency must never turn
     # a release run into the smaller simulator-only suite.
     : "${CELLS_TEST_PG_IMAGE:?Set a trusted local PostgreSQL 18 image ID}"
-    if [[ $1 == stack || $1 == terminal || $1 == previews || $1 == member ]]; then
+    if [[ $1 != forward && $1 != relay ]]; then
       : "${CELLS_TEST_HYBRID_CURL:?Set the absolute path to curl with X25519MLKEM768 support}"
       [[ "$CELLS_TEST_HYBRID_CURL" = /* && -x "$CELLS_TEST_HYBRID_CURL" ]] || {
         echo 'CELLS_TEST_HYBRID_CURL must point to an executable' >&2; exit 2;
@@ -16,7 +17,7 @@ case "${1:-full}" in
     fi
     controller_features=pg
     mcp_features=sandbox,probe
-    if [[ $1 == terminal || $1 == forward || $1 == previews || $1 == member ]]; then
+    if [[ $1 != stack && $1 != relay ]]; then
       if [[ -n ${CELLS_TEST_FIRECRACKER:-} ]]; then
         [[ -z ${CELLS_TEST_TERMINAL_GUEST:-} && "$CELLS_TEST_FIRECRACKER" = /* &&
            -x "$CELLS_TEST_FIRECRACKER/runner" ]] || exit 2
@@ -46,30 +47,40 @@ case "${1:-full}" in
       controller_features=previews
       mcp_features=previews,probe
     fi
+    if [[ $1 == insights ]]; then
+      export CELLS_TEST_INSIGHTS=1 VITE_CELLS_INSIGHTS=1
+      controller_features=insights
+    fi
     unset CELLS_TEST_FORWARD CELLS_TEST_RELAY
     unset CELLS_TEST_PLANNER CELLS_TEST_LARGE_PROJECT CELLS_TEST_PROJECT
     export CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$PWD/target/stack" CELLS_TEST_STACK_BUILD=1
     (cd ../cells-controller && cargo build --locked --features "$controller_features" --bin cells-controller)
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    dist="$work/dist"
     (cd ../cells-agent && cargo build --locked --bin cells-link)
+    if [[ $1 == insights ]]; then
+      export CELLS_TEST_LEGACY_LINK="$work/cells-link"
+      cp "$CARGO_TARGET_DIR/debug/cells-link" "$CELLS_TEST_LEGACY_LINK"
+      (cd ../cells-agent && cargo build --locked --features insights --bin cells-link)
+    fi
     if [[ $1 == forward ]]; then
       (cd ../cells-cli && cargo build --locked --bin cells-ctl)
     else
       (cd ../cells-mcp && cargo build --locked --features "$mcp_features" --bin cells-mcp)
     fi
-    if [[ $1 == previews || $1 == member ]]; then
+    if [[ $1 == previews || $1 == member || $1 == insights ]]; then
       cargo build --locked --bins --features "$1"
     else
       cargo build --locked --bins
     fi
-    dist=$(mktemp -d)
-    trap 'rm -rf "$dist"' EXIT
     npm run build -- --outDir "$dist"
     if [[ $1 == forward ]]; then
       unset CELLS_TEST_RELAY CELLS_TEST_TASKS CELLS_TEST_PORTAL CELLS_TEST_SANDBOX CELLS_TEST_COMPUTE
       CELLS_TEST_MCP=0 CELLS_TEST_FORWARD=1 CELLS_TEST_DIST="$dist" python3 -Bu tests/stack.py
       exit 0
     fi
-    if [[ $1 == terminal || $1 == previews || $1 == member ]]; then
+    if [[ $1 == terminal || $1 == previews || $1 == member || $1 == insights ]]; then
       unset CELLS_TEST_TASKS CELLS_TEST_PORTAL CELLS_TEST_SANDBOX CELLS_TEST_COMPUTE
       CELLS_TEST_MCP=1 CELLS_TEST_DIST="$dist" python3 -Bu tests/stack.py
       exit 0
@@ -83,7 +94,7 @@ case "${1:-full}" in
     export CELLS_TEST_TASKS=1 CELLS_TEST_PORTAL=1 CELLS_TEST_DIST="$dist"
     python3 -Bu tests/stack.py
     exit 0 ;;
-  *) echo 'usage: ./check [fast|full|stack|forward|relay|terminal|previews|member]' >&2; exit 2 ;;
+  *) echo 'usage: ./check [fast|full|stack|forward|relay|terminal|previews|member|insights]' >&2; exit 2 ;;
 esac
 for dep in cells-core; do
   [[ -f "../$dep/Cargo.toml" ]] || { echo "Missing sibling ../$dep" >&2; exit 1; }
@@ -92,6 +103,7 @@ cargo fmt --check
 cargo test --locked --quiet
 cargo test --locked --quiet --features previews --bin cells-portal
 cargo test --locked --quiet --features member --bin cells-portal
+cargo test --locked --quiet --features insights --bin cells-portal
 cargo test --locked --quiet --all-features --bin cells-portal
 npm test
 node tests/boundaries.mjs
@@ -120,7 +132,13 @@ if grep -R -F -q 'Agent access' "$dist/assets"; then
   echo "Experimental member access leaked into the default bundle" >&2
   exit 1
 fi
+if grep -R -F -q 'No recent measurement for this generation' "$dist/assets"; then
+  echo "Experimental member metrics leaked into the default bundle" >&2
+  exit 1
+fi
 VITE_CELLS_PREVIEWS=1 npm run build -- --outDir "$dist/lab"
 CELLS_TEST_DIST="$dist/lab" python3 -B tests/preview/browser.py
 VITE_CELLS_MEMBER=1 npm run build -- --outDir "$dist/member"
 CELLS_TEST_DIST="$dist/member" python3 -B tests/member/browser.py
+VITE_CELLS_INSIGHTS=1 npm run build -- --outDir "$dist/insights"
+CELLS_TEST_DIST="$dist/insights" python3 -B tests/insights/browser.py

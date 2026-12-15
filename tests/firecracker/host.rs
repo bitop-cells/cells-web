@@ -17,6 +17,11 @@ use std::{
 
 const STORE: &str = "/work";
 const ASSETS: &str = "/opt/bitop-cells/arm64";
+const HOST: &str = "/assets/host";
+const SYSTEMCTL: &str = "/usr/bin/systemctl";
+const STATS: &str = "/work/.stats";
+const STATS_PROPERTIES: &str =
+    "--property=LoadState,ActiveState,CPUUsageNSec,MemoryCurrent,TasksCurrent";
 
 fn require(ok: bool, msg: &'static str) -> io::Result<()> {
     ok.then_some(()).ok_or_else(|| io::Error::other(msg))
@@ -86,6 +91,115 @@ fn fetch() -> io::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+fn status_number(status: &str, field: &str, unit: &str) -> io::Result<u64> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix(field))
+        .and_then(|s| s.trim().strip_suffix(unit))
+        .and_then(|s| s.trim().parse().ok())
+        .ok_or_else(|| io::Error::other("bad process status"))
+}
+
+// Only the diskless fixture uses this entry point. These are Firecracker
+// process counters standing in for systemd's whole-cgroup accounting.
+fn show(property: Option<&str>, unit: &str) -> io::Result<()> {
+    let (parent, pid, id): (u32, u32, String) = serde_json::from_slice(&fs::read(STATS)?)?;
+    require(
+        unit == format!("bitop-cell-{id}.service")
+            && parent > 1
+            && pid > 1
+            && pid != std::process::id()
+            && status_number(&fs::read_to_string("/proc/self/status")?, "PPid:", "")?
+                == u64::from(parent)
+            && fs::read(format!("/proc/{parent}/cmdline"))? == format!("{HOST}\0").as_bytes(),
+        "unexpected stats unit or supervisor",
+    )?;
+    let worker = Path::new("/proc").join(pid.to_string());
+    let stat = fs::read_to_string(worker.join("stat"))?;
+    // comm can include spaces and parentheses. The remaining fields start at 3.
+    let (_, rest) = stat
+        .rsplit_once(") ")
+        .ok_or_else(|| io::Error::other("bad process stat"))?;
+    let fields: Vec<_> = rest.split_ascii_whitespace().collect();
+    require(
+        fields.len() >= 13
+            && !matches!(fields[0], "Z" | "X" | "x")
+            && fields[1] == parent.to_string()
+            && fs::read(worker.join("cmdline"))?
+                .starts_with(format!("{ASSETS}/firecracker\0").as_bytes()),
+        "unexpected Firecracker process",
+    )?;
+    let overflow = || io::Error::other("process counter overflow");
+    let cpu = || {
+        // Linux USER_HZ is 100 here. utime and stime are fields 14 and 15.
+        let user = fields[11].parse::<u64>().map_err(io::Error::other)?;
+        let system = fields[12].parse::<u64>().map_err(io::Error::other)?;
+        user.checked_add(system)
+            .and_then(|ticks| ticks.checked_mul(10_000_000))
+            .ok_or_else(overflow)
+    };
+    let status = || fs::read_to_string(worker.join("status"));
+    let memory = |status: &str| {
+        status_number(status, "VmRSS:", "kB")?
+            .checked_mul(1024)
+            .ok_or_else(overflow)
+    };
+    let tasks = |status: &str| status_number(status, "Threads:", "");
+    let mut out = io::stdout().lock();
+    match property {
+        Some("LoadState") => writeln!(out, "loaded"),
+        Some("ActiveState") => writeln!(out, "active"),
+        Some("CPUUsageNSec") => writeln!(out, "{}", cpu()?),
+        Some("MemoryCurrent") => writeln!(out, "{}", memory(&status()?)?),
+        Some("TasksCurrent") => writeln!(out, "{}", tasks(&status()?)?),
+        Some(_) => Err(io::Error::other("unexpected stats property")),
+        None => {
+            let status = status()?;
+            write!(
+                out,
+                concat!(
+                    "LoadState=loaded\n",
+                    "ActiveState=active\n",
+                    "CPUUsageNSec={}\n",
+                    "MemoryCurrent={}\n",
+                    "TasksCurrent={}\n",
+                ),
+                cpu()?,
+                memory(&status)?,
+                tasks(&status)?,
+            )
+        }
+    }
+}
+
+fn stats(pid: u32, reference: &str, command: &[&str]) -> io::Result<Value> {
+    require(
+        fs::read_link(SYSTEMCTL)? == Path::new(HOST),
+        "wrong stats helper",
+    )?;
+    let (id, generation) = reference
+        .split_once('@')
+        .ok_or_else(|| io::Error::other("missing generation"))?;
+    // The supervisor holds the unreaped Child across this synchronous call,
+    // so the PID cannot be reused. Clear the binding even on dispatch error.
+    let scope = serde_json::to_vec(&(std::process::id(), pid, id))?;
+    let mut file = fs::File::create_new(STATS)?;
+    let result = file
+        .write_all(&scope)
+        .and_then(|_| managed::dispatch(Path::new(STORE), command));
+    fs::remove_file(STATS)?;
+    let report = result?;
+    require(
+        report["state"] == "running"
+            && report["id"] == id
+            && report["generation"]
+                .as_u64()
+                .is_some_and(|n| n.to_string() == generation),
+        "unexpected stats identity",
+    )?;
+    Ok(report)
+}
+
 fn vm(dir: &Path, reference: &str, private: bool, expiry: u64) -> io::Result<()> {
     let log = dir.join("serial.out");
     let mut child = Command::new(Path::new(ASSETS).join("firecracker"))
@@ -129,6 +243,20 @@ fn vm(dir: &Path, reference: &str, private: bool, expiry: u64) -> io::Result<()>
             let command = args(&message);
             match command.as_slice() {
                 ["stop", target] if *target == reference => break,
+                ["stats", target, "bounded-v1"] if !private && *target == reference => {
+                    require(
+                        child.try_wait()?.is_none() && now()? < expiry,
+                        "stale stats request",
+                    )?;
+                    let report = stats(child.id(), reference, &command)?;
+                    require(
+                        child.try_wait()?.is_none()
+                            && now()? < expiry
+                            && report["expires_at"].as_u64() == Some(expiry),
+                        "stale reply",
+                    )?;
+                    send(report)?;
+                }
                 ["fetch", target, "3001"] if private && *target == reference => {
                     require(
                         child.try_wait()?.is_none() && now()? < expiry,
@@ -304,8 +432,23 @@ fn main() -> io::Result<()> {
             && !Path::new("/dev/vda").try_exists()?,
         "expected isolated lab",
     )?;
+    let argv: Vec<_> = std::env::args().collect();
+    match args(&argv).as_slice() {
+        [HOST] => (),
+        [SYSTEMCTL, "show", "-p", property, "--value", unit]
+            if !private && getuid().as_raw() == 65534 =>
+        {
+            return show(Some(property), unit);
+        }
+        [SYSTEMCTL, "show", "--no-pager", STATS_PROPERTIES, unit]
+            if !private && getuid().as_raw() == 65534 && std::env::vars_os().next().is_none() =>
+        {
+            return show(None, unit);
+        }
+        _ => return Err(io::Error::other("unexpected fixture invocation")),
+    }
     if getuid().is_root() {
-        return Err(Command::new("/assets/host").uid(65534).gid(65534).exec());
+        return Err(Command::new(HOST).uid(65534).gid(65534).exec());
     }
     require(getuid().as_raw() == 65534, "wrong user")?;
     send(json!("ready"))?;

@@ -260,9 +260,7 @@ def verify_terminal(tmp, open_mcp, sql, worker, api, curl, restart):
         # The API can accept clients before the disposable worker registers.
         deadline = time.monotonic() + 30
         spec = {"class": "nano", "image": "ubuntu", "ttl": 300}
-        while first.call("preview_cell", **spec)["decision"] != "fits":
-            assert time.monotonic() < deadline, "terminal worker did not register"
-            time.sleep(0.2)
+        first.wait_for_fit(spec, deadline)
         created = first.call("create_cell", request_id=secrets.token_hex(16), **spec)
         _cell_core(created)
         assert created["state"] == "running" and created["generation"] == 1

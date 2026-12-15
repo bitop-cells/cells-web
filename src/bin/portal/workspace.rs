@@ -155,6 +155,10 @@ pub(super) async fn read(State(app): State<Shared>, method: Method, h: HeaderMap
     // Validate the selector before authentication so a signed-out gateway
     // check can detect a stripped header (400 for invalid, 401 for absent).
     const VIEW: &str = "x-cells-view";
+    #[cfg(feature = "insights")]
+    if h.contains_key("x-cells-cell") && single(&h, VIEW) != Some("insights") {
+        return ([("vary", VIEW)], StatusCode::BAD_REQUEST).into_response();
+    }
     let result = match single(&h, VIEW) {
         None if !h.contains_key(VIEW) => {
             member_read(app, h, "/v1/workspace/observed", checked).await
@@ -163,6 +167,16 @@ pub(super) async fn read(State(app): State<Shared>, method: Method, h: HeaderMap
             member_read(app, h, "/v1/workspace/streams", streams::checked).await
         }
         Some("streams") => Err(StatusCode::METHOD_NOT_ALLOWED),
+        #[cfg(feature = "insights")]
+        Some("insights") if method == Method::GET => {
+            return (
+                [("vary", "x-cells-view, x-cells-cell")],
+                insights::read(app, h).await,
+            )
+                .into_response();
+        }
+        #[cfg(feature = "insights")]
+        Some("insights") => Err(StatusCode::METHOD_NOT_ALLOWED),
         #[cfg(feature = "member")]
         Some("access") if method == Method::GET => access::run(app, h, None).await,
         #[cfg(feature = "member")]
@@ -284,6 +298,10 @@ pub(super) async fn action(
     body: axum::body::Body,
 ) -> Response {
     const VIEW: &str = "x-cells-view";
+    #[cfg(feature = "insights")]
+    if h.contains_key("x-cells-cell") {
+        return ([("vary", VIEW)], StatusCode::BAD_REQUEST).into_response();
+    }
     let result = match single(&h, VIEW) {
         #[cfg(feature = "member")]
         Some("access") => access::run(app, h, Some(body)).await,

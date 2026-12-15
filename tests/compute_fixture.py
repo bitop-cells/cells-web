@@ -707,6 +707,20 @@ class _Client:
         self.number += 1
         return self.send("tools/list", {}, self.number)["result"]["tools"]
 
+    def wait_for_fit(self, spec, deadline):
+        """Wait only on read-only placement. Never resubmit the launch."""
+        busy = {"type": "text", "text": "The preview service or quota ledger is busy. Try again later."}
+        while time.monotonic() < deadline:
+            self.number += 1
+            params = {"name": "preview_cell", "arguments": spec}
+            result = self.send("tools/call", params, self.number)["result"]
+            if result.get("isError"):
+                assert result["content"] == [busy], "placement preview failed"
+            elif result["structuredContent"]["decision"] == "fits":
+                return
+            time.sleep(0.2)
+        raise AssertionError("worker did not register with capacity")
+
     def call(self, tool, *, deny=False, **args):
         self.number += 1
         reply = self.send("tools/call", {"name": tool, "arguments": args}, self.number)

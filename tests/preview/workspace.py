@@ -141,9 +141,7 @@ def verify_previews(tmp, portal, open_mcp, sql, worker, renderer, api, curl, res
         "revoke_app_preview",
     }
     spec = {"class": "nano", "image": "ubuntu", "ttl": 300}
-    while runner.call("preview_cell", **spec)["decision"] != "fits":
-        assert time.monotonic() - start < 20
-        time.sleep(0.15)
+    runner.wait_for_fit(spec, start + 20)
     launched = runner.call("create_cell", request_id=secrets.token_hex(16), **spec)
     cid = launched["id"]
     cell = dict(cell_id=cid, generation=1)

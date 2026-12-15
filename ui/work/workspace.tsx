@@ -32,6 +32,11 @@ import {
 } from "./tasks";
 import "./workspace.css";
 
+const Insights =
+  import.meta.env.VITE_CELLS_INSIGHTS === "1"
+    ? lazy(() => import("./insights"))
+    : null;
+
 const MemberAccess =
   import.meta.env.VITE_CELLS_MEMBER === "1"
     ? lazy(() => import("./access"))
@@ -265,7 +270,9 @@ function CopyId({ id }: { id: string }) {
   );
 }
 
-function Machines({ cells }: { cells: Cell[] }) {
+type PickCell = { inspect: (cell: Cell) => void };
+
+function Machines({ cells, inspect }: { cells: Cell[] } & PickCell) {
   return (
     <div className="machine-list">
       {cells.map((c) => (
@@ -294,6 +301,16 @@ function Machines({ cells }: { cells: Cell[] }) {
               <code>{c.id}</code>
               <CopyId id={c.id} />
             </div>
+            {Insights && (
+              <button
+                className="view-activity"
+                onClick={() => inspect(c)}
+                aria-label={"View activity for " + c.name}
+              >
+                View activity
+                <ChevronRight size={15} />
+              </button>
+            )}
             {!c.live && (
               <p>
                 Ask {c.agent} to check the current state and lease with{" "}
@@ -385,11 +402,12 @@ function Agents({
   agents,
   grants,
   pending,
+  inspect,
 }: {
   agents: Agent[];
   grants: Map<string, Grant[]> | undefined;
   pending: boolean;
-}) {
+} & PickCell) {
   return (
     <div className="runner-list">
       {agents.map((a) => {
@@ -416,7 +434,7 @@ function Agents({
               </p>
             )}
             {a.cells.length ? (
-              <Machines cells={a.cells} />
+              <Machines cells={a.cells} inspect={inspect} />
             ) : (
               <p>No assigned Cells</p>
             )}
@@ -477,7 +495,17 @@ function Recent({ csrf }: { csrf: string }) {
   );
 }
 
-function Inspector({ cell, close }: { cell: Cell; close: () => void }) {
+function Inspector({
+  cell,
+  close,
+  csrf,
+  offset,
+}: {
+  cell: Cell;
+  close: () => void;
+  csrf: string;
+  offset: number;
+}) {
   const panel = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const dialog = panel.current!;
@@ -515,6 +543,11 @@ function Inspector({ cell, close }: { cell: Cell; close: () => void }) {
             </dd>
           </dl>
           <CopyId id={cell.id} />
+          {Insights && (
+            <Suspense fallback={<p>Checking activity…</p>}>
+              <Insights cell={cell} csrf={csrf} offset={offset} />
+            </Suspense>
+          )}
           <h4>Check this machine</h4>
           <p>
             Ask {cell.agent} to run <code>sandbox_status</code> to confirm the
@@ -527,16 +560,11 @@ function Inspector({ cell, close }: { cell: Cell; close: () => void }) {
   );
 }
 
-function Ownership({ agents }: { agents: Agent[] }) {
+function Ownership({ agents, inspect }: { agents: Agent[] } & PickCell) {
   const [filter, setFilter] = useState("");
   const [mode, setMode] = useState<"map" | "list">("map");
-  const [selected, select] = useState<string>();
   const filtered = agents.filter((a) => !filter || a.name === filter);
   const cells = filtered.flatMap((a) => a.cells);
-  const current = cells.find((c) => c.id === selected);
-  useEffect(() => {
-    if (!current) select(undefined);
-  }, [current?.id]);
   const used = filtered.reduce((n, a) => n + a.used, 0);
   const quota = filtered.reduce((n, a) => n + a.quota, 0);
   return (
@@ -582,7 +610,7 @@ function Ownership({ agents }: { agents: Agent[] }) {
         <p>That agent is no longer linked.</p>
       ) : mode === "list" ? (
         cells.length ? (
-          <Machines cells={cells} />
+          <Machines cells={cells} inspect={inspect} />
         ) : (
           <p>No assigned Cells</p>
         )
@@ -619,10 +647,7 @@ function Ownership({ agents }: { agents: Agent[] }) {
                 {a.cells.length ? (
                   a.cells.map((c) => (
                     <div key={c.id} className="destination">
-                      <button
-                        className="cell-node"
-                        onClick={() => select(c.id)}
-                      >
+                      <button className="cell-node" onClick={() => inspect(c)}>
                         <span className="node-icon">
                           <Box size={20} />
                         </span>
@@ -667,7 +692,6 @@ function Ownership({ agents }: { agents: Agent[] }) {
           <ArrowRight size={14} />
         </a>
       </div>
-      {current && <Inspector cell={current} close={() => select(undefined)} />}
     </section>
   );
 }
@@ -675,27 +699,28 @@ function Ownership({ agents }: { agents: Agent[] }) {
 export function Workspace({
   csrf,
   page,
+  serverOffset,
+  setServerOffset,
 }: {
   csrf: string;
   page: Exclude<Page, "tasks">;
+  serverOffset: number;
+  setServerOffset: React.Dispatch<React.SetStateAction<number>>;
 }) {
   const [search, setSearch] = useState("");
   useEffect(() => setSearch(""), [page]);
-  // Neither endpoint can turn back the clock and revive expired grants by
-  // returning a repeated or older observation.
-  const serverOffset = useRef(-Infinity);
+  // An older reply must not revive a lease or a grant.
   function observe(seconds: number, atMs: number) {
-    serverOffset.current = Math.max(
-      serverOffset.current,
-      seconds * 1000 - atMs,
-    );
-    return serverOffset.current;
+    const next = seconds * 1000 - atMs;
+    setServerOffset((previous) => Math.max(previous, next));
+    return next;
   }
   const query = useQuery({
     queryKey: ["workspace"],
     networkMode: "always",
     retry: false,
     queryFn: async ({ signal }) => {
+      const started = performance.now();
       const response = await portalRequest({ csrf, workspace: true }, signal);
       if (!response.ok) throw new Unavailable(response.status);
       const snapshot = workspace.parse(await response.json());
@@ -704,7 +729,7 @@ export function Workspace({
       return {
         ...snapshot,
         receivedAt,
-        offset: observe(snapshot.observed_at, receivedAt),
+        offset: observe(snapshot.observed_at, started),
       };
     },
   });
@@ -730,7 +755,13 @@ export function Workspace({
   });
   const sample =
     showStreams && connections.isSuccess ? connections.data : undefined;
-  const offset = Math.max(query.data?.offset ?? 0, sample?.offset ?? 0);
+  // A later clock from Agents remains valid after navigation or a failed
+  // streams poll. Include newly arrived samples before React commits state.
+  const offset = Math.max(
+    serverOffset,
+    query.data?.offset ?? 0,
+    sample?.offset ?? 0,
+  );
   const [, setClock] = useState(0);
   useEffect(() => {
     // Wake just after each server second, when a grant or sample can expire.
@@ -749,7 +780,9 @@ export function Workspace({
     };
   }, [offset]);
   const clock = performance.now();
-  const ageMs = query.data ? Math.max(0, clock - query.data.receivedAt) : 0;
+  const ageMs = query.data
+    ? Math.max(0, clock + offset - query.data.observed_at * 1000)
+    : 0;
   const view =
     query.isError || ageMs > freshSeconds * 1000 ? undefined : query.data;
   const home = page === "overview";
@@ -763,6 +796,20 @@ export function Workspace({
   );
   const matched = agents.filter((a) => a.name.includes(term));
   const grants = currentGrants(sample, agents, (clock + offset) / 1000);
+  const [selected, select] = useState<{ page: Page; cell: Cell }>();
+  const inspect = (cell: Cell) => select({ page, cell });
+  const current =
+    selected?.page === page &&
+    cells.find(
+      (c) =>
+        c.id === selected.cell.id &&
+        c.name === selected.cell.name &&
+        c.agent === selected.cell.agent &&
+        c.created_at === selected.cell.created_at,
+    );
+  useEffect(() => {
+    if (!current) select(undefined);
+  }, [!!current]);
   return (
     <div className="cloud">
       <div className="cloud-top">
@@ -817,7 +864,7 @@ export function Workspace({
           </div>
         </section>
       ) : home ? (
-        <Ownership agents={agents} />
+        <Ownership agents={agents} inspect={inspect} />
       ) : (
         <>
           <label className="search cloud-search">
@@ -840,7 +887,7 @@ export function Workspace({
                 <h2>Assignments ({filtered.length})</h2>
               </div>
               {filtered.length ? (
-                <Machines cells={filtered} />
+                <Machines cells={filtered} inspect={inspect} />
               ) : (
                 <p>
                   {cells.length ? "No matching Cells." : "No assigned Cells"}
@@ -854,6 +901,7 @@ export function Workspace({
               </div>
               {matched.length ? (
                 <Agents
+                  inspect={inspect}
                   agents={matched}
                   grants={grants}
                   pending={connections.isPending}
@@ -867,7 +915,7 @@ export function Workspace({
             <Suspense fallback={null}>
               <MemberAccess
                 csrf={csrf}
-                offset={view.offset}
+                offset={offset}
                 cells={filtered}
                 filter={search}
               />
@@ -877,7 +925,7 @@ export function Workspace({
             <Suspense fallback={null}>
               <Previews
                 csrf={csrf}
-                inventory={view}
+                inventory={{ ...view, offset }}
                 refreshing={query.isFetching}
                 cells={filtered}
                 filter={search}
@@ -887,6 +935,14 @@ export function Workspace({
         </>
       )}
       {home && <Recent csrf={csrf} />}
+      {current && (
+        <Inspector
+          cell={current}
+          close={() => select(undefined)}
+          csrf={csrf}
+          offset={offset}
+        />
+      )}
     </div>
   );
 }

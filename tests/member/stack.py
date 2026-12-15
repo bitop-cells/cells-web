@@ -194,9 +194,7 @@ def verify_member(tmp, portal, open_mcp, sql, worker, api, curl, restart, replac
         "share_cell_access", "revoke_cell_access",
     }
     spec = {"class": "nano", "image": "ubuntu", "ttl": 300}
-    while runner.call("preview_cell", **spec)["decision"] != "fits":
-        assert time.monotonic() - start < 20
-        time.sleep(0.15)
+    runner.wait_for_fit(spec, start + 20)
     launched = runner.call("create_cell", request_id=token(), **spec)
     cid = launched["id"]
     cell = dict(cell_id=cid, generation=1)
@@ -356,14 +354,19 @@ def verify_member(tmp, portal, open_mcp, sql, worker, api, curl, restart, replac
         # A replacement control link ends all access. No later cleanup can
         # reach the old shell. Its own guest timer has to reap the job.
         lost = share("terminal", 15)
+        terminal_end = call(owner)[0]["expires_at"]
         leave_job(lost)
         drops = worker.member_ops.count("drop")
         replace_link()
         _wait_for_status(fresh, cid)
         assert not call(owner)
         call(owner, dict(lost, action="read", cursor=0), 409)
-        expiring = share("files", 15)
+        # The diskless host boots with whole-second time and no RTC.
+        # Separate the two expiry probes by the permitted clock skew.
+        # The abandoned guest's own deadline stays at fifteen seconds.
+        expiring = share("files", 20)
         expires = call(owner)[0]["expires_at"]
+        assert expires >= terminal_end + 5
         call(owner, dict(expiring, action="connect_files"))
         # Avoid initiating a request with less than a second remaining.
         time.sleep(max(0, expires - time.time() - 2))
@@ -376,7 +379,14 @@ def verify_member(tmp, portal, open_mcp, sql, worker, api, curl, restart, replac
         opens = worker.member_ops.count("agent-open")
         connect = dict(lost_open, action="connect_terminal", rows=24, cols=80)
         call(owner, connect, 409)
-        assert worker.lost is None and call(owner)[0]["attached"]
+        assert worker.member_ops.count("agent-open") == opens + 1, "open never reached guest"
+        assert worker.lost is None, "guest refused open before the lost-reply injection"
+        bound = call(owner)
+        assert len(bound) == 1 and bound[0]["attached"], "ambiguous open lost its login binding"
+        second_login = enter(browser, "one", ["cells-users"])
+        assert call(second_login) == []
+        call(second_login, dict(lost_open, action="resume", attachment=token()), 409)
+        second_login.close()
         call(owner, connect, 409)
         resumed = dict(lost_open, attachment=token())
         frame = call(owner, dict(resumed, action="resume"))

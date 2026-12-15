@@ -4,10 +4,27 @@ import base64
 import hashlib
 import json
 import os
+import re
 import secrets
 import subprocess as sp
 import sys
 import time
+
+
+def stop_container(docker, cid):
+    """Reconcile only our exact --rm container, including its own timed exit."""
+    if not re.fullmatch("[0-9a-f]{64}", cid):
+        raise ValueError("expected a full fixture container ID")
+    stopped = sp.run([*docker, "stop", "-t", "1", cid], capture_output=True, timeout=10)
+    # A long stack run can outlive an earlier fixture's sleep. Check the
+    # postcondition instead of ignoring failures or matching daemon text.
+    until = time.monotonic() + 3
+    while sp.check_output([*docker, "ps", "-aq", "--no-trunc", "--filter", "id=" + cid],
+                          timeout=5).strip():
+        if time.monotonic() >= until:
+            stopped.check_returncode()
+            raise RuntimeError("fixture container still present after stop")
+        time.sleep(0.1)
 
 
 class Worker:
@@ -62,9 +79,7 @@ class Worker:
             .decode()
             .strip()
         )
-        self.cleanup.callback(
-            sp.run, [*self.docker, "stop", "-t", "1", container], stdout=sp.DEVNULL
-        )
+        self.cleanup.callback(stop_container, self.docker, container)
         self.inside = [*self.docker, "exec", "-i", container]
         self.source = bytearray()
         self.cached = {}

@@ -31,6 +31,16 @@ host() {
         ip link set dev celltap up
         # BusyBox ignores the "default" selector on some builds.
         awk 'NR>1 && ($1 != "celltap" || $2 == "00000000") {exit 1}' /proc/net/route
+    else
+        # Only in this offline initramfs, let the worker query the test
+        # supervisor for Firecracker process counters. Never replace a file.
+        test -x /assets/host
+        test -f /assets/empty.gz
+        awk '$2 == "/" && $3 !~ /^(rootfs|ramfs|tmpfs)$/ {exit 1}
+             $2 == "/usr" || $2 == "/usr/bin" {exit 1}' /proc/mounts
+        test ! -e /usr/bin/systemctl
+        mkdir -p /usr/bin
+        ln -s /assets/host /usr/bin/systemctl
     fi
     chown 65534:65534 /work /dev/kvm
     exec 4<>/dev/hvc1

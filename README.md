@@ -358,6 +358,32 @@ Keep these builds separate from the deployed portal. The
 [access guide](PORTAL.md#browser-access-in-the-disposable-stack) explains
 the login and cleanup boundaries.
 
+### Verify Cell activity
+
+Set the PostgreSQL image and hybrid curl from the
+[combined stack](#verify-the-combined-compute-stack). Run `./check insights`
+to build a temporary member portal with the activity panel. Two signed
+OIDC sessions use the real controller, PostgreSQL and encrypted worker
+link. The simulated worker supplies known readings, a failed measurement,
+a delayed reply and a change of assignment during a read.
+
+For two boots with real process counters, prepare a new
+[Firecracker fixture](#verify-agent-terminals-in-firecracker).
+
+```sh
+python3 -B tests/firecracker/prepare.py --with-insights \
+  --stage "$worker" --receipt "$receipt" --public "$public" \
+  --boot "$boot" --registry "$registry" --output "$lab"
+CELLS_TEST_FIRECRACKER="$lab" ./check insights
+```
+
+The test host runs the worker's `stats` command. Its diskless Linux
+environment has no systemd. A test helper verifies the active Firecracker
+process and substitutes its CPU time, resident memory and thread count
+for the service's cgroup readings. Placement, commands and file transfers
+use the fixture. See the [portal guide](PORTAL.md#cell-activity-in-the-disposable-stack)
+for the data the member can see.
+
 ### Verify the combined compute stack
 
 For one repeatable run, set `CELLS_TEST_PG_IMAGE` as above and

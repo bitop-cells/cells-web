@@ -146,8 +146,15 @@ def agent(sock):
                         del value["unit_removed"]
             else:
                 raise AssertionError(op)
-            conn.sendall(json.dumps({"ok": value}).encode())
-            conn.shutdown(socket.SHUT_WR)
+            try:
+                conn.sendall(json.dumps({"ok": value}).encode())
+                conn.shutdown(socket.SHUT_WR)
+            except (BrokenPipeError, ConnectionResetError):
+                # Exactly the deliberately stalled generation-bound sample
+                # may lose its local peer. Never ignore lost lifecycle writes.
+                if op != "stats" or not getattr(project_worker, "expect_abandoned", False):
+                    raise
+                project_worker.abandoned += 1
 
 
 def attach():
@@ -359,7 +366,8 @@ with tempfile.TemporaryDirectory(dir="/tmp") as d, contextlib.ExitStack() as cle
         .decode()
         .strip()
     )
-    cleanup.callback(sp.run, [*docker, "stop", "-t", "1", cid], stdout=sp.DEVNULL)
+    from project_fixture import stop_container
+    cleanup.callback(stop_container, docker, cid)
 
     def inside(*args, **kwargs):
         return sp.check_output([*docker, "exec", "-i", cid, *args], **kwargs)
@@ -456,10 +464,11 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
     with_forward = os.environ.get("CELLS_TEST_FORWARD") == "1"
     with_previews = os.environ.get("CELLS_TEST_PREVIEWS") == "1"
     with_member = os.environ.get("CELLS_TEST_MEMBER") == "1"
-    assert not (with_member and with_previews)
-    with_guest_portal = with_previews or with_member
+    with_insights = os.environ.get("CELLS_TEST_INSIGHTS") == "1"
+    assert sum((with_member, with_previews, with_insights)) <= 1
+    with_guest_portal = with_previews or with_member or with_insights
     if with_guest_portal:
-        assert with_mcp and firecracker and not (with_compute or with_forward or durable)
+        assert with_mcp and (firecracker or with_insights) and not (with_compute or with_forward or durable)
         for who in ("one", "two"):
             provision("member-" + who)
             accounts["member-" + who] = dict(kind="user", role="member", quota=0)
@@ -557,8 +566,10 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         return controller
 
     controller = launch_controller()
-    def launch_link():
-        link_child = sp.Popen([stack_binary(root, "cells-agent", "cells-link")], env=env, cwd=d)
+    def launch_link(*, legacy=False):
+        binary = (os.environ["CELLS_TEST_LEGACY_LINK"] if legacy
+                  else stack_binary(root, "cells-agent", "cells-link"))
+        link_child = sp.Popen([binary], env=env, cwd=d)
         cleanup.callback(stop, link_child)
         return link_child
 
@@ -874,11 +885,23 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         from portal_fixture import launch_portal
         portal = launch_portal(tmp, root, env, api, cleanup, stop, port)
 
-        def replace_link():
+        def replace_link(*, legacy=False):
             global child
             stop(child)
-            child = launch_link()
+            child = launch_link(legacy=legacy)
 
+    if with_insights:
+        from workspace_insights import MeteredWorker, verify_insights
+        project_worker = MeteredWorker()
+        verify_insights(tmp, portal[:3], open_mcp, sql, project_worker,
+                        api, os.environ["CELLS_TEST_HYBRID_CURL"], replace_link)
+        if firecracker:
+            from insights.guest import StatsWorker, verify_guest
+            project_worker = StatsWorker(cleanup, firecracker)
+            verify_guest(tmp, portal[:3], open_mcp, sql, project_worker, replace_link)
+            assert not project_worker.processes
+        else:
+            print("Simulation only. Set CELLS_TEST_FIRECRACKER for the real boot and worker process checks.")
     if with_member:
         from member.stack import MemberWorker, verify_member
         project_worker = MemberWorker(cleanup, firecracker)
