@@ -475,15 +475,16 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
     with_snapshots = os.environ.get("CELLS_TEST_SNAPSHOTS") == "1"
     with_volumes = os.environ.get("CELLS_TEST_VOLUMES") == "1"
     with_budgets = os.environ.get("CELLS_TEST_BUDGETS") == "1"
+    with_handoff = os.environ.get("CELLS_TEST_HANDOFF") == "1"
     with_reader = os.environ.get("CELLS_TEST_PROJECT_READER") == "1"
     with_secrets = os.environ.get("CELLS_TEST_SECRETS") == "1"
     budget_snapshots = os.environ.get("CELLS_TEST_SNAPSHOT_BUDGETS") == "1"
     assert not budget_snapshots or with_snapshots
     assert sum((with_member, with_previews, with_insights, with_lifecycle, with_policy,
                 with_development, with_templates, with_cache, with_volumes, with_snapshots,
-                with_budgets, with_secrets, with_reader)) <= 1
+                with_budgets, with_secrets, with_reader, with_handoff)) <= 1
     with_guest_compute = any((with_development, with_templates, with_cache, with_volumes,
-                              with_snapshots, with_budgets, with_secrets, with_reader))
+                              with_snapshots, with_budgets, with_secrets, with_reader, with_handoff))
     if with_guest_compute:
         assert with_mcp and firecracker and not (with_compute or with_forward or durable or with_sandbox)
     with_guest_portal = with_previews or with_member or with_insights or with_lifecycle or with_policy
@@ -507,12 +508,12 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         compute_task_worker = prepare_compute(
             tmp, env, accounts, provision, durable=durable
         )
-        if with_templates or with_cache or with_volumes or (with_snapshots and not budget_snapshots):
+        if with_handoff or with_templates or with_cache or with_volumes or (with_snapshots and not budget_snapshots):
             accounts["compute-one"]["quota"] = 1
         if durable or with_guest_portal:
             for person in ("one", "two"):
                 accounts["compute-" + person]["compute_owner"] = "member-" + person
-        if terminal_guest or with_volumes or with_snapshots or with_secrets or with_reader:
+        if terminal_guest or with_volumes or with_snapshots or with_secrets or with_reader or with_handoff:
             for person in ("one", "two"):
                 accounts["compute-" + person]["compute_owner"] = "compute-owner"
         if with_budgets:
@@ -666,6 +667,7 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         principal=None,
         extra_env=None,
         reader=None,
+        handoff=None,
         expect_error=False,
     ):
         binary = stack_binary(root, "cells-mcp", "cells-mcp")
@@ -676,10 +678,10 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             CELLS_RUNNER_PRINCIPAL="builder",
         )
         launch = [binary]
-        if reader is not None:
-            assert with_reader
-            launch.append("project-reader")
-            settings = dict(PATH=env["PATH"], CELLS_API_ADDRESS=address, **reader)
+        if reader is not None or handoff is not None:
+            assert (with_reader and reader is not None) or (with_handoff and handoff is not None)
+            launch.append("handoff" if with_handoff else "project-reader")
+            settings = dict(PATH=env["PATH"], CELLS_API_ADDRESS=address, **(handoff or reader))
             if expect_error:
                 result = sp.run(launch, env=settings, cwd=d, input=b"", capture_output=True, timeout=10)
                 assert result.returncode != 0 and not result.stdout
@@ -986,10 +988,23 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         if with_snapshots:
             from snapshot_fixture import install_snapshot
             install_snapshot(tmp)
+        if with_handoff:
+            from handoff_fixture import Handoff
+            handoff_lab = Handoff(tmp, api, os.environ["CELLS_TEST_HYBRID_CURL"], sql)
+            handoff_lab.provision(command, deploy)
         if with_secrets:
             from secret_fixture import install
             install(tmp)
         restart_controller(lambda roster: None)
+    if with_handoff:
+        from handoff_fixture import HandoffWorker
+        project_worker = HandoffWorker(cleanup, firecracker)
+        handoff_lab.verify(open_mcp, project_worker, restart_controller)
+        for phase in ("preflight", "executed", "damaged"):
+            race = Handoff(tmp, api, os.environ["CELLS_TEST_HYBRID_CURL"], sql)
+            race.provision(command, deploy)
+            restart_controller(lambda roster: None)
+            race.withdraw(open_mcp, project_worker, restart_controller, phase)
     if with_reader:
         from firecracker.managed import ManagedWorker
         from reader_guest import verify_guest
@@ -1112,6 +1127,8 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
             verify_network_api(tmp, api, sql, curl)
             from template_fixture import verify_ordinary_preview
             verify_ordinary_preview(tmp, api, sql, curl)
+            from handoff_fixture import standard_disabled
+            standard_disabled(tmp, api, sql, curl, open_mcp)
         verify_compute_network(tmp, open_mcp, sql, project_worker)
         project_worker = ComputeWorker()
         verify_compute_projects(tmp, open_mcp, sql, project_worker, accounts, api, curl)

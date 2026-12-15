@@ -596,6 +596,23 @@ database and test credentials. The controller's
 [budget feature](https://github.com/bitop-cells/cells-controller#shared-team-budgets-in-a-disposable-installation)
 is disabled by default.
 
+### Verify an agent handoff
+
+Use the ordinary isolated `--with-lifecycle` Firecracker fixture, the
+PostgreSQL test image and the hybrid TLS client described above. Run
+`CELLS_TEST_FIRECRACKER=/absolute/path/to/lab ./check handoff`. Use a
+fresh test ledger. The check creates disposable identities for a member,
+the original runner and two independent agent launchers. Keep the
+standard stack and other signed suites stopped while it owns the ports.
+
+The sender starts a job in memory. The recipient accepts an offer,
+reconnects after a controller restart and challenges the same process.
+The test checks its boot ID, process identity, heartbeat, original lease
+and single quota charge. It also interrupts an agent before a reply,
+tests stale requests and withdrawal during worker activity, and verifies
+disk removal, unit removal and released ownership. Placement reports
+are simulated. Command execution uses the offline ARM64 guest.
+
 ### Verify project-specific credentials
 
 Use the [stack prerequisites](#verify-the-combined-compute-stack) and
