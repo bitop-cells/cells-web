@@ -518,8 +518,8 @@ export function ProjectsWorkspace({ csrf }: { csrf: string }) {
         </div>
         {(services.data?.items ?? []).length === 0 ? (
           <p className="wk-meta">
-            No persistent services deployed yet (e.g. *arr stack, databases, or
-            web apps).
+            No persistent services deployed yet (e.g. databases, web apps, or
+            background workers).
           </p>
         ) : (
           <div className="wk-table-wrap">
@@ -684,13 +684,7 @@ export function StorageWorkspace({
         name: volName.trim(),
         pool_id: volPool.trim(),
         owner,
-        team_id: null,
         size_gib: Number(volSize),
-        state: "available",
-        attached_cell_id: null,
-        mount_path: "/work/data",
-        created_at: 0,
-        updated_at: 0,
       },
     });
     setFeedback(res.ok ? `Created volume ${volName}` : res.error);
@@ -981,7 +975,6 @@ export function TemplatesWorkspace({
         description: "Personal template created in User Portal",
         scope: "user",
         owner,
-        team_id: null,
         image_id: tplImage.trim(),
         runtime: tplRuntime,
         arch: "amd64",
@@ -994,8 +987,6 @@ export function TemplatesWorkspace({
         max_renewals: 4,
         idle_suspend_seconds: 900,
         env_keys: [],
-        created_at: 0,
-        updated_at: 0,
       },
     });
     setFeedback(res.ok ? `Saved personal template ${tplName}` : res.error);

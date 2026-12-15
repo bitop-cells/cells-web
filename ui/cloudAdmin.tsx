@@ -441,7 +441,6 @@ export function StorageConsole({ canMutate }: { canMutate: boolean }) {
         used_gib: 0,
         reserved_gib: 0,
         status: "healthy",
-        updated_at: Math.floor(Date.now() / 1000),
       },
     });
     setFeedback(res.ok ? `Saved storage pool ${poolId}` : res.error);
@@ -1016,7 +1015,7 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
   const [ingSvcId, setIngSvcId] = useState("app-svc");
   const [ingPort, setIngPort] = useState(8080);
   const [ingOwner, setIngOwner] = useState("nick-work");
-  const [ingTls, setIngTls] = useState("edge");
+  const [ingTls, setIngTls] = useState("auto_acme");
   const [ingAuth, setIngAuth] = useState("portal_oidc");
 
   const meshes = useCloudList<MeshRow>(
@@ -1205,11 +1204,14 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
         id: ingId.trim(),
         hostname: ingHost.trim(),
         path_prefix: ingPath.trim() || "/",
+        project_id: meshId.trim() || "homelab-mesh",
         owner: ingOwner.trim(),
         target_service_id: ingSvcId.trim(),
         target_port: ingPort,
+        websocket: false,
         tls_mode: ingTls,
         auth_mode: ingAuth,
+        allowed_teams: [],
         enabled: true,
         updated_at: Math.floor(Date.now() / 1000),
       },
@@ -1575,9 +1577,9 @@ export function NetworkingConsole({ canMutate }: { canMutate: boolean }) {
                   value={ingTls}
                   onChange={(e) => setIngTls(e.target.value)}
                 >
-                  <option value="edge">edge</option>
+                  <option value="auto_acme">auto_acme</option>
+                  <option value="internal_ca">internal_ca</option>
                   <option value="passthrough">passthrough</option>
-                  <option value="internal_only">internal_only</option>
                 </select>
               </div>
               <div className="cp-field">
@@ -1986,6 +1988,12 @@ export function CatalogConsole({ canMutate }: { canMutate: boolean }) {
     "templates",
   );
 
+  const [tplId, setTplId] = useState("ubuntu-dev");
+  const [tplName, setTplName] = useState("Ubuntu 24.04 Dev");
+  const [tplImageId, setTplImageId] = useState("ubuntu-2404");
+  const [tplRuntime, setTplRuntime] = useState("microvm");
+  const [tplArch, setTplArch] = useState("amd64");
+
   const saveImage = async (e: React.FormEvent) => {
     e.preventDefault();
     const res = await adminCloudRequest("images", {
@@ -2003,15 +2011,40 @@ export function CatalogConsole({ canMutate }: { canMutate: boolean }) {
         default_memory_mib: 2048,
         default_disk_gib: 16,
         visibility: "global",
-        team_id: null,
         enabled: true,
         description: "Registered from Admin Console",
-        created_at: 0,
-        updated_at: 0,
       },
     });
     setFeedback(res.ok ? `Saved image ${imgId}` : res.error);
     void qc.invalidateQueries({ queryKey: ["admin-cloud", "cat-images"] });
+  };
+
+  const saveTemplate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = await adminCloudRequest("templates", {
+      method: "POST",
+      body: {
+        id: tplId.trim(),
+        name: tplName.trim(),
+        description: "Global launch template from Admin Console",
+        scope: "global",
+        owner: "operator",
+        image_id: tplImageId.trim(),
+        runtime: tplRuntime,
+        arch: tplArch,
+        vcpu: 2,
+        memory_mib: 2048,
+        disk_gib: 16,
+        network_profile: "none",
+        volume_ids: [],
+        lease_seconds: 1800,
+        max_renewals: 4,
+        idle_suspend_seconds: 900,
+        env_keys: [],
+      },
+    });
+    setFeedback(res.ok ? `Saved template ${tplId}` : res.error);
+    void qc.invalidateQueries({ queryKey: ["admin-cloud", "cat-templates"] });
   };
 
   const deleteCatalogItem = async (
@@ -2183,6 +2216,63 @@ export function CatalogConsole({ canMutate }: { canMutate: boolean }) {
             message={templates.data?.unavailable ?? null}
             onRefresh={() => void templates.refetch()}
           />
+          {canMutate && (
+            <form className="cp-form" onSubmit={(e) => void saveTemplate(e)}>
+              <div className="cp-field">
+                <label htmlFor="cat-tpl-id">Template ID</label>
+                <input
+                  id="cat-tpl-id"
+                  value={tplId}
+                  onChange={(e) => setTplId(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="cp-field">
+                <label htmlFor="cat-tpl-name">Display Name</label>
+                <input
+                  id="cat-tpl-name"
+                  value={tplName}
+                  onChange={(e) => setTplName(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="cp-field">
+                <label htmlFor="cat-tpl-img">Image ID</label>
+                <input
+                  id="cat-tpl-img"
+                  value={tplImageId}
+                  onChange={(e) => setTplImageId(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="cp-field">
+                <label htmlFor="cat-tpl-rt">Runtime</label>
+                <select
+                  id="cat-tpl-rt"
+                  value={tplRuntime}
+                  onChange={(e) => setTplRuntime(e.target.value)}
+                >
+                  <option value="microvm">microvm</option>
+                  <option value="container">container</option>
+                </select>
+              </div>
+              <div className="cp-field">
+                <label htmlFor="cat-tpl-arch">Arch</label>
+                <select
+                  id="cat-tpl-arch"
+                  value={tplArch}
+                  onChange={(e) => setTplArch(e.target.value)}
+                >
+                  <option value="amd64">amd64</option>
+                  <option value="arm64">arm64</option>
+                </select>
+              </div>
+              <button className="primary" type="submit">
+                <Plus />
+                Save Template
+              </button>
+            </form>
+          )}
           <div className="cp-table-wrap">
             <table className="cp-table" aria-label="Launch templates">
               <thead>
@@ -2319,6 +2409,14 @@ export function IdentityConsole({ canMutate }: { canMutate: boolean }) {
   const [polLease, setPolLease] = useState(3600);
   const [polHuman, setPolHuman] = useState(true);
   const [polAgents, setPolAgents] = useState(true);
+  const [teamId, setTeamId] = useState("engineering");
+  const [teamName, setTeamName] = useState("Engineering");
+  const [teamCells, setTeamCells] = useState(12);
+  const [userId, setUserId] = useState("nick-work");
+  const [userEmail, setUserEmail] = useState("nick@bitop.dev");
+  const [userDisplay, setUserDisplay] = useState("Nick");
+  const [userRole, setUserRole] = useState("member");
+  const [userMaxAgents, setUserMaxAgents] = useState(4);
 
   const policies = useCloudList<PolicyRow>(
     "cp-policies",
@@ -2362,6 +2460,48 @@ export function IdentityConsole({ canMutate }: { canMutate: boolean }) {
     const res = await adminCloudRequest(`${kind}/${id}`, { method: "DELETE" });
     setFeedback(res.ok ? `Deleted ${kind}/${id}` : res.error);
     void qc.invalidateQueries({ queryKey: ["admin-cloud", `cp-${kind}`] });
+  };
+
+  const saveTeam = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = await adminCloudRequest("teams", {
+      method: "POST",
+      body: {
+        id: teamId.trim(),
+        name: teamName.trim(),
+        description: "Team managed from Admin Console",
+        max_cells: Number(teamCells),
+        max_vcpu: 16,
+        max_memory_mib: 32768,
+        max_storage_gib: 256,
+        default_policy_id: polId.trim() || null,
+        created_at: 0,
+        updated_at: 0,
+      },
+    });
+    setFeedback(res.ok ? `Saved team ${teamId}` : res.error);
+    void qc.invalidateQueries({ queryKey: ["admin-cloud", "cp-teams"] });
+  };
+
+  const saveUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = await adminCloudRequest("users", {
+      method: "POST",
+      body: {
+        id: userId.trim(),
+        email: userEmail.trim(),
+        display_name: userDisplay.trim(),
+        role: userRole,
+        team_ids: [],
+        policy_id: polId.trim() || null,
+        max_agents: Number(userMaxAgents),
+        enabled: true,
+        created_at: 0,
+        updated_at: 0,
+      },
+    });
+    setFeedback(res.ok ? `Saved user ${userId}` : res.error);
+    void qc.invalidateQueries({ queryKey: ["admin-cloud", "cp-users"] });
   };
 
   return (
@@ -2593,86 +2733,188 @@ export function IdentityConsole({ canMutate }: { canMutate: boolean }) {
       )}
 
       {tab === "teams" && (
-        <div className="cp-table-wrap">
-          <table className="cp-table" aria-label="Teams">
-            <thead>
-              <tr>
-                <th>Team</th>
-                <th>Cell Cap</th>
-                <th>vCPU / RAM / Storage</th>
-                <th>Default Policy</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(teams.data?.items ?? []).length === 0 ? (
+        <>
+          {canMutate && (
+            <form className="cp-form" onSubmit={(e) => void saveTeam(e)}>
+              <div className="cp-field">
+                <label htmlFor="tm-id">Team ID</label>
+                <input
+                  id="tm-id"
+                  value={teamId}
+                  onChange={(e) => setTeamId(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="cp-field">
+                <label htmlFor="tm-name">Team Name</label>
+                <input
+                  id="tm-name"
+                  value={teamName}
+                  onChange={(e) => setTeamName(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="cp-field">
+                <label htmlFor="tm-cells">Cell Cap</label>
+                <input
+                  id="tm-cells"
+                  type="number"
+                  min={1}
+                  value={teamCells}
+                  onChange={(e) => setTeamCells(Number(e.target.value))}
+                />
+              </div>
+              <button className="primary" type="submit">
+                <Plus />
+                Save Team
+              </button>
+            </form>
+          )}
+          <div className="cp-table-wrap">
+            <table className="cp-table" aria-label="Teams">
+              <thead>
                 <tr>
-                  <td colSpan={4} className="cp-meta">
-                    No teams configured yet.
-                  </td>
+                  <th>Team</th>
+                  <th>Cell Cap</th>
+                  <th>vCPU / RAM / Storage</th>
+                  <th>Default Policy</th>
                 </tr>
-              ) : (
-                (teams.data?.items ?? []).map((t) => (
-                  <tr key={t.id}>
-                    <td>
-                      <strong>{t.name}</strong>{" "}
-                      <span className="cp-meta mono">{t.id}</span>
+              </thead>
+              <tbody>
+                {(teams.data?.items ?? []).length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="cp-meta">
+                      No teams configured yet.
                     </td>
-                    <td>{t.max_cells}</td>
-                    <td className="mono">
-                      {t.max_vcpu} vCPU · {t.max_memory_mib} MiB ·{" "}
-                      {t.max_storage_gib} GiB
-                    </td>
-                    <td className="mono">{t.default_policy_id ?? "—"}</td>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
+                ) : (
+                  (teams.data?.items ?? []).map((t) => (
+                    <tr key={t.id}>
+                      <td>
+                        <strong>{t.name}</strong>{" "}
+                        <span className="cp-meta mono">{t.id}</span>
+                      </td>
+                      <td>{t.max_cells}</td>
+                      <td className="mono">
+                        {t.max_vcpu} vCPU · {t.max_memory_mib} MiB ·{" "}
+                        {t.max_storage_gib} GiB
+                      </td>
+                      <td className="mono">{t.default_policy_id ?? "—"}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </>
       )}
 
       {tab === "users" && (
-        <div className="cp-table-wrap">
-          <table className="cp-table" aria-label="Users">
-            <thead>
-              <tr>
-                <th>User</th>
-                <th>Email</th>
-                <th>Role</th>
-                <th>Max Agents</th>
-                <th>Status</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(users.data?.items ?? []).length === 0 ? (
+        <>
+          {canMutate && (
+            <form className="cp-form" onSubmit={(e) => void saveUser(e)}>
+              <div className="cp-field">
+                <label htmlFor="usr-id">User Handle</label>
+                <input
+                  id="usr-id"
+                  value={userId}
+                  onChange={(e) => setUserId(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="cp-field">
+                <label htmlFor="usr-email">Email</label>
+                <input
+                  id="usr-email"
+                  type="email"
+                  value={userEmail}
+                  onChange={(e) => setUserEmail(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="cp-field">
+                <label htmlFor="usr-name">Display Name</label>
+                <input
+                  id="usr-name"
+                  value={userDisplay}
+                  onChange={(e) => setUserDisplay(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="cp-field">
+                <label htmlFor="usr-role">Role</label>
+                <select
+                  id="usr-role"
+                  value={userRole}
+                  onChange={(e) => setUserRole(e.target.value)}
+                >
+                  <option value="member">member</option>
+                  <option value="team_admin">team_admin</option>
+                  <option value="platform_admin">platform_admin</option>
+                  <option value="viewer">viewer</option>
+                </select>
+              </div>
+              <div className="cp-field">
+                <label htmlFor="usr-agents">Max Agents</label>
+                <input
+                  id="usr-agents"
+                  type="number"
+                  min={0}
+                  max={32}
+                  value={userMaxAgents}
+                  onChange={(e) => setUserMaxAgents(Number(e.target.value))}
+                />
+              </div>
+              <button className="primary" type="submit">
+                <Plus />
+                Save User
+              </button>
+            </form>
+          )}
+          <div className="cp-table-wrap">
+            <table className="cp-table" aria-label="Users">
+              <thead>
                 <tr>
-                  <td colSpan={5} className="cp-meta">
-                    No dynamic user records yet.
-                  </td>
+                  <th>User</th>
+                  <th>Email</th>
+                  <th>Role</th>
+                  <th>Max Agents</th>
+                  <th>Status</th>
                 </tr>
-              ) : (
-                (users.data?.items ?? []).map((u) => (
-                  <tr key={u.id}>
-                    <td>
-                      <strong>{u.display_name}</strong>{" "}
-                      <span className="cp-meta mono">{u.id}</span>
-                    </td>
-                    <td className="mono">{u.email}</td>
-                    <td>
-                      <span className="cp-badge accent">{u.role}</span>
-                    </td>
-                    <td>{u.max_agents}</td>
-                    <td>
-                      <span className={`cp-badge ${u.enabled ? "ok" : "warn"}`}>
-                        {u.enabled ? "Enabled" : "Disabled"}
-                      </span>
+              </thead>
+              <tbody>
+                {(users.data?.items ?? []).length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="cp-meta">
+                      No dynamic user records yet.
                     </td>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
+                ) : (
+                  (users.data?.items ?? []).map((u) => (
+                    <tr key={u.id}>
+                      <td>
+                        <strong>{u.display_name}</strong>{" "}
+                        <span className="cp-meta mono">{u.id}</span>
+                      </td>
+                      <td className="mono">{u.email}</td>
+                      <td>
+                        <span className="cp-badge accent">{u.role}</span>
+                      </td>
+                      <td>{u.max_agents}</td>
+                      <td>
+                        <span
+                          className={`cp-badge ${u.enabled ? "ok" : "warn"}`}
+                        >
+                          {u.enabled ? "Enabled" : "Disabled"}
+                        </span>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </>
       )}
 
       {tab === "agents" && (
