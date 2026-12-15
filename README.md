@@ -596,6 +596,33 @@ database and test credentials. The controller's
 [budget feature](https://github.com/bitop-cells/cells-controller#shared-team-budgets-in-a-disposable-installation)
 is disabled by default.
 
+### Verify the three-Cell application
+
+Use the [combined stack prerequisites](#verify-the-combined-compute-stack)
+on an ARM64 Mac with local Docker Desktop and Linux AMD64 support. Prepare
+the [two offline PostgreSQL archives](https://github.com/bitop-cells/cells-mcp/tree/main/sdk/sample)
+on the client. Keep `CELLS_APP_BUNDLE` set. Provide the unpadded Ubuntu
+Base 24.04.5 AMD64 archive used by `cells-runtime/managed/prepare.sh`,
+the local ARM64 Rust image pinned in [prepare.py](tests/firecracker/prepare.py)
+and a trusted registry directory containing `cache`, `index` and `src`
+for the locked runtime. Leave the controller and worker ports free.
+
+```sh
+CELLS_TEST_APP_REGISTRY="/path/to/registry" \
+CELLS_TEST_APP_UBUNTU="/path/to/ubuntu-base-24.04.5-base-amd64.tar.gz" \
+./check project-app
+```
+
+The [test](tests/project_app/fixture.py) checks the Ubuntu digest,
+imports an untagged test image and runs the ordinary Python application
+through a signed controller and three network-disabled containers.
+It checks every upload offset, the restricted database role, a changed
+row, blocked links, an established stream during withdrawal and recovery
+from four dropped replies. The production DNS helper and project policy
+run with a test adapter substituting Unix sockets for vsock. Placement,
+worker capacity and VM identities are simulated. This is a private
+application test with no public ingress and no Firecracker boot.
+
 ### Verify recurring checks after disconnect
 
 Use the [SDK prerequisites](#verify-python-and-typescript-clients) and

@@ -72,9 +72,12 @@ def agent(sock):
                 if hasattr(project_worker, "budget_inspections"):
                     project_worker.budget_inspections += 1
                 pool = {"vcpu": 2, "memory_mib": 6144, "scratch_gib": 48}
+                available = pool
+                if hasattr(project_worker, "capacity"):
+                    pool, available = project_worker.capacity(cells)
                 value = {
                     "pool": pool,
-                    "available": pool,
+                    "available": available,
                     "draining": draining,
                     "accepting": not draining,
                     "hostname": "fixture",
@@ -274,6 +277,10 @@ def service_inventory(web, master):
 
 with tempfile.TemporaryDirectory(dir="/tmp") as d, contextlib.ExitStack() as cleanup:
     tmp = Path(d)
+    with_app = os.environ.get("CELLS_TEST_PROJECT_APP") == "1"
+    if with_app:
+        from project_app.build import build
+        build(tmp / "app-wire")
     web = port(7841)
     port(5432)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CELLS_", "PG"))}
@@ -348,6 +355,9 @@ with tempfile.TemporaryDirectory(dir="/tmp") as d, contextlib.ExitStack() as cle
     if not host.startswith("unix://"):
         raise RuntimeError("a local Docker socket is required")
     docker = ["docker", "--host", host]
+    if with_app:
+        from project_app.build import import_guest
+        application_image = import_guest(docker, cleanup)
     cid = (
         sp.check_output(
             [
@@ -505,7 +515,10 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         terminal_guest = firecracker
     if terminal_guest:
         assert with_mcp and not with_compute and not durable
-    if with_compute or terminal_guest or with_guest_portal or with_guest_compute:
+    if with_app:
+        assert with_mcp and not (firecracker or terminal_guest or with_guest_portal or with_guest_compute
+                                or with_compute or with_forward or durable or with_sandbox)
+    if with_compute or terminal_guest or with_guest_portal or with_guest_compute or with_app:
         from compute_fixture import prepare_compute
 
         compute_task_worker = prepare_compute(
@@ -1135,6 +1148,12 @@ unix_socket_directories='/tmp'" >>/tmp/db/postgresql.conf""",
         verify_terminal(tmp, open_mcp, sql, project_worker, api,
                         os.environ["CELLS_TEST_HYBRID_CURL"], restart_controller)
         assert not project_worker.processes
+    if with_app:
+        from project_app.fixture import verify_app
+        from project_app.worker import AppWorker
+        project_worker = AppWorker(docker, application_image, cleanup, tmp / "app-wire", tmp)
+        verify_app(tmp, root, api, sql, open_mcp, project_worker,
+                   stack_binary(root, "cells-mcp", "cells-mcp"))
     if with_compute:
         from compute_fixture import (
             ComputeWorker,
